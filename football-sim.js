@@ -1118,6 +1118,12 @@
                         p.personality = PlayerPersonality.deserialize(p.personality);
                     }
                 }
+                // Numeric morale source-of-truth. Legacy saves only have the
+                // tier string; derive an initial score from it so personality
+                // events have something to operate on.
+                if (typeof p.moraleScore !== 'number') {
+                    p.moraleScore = Team.moraleScore(p.morale);
+                }
                 return p;
             }
 
@@ -1240,6 +1246,7 @@
                 // it (tall players head better — see Team.generateAttributes).
                 const height = Team.randomHeight(position);
                 const attributes = Team.generateAttributes(position, idx, opts.qualityShift || 0, { height });
+                const moraleTier = Team.randomMorale();
 
                 return {
                     id: idx,
@@ -1259,7 +1266,8 @@
                     isOnField: false,
                     avatar: AvatarGenerator.generateAvatar(idx, jerseyColor),
                     instructions: Team.defaultInstructions(position),
-                    morale: Team.randomMorale(),
+                    morale: moraleTier,              // tier string ('top' … 'terrible') used by all UI
+                    moraleScore: Team.moraleScore(moraleTier), // 0-100 numeric, the source of truth that personality.applyEvent mutates
                     // Personality drives morale changes from in-game events
                     // (goals, benching, criticism, etc.) and seeds the
                     // archetype shown in the player detail screen.
@@ -1641,6 +1649,17 @@
             // sort key in `setupSquad({ metric: 'morale' })`.
             static moraleScore(morale) {
                 return ({ top: 100, good: 80, normal: 60, poor: 40, terrible: 20 })[morale] || 50;
+            }
+
+            // Reverse mapping: numeric 0-100 → tier string. Personality events
+            // mutate `player.moraleScore`; the UI keeps reading `player.morale`
+            // as the tier, so every score update is paired with a tier refresh.
+            static moraleTier(score) {
+                if (score >= 90) return 'top';
+                if (score >= 70) return 'good';
+                if (score >= 50) return 'normal';
+                if (score >= 30) return 'poor';
+                return 'terrible';
             }
 
             setupSquad(formation, opts = {}) {
@@ -4636,6 +4655,44 @@
                 });
             }
 
+            // Single chokepoint for personality-driven morale changes. Updates
+            // the numeric moraleScore (source of truth) AND refreshes the tier
+            // string used by all UI surfaces. No-op if the player has no
+            // personality (e.g. very old saves that haven't been migrated yet).
+            _applyPersonality(player, eventType) {
+                if (!player?.personality) return;
+                player.moraleScore = player.personality.applyEvent(eventType, player.moraleScore);
+                player.morale      = Team.moraleTier(player.moraleScore);
+            }
+
+            // Personality hook for endMatch: fires 'win' | 'loss' | 'draw' on every
+            // player with a personality, and a 'playerOfMatch' bonus to the top-rated
+            // featured player on each side. Trait modifiers mean the same result
+            // affects different players differently (low-professionalism players take
+            // losses harder, etc.).
+            _applyMatchResultMorale() {
+                const playerResult = this.playerScore > this.cpuScore ? 'win'
+                                   : this.playerScore < this.cpuScore ? 'loss'
+                                   : 'draw';
+                const cpuResult    = playerResult === 'win'  ? 'loss'
+                                   : playerResult === 'loss' ? 'win'
+                                   : 'draw';
+
+                const apply = (teamObj, result) => {
+                    if (!teamObj) return;
+                    (teamObj.players || []).forEach(p => this._applyPersonality(p, result));
+                    const featured = (teamObj.players || []).filter(p => p.stats?.minutesPlayed > 0);
+                    if (featured.length) {
+                        const mom = featured.reduce((best, p) =>
+                            (p.stats.rating || 0) > (best.stats.rating || 0) ? p : best);
+                        this._applyPersonality(mom, 'playerOfMatch');
+                    }
+                };
+
+                apply(this.playerTeam, playerResult);
+                apply(this.cpuTeam,    cpuResult);
+            }
+
             // CM 03/04: per-player Mentality / Tackling / Passing override the team setting.
             // 'default' on the player means "follow team". Returns the effective value.
             _playerTactic(player, key) {
@@ -4698,6 +4755,35 @@
             }
             _moraleLabel(morale) {
                 return ({ top:'Top form', good:'Good', normal:'Normal', poor:'Poor', terrible:'Terrible' })[morale] || 'Normal';
+            }
+
+            // Render the personality block for the player detail overlay.
+            // Returns '' when the player has no personality (e.g. very old saves
+            // or scripts loaded out of order). Recent events are shown as
+            // signed-delta chips so the user can read what moved morale lately.
+            _personalityPanelHTML(player) {
+                const pers = player?.personality;
+                if (!pers) return '';
+                const icons = {
+                    goalScored:'⚽', assist:'🅰️', yellowCard:'🟨', sentOff:'🟥',
+                    win:'✓', loss:'✗', draw:'=', playerOfMatch:'⭐',
+                    benched:'🪑', managerPraise:'👏', publicCriticism:'⚠️',
+                    injury:'🤕', return_from_injury:'🩹',
+                };
+                const fmt = (d) => (d > 0 ? '+' : '') + Math.round(d);
+                const chips = (pers.recentEvents || []).slice(-4).map(e => {
+                    const ic    = icons[e.eventType] || '·';
+                    const col   = e.delta > 0 ? '#34D399' : e.delta < 0 ? '#F87171' : 'var(--c-text-2)';
+                    return `<span style="display:inline-flex;align-items:center;gap:2px;margin-right:8px;font-size:0.85em;">
+                        ${ic}<span style="color:${col};font-weight:600;">${fmt(e.delta)}</span>
+                    </span>`;
+                }).join('');
+                return `
+                    <div class="player-detail-personality" style="margin-top:6px;font-size:0.85em;color:var(--c-text-2);line-height:1.45;">
+                        <span style="font-weight:700;letter-spacing:0.4px;color:var(--c-text-1);">${pers.archetype || 'Balanced'}</span>
+                        <span style="opacity:0.8;"> · ${pers.personalityDescription || ''}</span>
+                        ${chips ? `<div style="margin-top:3px;">${chips}</div>` : ''}
+                    </div>`;
             }
 
             // Chunky SVG arrow for the PES-style morale indicator. Far more legible than the
@@ -4778,6 +4864,7 @@
                 const avatar   = AvatarGenerator.createSVG(player.avatar, 80, this._jerseyFor(player, this.playerTeam?.jerseyColor));
                 const ovr      = this.calculateOverall(player);
                 const ovrColor = this._overallColor(ovr);
+                const personalityHTML = this._personalityPanelHTML(player);
 
                 content.innerHTML = `
                     <div class="player-detail-header">
@@ -4796,6 +4883,7 @@
                                 Form: ${this._moraleArrowSVG(player.morale, 20)}
                                 <span style="color:${this._moraleColor(player.morale)}; font-weight: 700; letter-spacing: 0.4px;">${this._moraleLabel(player.morale)}</span>
                             </div>
+                            ${personalityHTML}
                             <div class="player-detail-number">#${player.number}</div>
                         </div>
                     </div>
@@ -5953,9 +6041,11 @@
                 this._addStat(scorer, 'shotsOnTarget');
                 this._addStat(scorer, 'goalsScored');         // per-match goals
                 if (scorer && typeof scorer.goals === 'number') scorer.goals++;   // career
+                this._applyPersonality(scorer, 'goalScored');
                 if (assist) {
                     this._addStat(assist, 'assistsGiven');
                     if (typeof assist.assists === 'number') assist.assists++;
+                    this._applyPersonality(assist, 'assist');
                 }
                 this.audio?.goalRoar();
                 this.dramatic?.play('goal', { name: scorer.name, minute, color: (team === 'player' ? this.playerTeam?.jerseyColor : this.cpuTeam?.jerseyColor) });
@@ -6298,6 +6388,7 @@
                     const count = this.rules.yellowCount(player);
                     this.cardData[team].push({ player: player.name, type: 'yellow', time: minute });
                     this._addStat(player, 'yellowCards');
+                    this._applyPersonality(player, 'yellowCard');
                     this.audio?.yellowCard();
                     this.addEvent(
                         `🟡 YELLOW CARD (${minute}') — <b class="ev-name">${player.name}</b> is booked!` +
@@ -6309,6 +6400,7 @@
                     this.cardData[team].push({ player: player.name, type: 'red',    time: minute });
                     this._addStat(player, 'yellowCards');
                     this._addStat(player, 'redCards');
+                    this._applyPersonality(player, 'sentOff');
                     this.audio?.redCard();
                     this.dramatic?.play('redCard', { name: player.name, minute, kind: 'second' });
                     this.addEvent(
@@ -6325,6 +6417,7 @@
                     // Direct red card
                     this.cardData[team].push({ player: player.name, type: 'red', time: minute });
                     this._addStat(player, 'redCards');
+                    this._applyPersonality(player, 'sentOff');
                     this.audio?.redCard();
                     this.dramatic?.play('redCard', { name: player.name, minute, kind: 'red' });
                     this.addEvent(
@@ -8148,6 +8241,7 @@
 
                 this._finalizePlayerStats();   // close minute counters for everyone still on
                 this._computeAllRatings();     // 1.0–10.0 rating for every featured player
+                this._applyMatchResultMorale();
                 this.audio?.whistle(false);    // long full-time whistle
 
                 // ── Persist the result + the updated player team ───────────────
