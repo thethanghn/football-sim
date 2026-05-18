@@ -1134,6 +1134,9 @@
                         ? SEA_NATIONS.find(nat => nat.name === p.nationality) : null;
                     p.nameFormat = n?.format || 'first_last';
                 }
+                // Persistent injury / suspension fields — null on older saves.
+                if (p.injury === undefined)     p.injury = null;
+                if (p.suspension === undefined) p.suspension = null;
                 // Back-fill middle name on legacy last_first players whose
                 // saved name has only 2 words (older Vietnam data had no
                 // `middle` pool — players were generated as "Last First"
@@ -1305,6 +1308,11 @@
                     // recovers each in-game day (scaled by `naturalFitness`).
                     // Fresh players start fully fit.
                     condition: 100,
+                    // Persistent injury & suspension state — null when fit /
+                    // available. Set by match events (injuryEvent / red card),
+                    // ticked down by _tickPlayerStatuses on each match-day.
+                    injury: null,       // { daysRemaining, startDate, description }
+                    suspension: null,   // { matchesRemaining, reason }
                     // Per-match performance counters (live with the player; the spread used by
                     // setupSquad / subs keeps the same `stats` reference, so writes from any
                     // reference update the same object).
@@ -1423,6 +1431,104 @@
                 }
 
                 return players;
+            }
+
+            // Generate a pool of unemployed (free-agent) players. Mostly older
+            // journeymen + a sprinkling of young unknowns and a few decent
+            // ones — the CM 03/04 free-agent vibe. Each player has no club
+            // affiliation; the Search → Players tab lists them and (later)
+            // the user will be able to sign them. Mix of nationalities,
+            // weighted toward the user's home nation so locals dominate.
+            static createFreeAgentsPool(homeNation, count = 60) {
+                const positions = ['GK','CB','CB','LB','RB','CDM','CM','CM','CAM','LM','RM','LW','RW','ST','ST','CF'];
+                const homeUsable = homeNation && Array.isArray(homeNation.first) && Array.isArray(homeNation.last);
+                const pool = [];
+                for (let i = 0; i < count; i++) {
+                    // 70% local, 30% foreign — free agents are usually domestic
+                    const useHome = homeUsable && Math.random() < 0.70;
+                    const nation  = useHome ? homeNation : null;
+                    // Quality: most free agents are below-average, a few decent.
+                    // Lognormal-ish bias: typical shift −12, occasional +5.
+                    const r = Math.random();
+                    const shift = r < 0.60 ? Random.gaussianInt(-14, 4, -22, -4)   // 60% journeymen
+                                : r < 0.90 ? Random.gaussianInt(-4, 4, -10, 4)     // 30% middling
+                                :            Random.gaussianInt(4, 4, -2, 12);     // 10% bargains
+                    const position = positions[Math.floor(Math.random() * positions.length)];
+                    // Use a unique id offset so free agents don't collide with
+                    // any club roster's 0..N ids.
+                    const id = 100000 + i;
+                    const player = Team.createPlayer(id, '#888888', { nation, qualityShift: shift, position });
+                    // Skew age: 55% veterans (28-36), 25% journeymen (24-28),
+                    // 20% unknowns (17-22). Free agents aren't usually peak-age.
+                    const ageRoll = Math.random();
+                    player.age = ageRoll < 0.55 ? Random.gaussianInt(31, 2, 28, 36)
+                                : ageRoll < 0.80 ? Random.gaussianInt(26, 2, 24, 28)
+                                :                  Random.gaussianInt(19, 2, 17, 22);
+                    // No club, no shirt number while unsigned.
+                    player.number = null;
+                    pool.push(player);
+                }
+                return pool;
+            }
+
+            // CM 03/04-style baseline wage estimate (£/week). Driven by:
+            //   - player overall (dominant): power curve so elites cost a lot
+            //     more, journeymen barely register
+            //   - club budget: richer clubs = richer wages (≈1.0x at 60M)
+            //   - age premium: peak (24-30) earns most, very young or old less
+            // Personality (greed/ambition/loyalty) layers on top via
+            // PlayerPersonality.evaluateWageNegotiation at offer time.
+            static estimateWage(player, clubBudget = 60) {
+                const ovr = Math.max(40, Math.min(99, Math.round(player.overall || 60)));
+                // (ovr/40)^5 * 1000  → 40 → £1k · 70 → £16k · 90 → £58k
+                const base = Math.pow(ovr / 40, 5) * 1000;
+                const budgetFactor = Math.max(0.5, Math.min(2.0, (clubBudget || 60) / 60));
+                // Age curve: 0.7 at 18, 1.0 at 26, peaks at 1.05 at 28, falls to
+                // 0.75 at 35. Just a coarse bias — peak years cost more.
+                const age = player.age ?? 25;
+                const ageFactor = age <= 21 ? 0.70 + (age - 17) * 0.05
+                                : age <= 28 ? 0.90 + (age - 21) * 0.025
+                                : age <= 32 ? 1.05 - (age - 28) * 0.04
+                                :             0.85 - (age - 32) * 0.04;
+                return Math.max(300, Math.round(base * budgetFactor * Math.max(0.5, ageFactor) / 100) * 100);
+            }
+
+            // CPU clubs scout the free-agent pool every match-day cycle.
+            // Returns true if `club` is likely to bid for `player` this round:
+            //   - quality band fits (rich clubs ignore journeymen; small
+            //     clubs can't compete for elites)
+            //   - position need (skip if already 4+ at this position)
+            //   - probability scales with player OVR + club budget
+            static cpuConsidersFreeAgent(player, club) {
+                const budget = club.budget || 60;
+                const ovr = Math.round(player.overall || 60);
+                // Quality band: 30M→48-66, 60M→59-77, 100M→71-89
+                const minOvr = Math.max(40, Math.round(35 + budget * 0.40));
+                const maxOvr = Math.min(95, minOvr + 18);
+                if (ovr < minOvr || ovr > maxOvr) return false;
+                // Position need
+                const samePos = (club.players || []).filter(p => p.position === player.position).length;
+                if (samePos >= 4) return false;
+                // Per-tick bid probability: base 5% + scaling
+                const base = 0.05 + Math.max(0, (ovr - 60) * 0.005);
+                const budgetMult = Math.min(2.0, budget / 60);
+                return Math.random() < Math.min(0.40, base * budgetMult);
+            }
+
+            // Generate a plausible CPU offer for a free agent. Wage tracks
+            // the club's estimateWage with ±15% jitter; length skews by age.
+            static cpuOfferTermsForFreeAgent(player, club) {
+                const budget = club.budget || 60;
+                const base = Team.estimateWage(player, budget);
+                const jitter = 0.90 + Math.random() * 0.30;       // 0.9-1.2
+                const wage = Math.max(500, Math.round(base * jitter / 100) * 100);
+                const age = player.age || 25;
+                const lengthYears = age >= 32 ? 1 + Math.floor(Math.random() * 2)
+                                  : age >= 28 ? 2 + Math.floor(Math.random() * 2)
+                                  :              3 + Math.floor(Math.random() * 2);
+                const signOnFee  = Math.round((wage * 10 * Math.random()) / 500) * 500;
+                const yearlyRise = 1 + Math.floor(Math.random() * 6);
+                return { wage, lengthYears, signOnFee, yearlyRise };
             }
 
             // `qualityShift` widens (or narrows) every position-attribute range
@@ -1996,6 +2102,17 @@
                     // so they stick instead of re-running with a different
                     // random seed on the next reload.
                     try { GameStorage.savePlayerTeam(this.playerTeam.serialize()); } catch (e) {}
+                    // Sync the league's user-club roster to this.playerTeam
+                    // so finance / standings / Manager's Office all read the
+                    // same squad. Legacy saves had them as separate arrays.
+                    try {
+                        const lg = GameStorage.loadLeague();
+                        const uc = lg?.find(c => c.isUserClub);
+                        if (uc && uc.players !== this.playerTeam.players) {
+                            uc.players = this.playerTeam.players;
+                            GameStorage.saveLeague(lg);
+                        }
+                    } catch (e) {}
                 } else {
                     this.playerTeam = new Team('You');
                 }
@@ -2688,7 +2805,9 @@
                     }
                     // Generate the round-robin fixture list + assign calendar
                     // dates starting at the nation's typical kickoff. In-game
-                    // "current date" is set one week before round 1.
+                    // "current date" is set 8 weeks before round 1 — gives the
+                    // user a pre-season window to scout free agents, set
+                    // tactics, and review the squad before the season starts.
                     if (league && typeof LeagueGenerator !== 'undefined') {
                         const kickoff  = LeagueGenerator.nextKickoffDate(nation, new Date());
                         let fixtures = LeagueGenerator.generateFixtures(league);
@@ -2696,9 +2815,21 @@
                         GameStorage.saveFixtures(fixtures);
                         if (kickoff) {
                             const cur = new Date(kickoff);
-                            cur.setDate(cur.getDate() - 7);
+                            cur.setDate(cur.getDate() - 56);   // 8 weeks pre-season
                             GameStorage.saveCurrentDate(cur.toISOString().slice(0, 10));
                         }
+                    }
+                    // Seed the unemployed-player pool (free agents). Available
+                    // for browsing in the Search → Players tab.
+                    if (typeof Team !== 'undefined' && Team.createFreeAgentsPool) {
+                        GameStorage.saveFreeAgents(Team.createFreeAgentsPool(nation, 60));
+                    }
+                    // Seed the user club's finances: initial cash = budget(M)
+                    // × £1M as working capital. Squad gets default contracts
+                    // so the wage bill has data to read on first match-day.
+                    if (league && userClub) {
+                        this._initialiseClubFinance(league);
+                        GameStorage.saveLeague(league);
                     }
                 }
 
@@ -2722,6 +2853,20 @@
                     // (Starting XI / Bench / Reserves) rather than dumping everyone
                     // into the Reserves bucket.
                     this.playerTeam.setupSquad(this.playerFormation);
+                    // Sync the league entry's user-club roster to playerTeam
+                    // so Manager's Office (reads league) + Squad view (reads
+                    // playerTeam) share the same players + contract data.
+                    if (typeof GameStorage !== 'undefined') {
+                        const lg = GameStorage.loadLeague();
+                        const uc = lg?.find(c => c.isUserClub);
+                        if (uc) {
+                            uc.players = this.playerTeam.players;
+                            // Re-ensure contracts on the synced roster + reset finance
+                            // (since the budget anchors wages).
+                            this._initialiseClubFinance(lg);
+                            GameStorage.saveLeague(lg);
+                        }
+                    }
                     GameStorage?.savePlayerTeam?.(this.playerTeam.serialize());
                 }
 
@@ -2869,7 +3014,16 @@
                         this._returnFromVisitingClubhouse();
                         break;
                     case 'office':
-                        alert(`Manager's office — coming soon.\n\nProfile: ${(GameStorage?.loadManager()?.name) || '—'}`);
+                        this._navigateTo('🪑 Manager\'s Office', () => {
+                            this._setClubhouseView('office');
+                            this._renderManagersOffice();
+                        });
+                        break;
+                    case 'search':
+                        this._navigateTo('🔍 Search', () => {
+                            this._setClubhouseView('search');
+                            this._renderSearchView();
+                        });
                         break;
                 }
             }
@@ -3941,6 +4095,1357 @@
                 });
             }
 
+            // ─── Search view (right pane, three tabs) ──────────────────────
+            // Three tabs:
+            //   - Players: free-agent pool (GameStorage.loadFreeAgents)
+            //   - Clubs:   every league club (click → visit clubhouse)
+            //   - Nations: SEA_NATIONS reference list
+            // Tab state lives on the instance (`_searchTab`) so re-entering
+            // the view keeps the last selection.
+            _renderSearchView() {
+                const body = document.getElementById('chSearchBody');
+                const tabs = document.querySelectorAll('#chSearchTabs .ch-squad-tab');
+                if (!body || !tabs.length) return;
+
+                const active = this._searchTab || 'players';
+                tabs.forEach(btn => {
+                    btn.classList.toggle('active', btn.dataset.searchTab === active);
+                });
+
+                // Wire tab buttons (idempotent — re-attached each render).
+                tabs.forEach(btn => {
+                    const fresh = btn.cloneNode(true);
+                    btn.parentNode.replaceChild(fresh, btn);
+                    fresh.addEventListener('click', () => {
+                        this._searchTab = fresh.dataset.searchTab;
+                        this._renderSearchView();
+                    });
+                });
+
+                if (active === 'players')      this._renderSearchPlayers(body);
+                else if (active === 'clubs')   this._renderSearchClubs(body);
+                else                           this._renderSearchNations(body);
+            }
+
+            // Free-agent pool — full CM-style attribute grid, identical
+            // layout to the Squad view's Attributes tab. Last column is
+            // Form (last 5 match ratings, "-" if none). Sorted by OVR desc.
+            // Lazily seeds the pool for older saves that pre-date this feature.
+            _renderSearchPlayers(body) {
+                let pool = (typeof GameStorage !== 'undefined') ? GameStorage.loadFreeAgents() : [];
+                if ((!pool || !pool.length) && typeof Team !== 'undefined' && Team.createFreeAgentsPool) {
+                    const mgr = (typeof GameStorage !== 'undefined') ? GameStorage.loadManager() : null;
+                    const nation = (mgr?.nation && typeof SEA_NATIONS !== 'undefined')
+                        ? SEA_NATIONS.find(n => n.code === mgr.nation) : null;
+                    pool = Team.createFreeAgentsPool(nation, 60);
+                    if (typeof GameStorage !== 'undefined') GameStorage.saveFreeAgents(pool);
+                }
+                if (!pool || !pool.length) {
+                    body.innerHTML = `<div class="tm-hist-empty">No free agents available.</div>`;
+                    return;
+                }
+                // Match the Squad-view Attributes column set so cells align
+                // perfectly with the existing .ch-squad-list grid template.
+                const COLS = [
+                    ['num',  '#',   'id'],
+                    ['name', 'Name','id'],
+                    ['pos',  'Pos', 'id'],
+                    ['age',  'Age', 'id'],
+                    ['ovr',  'OVR', 'sum'],
+                    ['pace',     'Pac', 'phy'],
+                    ['stamina',  'Stm', 'phy'],
+                    ['strength', 'Str', 'phy'],
+                    ['finishing','Fin', 'tec'],
+                    ['passing',  'Pas', 'tec'],
+                    ['dribbling','Drb', 'tec'],
+                    ['crossing', 'Crs', 'tec'],
+                    ['heading',  'Hed', 'tec'],
+                    ['tackling', 'Tck', 'def'],
+                    ['marking',  'Mrk', 'def'],
+                    ['positioning','Pos','def'],
+                    ['vision',     'Vis','men'],
+                    ['creativity', 'Cre','men'],
+                    ['offTheBall', 'OtB','men'],
+                    ['composure',  'Cmp','men'],
+                    ['determination','Det','men'],
+                    ['anticipation', 'Ant','men'],
+                    ['reflexes', 'Ref', 'gk'],
+                    ['handling', 'Hnd', 'gk'],
+                    ['condition',     'Cnd','fit'],
+                    ['naturalFitness','NF', 'fit'],
+                    ['form',          'Form','form'],
+                ];
+
+                const attTone = (v) => {
+                    if (v == null) return 'att-na';
+                    if (v >= 85) return 'att-elite';
+                    if (v >= 75) return 'att-good';
+                    if (v >= 65) return 'att-ok';
+                    if (v >= 55) return 'att-low';
+                    return 'att-poor';
+                };
+                const ratingTone = (v) => {
+                    if (v == null) return 'att-na';
+                    if (v >= 7.5) return 'att-elite';
+                    if (v >= 7.0) return 'att-good';
+                    if (v >= 6.5) return 'att-ok';
+                    if (v >= 6.0) return 'att-low';
+                    return 'att-poor';
+                };
+
+                const cellHtml = (p, [key, _lbl, group]) => {
+                    if (group === 'id') {
+                        if (key === 'num')  return `<span class="csc-num">${p.number ?? '-'}</span>`;
+                        if (key === 'name') {
+                            const flag = p.flag ? `<span class="csc-flag">${p.flag}</span>` : '';
+                            const status = this._playerStatusIcons(p);
+                            return `<span class="csc-name player-link" data-player-id="${p.id}">${flag}${p.name}${status}</span>`;
+                        }
+                        if (key === 'pos')  return `<span class="csc-pos">${this._positionDisplay(p)}</span>`;
+                        if (key === 'age')  return `<span class="csc-age">${p.age ?? '-'}</span>`;
+                    }
+                    if (key === 'ovr') {
+                        const ovr = Math.round(p.overall || this.calculateOverall(p) || 60);
+                        return `<span class="csc-att csc-ovr ${attTone(ovr)}">${ovr}</span>`;
+                    }
+                    if (group === 'form') {
+                        // Free agents have no match history; show "-" until
+                        // (one day) we track scout reports / trial matches.
+                        const list = Array.isArray(p.formRatings) ? p.formRatings.slice(-5) : [];
+                        if (!list.length) {
+                            return `<span class="csc-att csc-form att-na" title="No match data">-</span>`;
+                        }
+                        const display = list.map(r => Math.round(r)).join('-');
+                        const latest  = list[list.length - 1];
+                        const avg     = this._averageForm(p);
+                        const tip     = `Last ${list.length} ratings — avg ${avg?.toFixed(1) ?? '–'}`;
+                        return `<span class="csc-att csc-form ${ratingTone(latest)}" title="${tip}">${display}</span>`;
+                    }
+                    const v = (typeof p[key] === 'number') ? Math.round(p[key]) : null;
+                    const dim = (group === 'gk' && p.position !== 'GK') ? ' csc-dim' : '';
+                    const display = v == null ? '-' : v;
+                    return `<span class="csc-att ${attTone(v)}${dim}">${display}</span>`;
+                };
+
+                // Sort state — persists across re-renders. Default: OVR desc.
+                if (!this._searchPlayersSort) this._searchPlayersSort = { key: 'ovr', dir: 'desc' };
+                const sortKey = this._searchPlayersSort.key;
+                const sortDir = this._searchPlayersSort.dir;
+                // Map sort key → comparable value. Strings get string compare;
+                // numbers (and form's latest rating) numeric compare.
+                const sortVal = (p) => {
+                    if (sortKey === 'name') return (p.name || '').toLowerCase();
+                    if (sortKey === 'pos')  return this._positionDisplay(p) || '';
+                    if (sortKey === 'num')  return p.number ?? Infinity;     // unsigned → bottom
+                    if (sortKey === 'age')  return p.age ?? -Infinity;
+                    if (sortKey === 'ovr')  return Math.round(p.overall || this.calculateOverall(p) || 60);
+                    if (sortKey === 'form') {
+                        const list = Array.isArray(p.formRatings) ? p.formRatings : [];
+                        return list.length ? list[list.length - 1] : -Infinity;
+                    }
+                    const v = p[sortKey];
+                    return typeof v === 'number' ? v : -Infinity;
+                };
+                const sorted = pool.slice().sort((a, b) => {
+                    const va = sortVal(a), vb = sortVal(b);
+                    if (va === vb) return 0;
+                    const cmp = (typeof va === 'string')
+                        ? va.localeCompare(vb)
+                        : (va < vb ? -1 : 1);
+                    return sortDir === 'asc' ? cmp : -cmp;
+                });
+
+                const headerHtml = `<div class="ch-squad-head">` +
+                    COLS.map(([key, lbl, group]) => {
+                        const sortCls = (key === sortKey) ? `sort-${sortDir}` : '';
+                        return `<span class="csh-${key} csh-grp-${group} csh-sortable ${sortCls}" data-sort-key="${key}">${lbl}</span>`;
+                    }).join('') +
+                `</div>`;
+
+                const rowHtml = (p) => `<div class="ch-squad-row" data-player-id="${p.id}">` +
+                    COLS.map(col => cellHtml(p, col)).join('') +
+                `</div>`;
+
+                body.innerHTML = `<div class="ch-squad-list">${headerHtml}${sorted.map(rowHtml).join('')}</div>`;
+
+                // Wire column-header click → toggle sort. First click on a new
+                // column starts ascending; clicking the active column flips.
+                body.querySelectorAll('.csh-sortable').forEach(el => {
+                    el.addEventListener('click', () => {
+                        const k = el.dataset.sortKey;
+                        if (this._searchPlayersSort.key === k) {
+                            this._searchPlayersSort.dir = (this._searchPlayersSort.dir === 'asc') ? 'desc' : 'asc';
+                        } else {
+                            this._searchPlayersSort = { key: k, dir: 'asc' };
+                        }
+                        this._renderSearchPlayers(body);
+                    });
+                });
+
+                // Wire player-name click → open detail view for this free agent.
+                body.querySelectorAll('.csc-name.player-link').forEach(el => {
+                    el.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        const pid = parseInt(el.dataset.playerId, 10);
+                        const p = pool.find(x => x.id === pid);
+                        if (p) this._showFreeAgentDetail(p);
+                    });
+                });
+            }
+
+            // ─── Free-agent detail view ───────────────────────────────────
+            // Navigates to the dedicated player-detail clubhouse view,
+            // renders the player's full profile (reusing the squad detail
+            // HTML builder), and wires the Offer Contract footer button.
+            _showFreeAgentDetail(player) {
+                if (!player) return;
+                this._navigateTo(`👤 ${player.name}`, () => {
+                    this._setClubhouseView('player-detail');
+                    this._renderPlayerDetailView(player, { canOfferContract: true });
+                });
+            }
+
+            _renderPlayerDetailView(player, opts = {}) {
+                const body = document.getElementById('chPlayerDetailBody');
+                const titleEl = document.getElementById('chPlayerDetailTitle');
+                const footer = document.getElementById('chPlayerDetailFooter');
+                if (!body) return;
+                if (titleEl) titleEl.textContent = player.name;
+                body.innerHTML = this._buildPlayerDetailHTML(player);
+                this._wirePerformancePagination(player);
+
+                // Show / hide Offer Contract button + wire it.
+                if (footer) {
+                    footer.style.display = opts.canOfferContract ? '' : 'none';
+                }
+                const btn = document.getElementById('chOfferContractBtn');
+                if (btn && opts.canOfferContract) {
+                    const fresh = btn.cloneNode(true);
+                    btn.parentNode.replaceChild(fresh, btn);
+                    fresh.addEventListener('click', () => this._openContractOfferView(player));
+                }
+                const back = document.getElementById('chPlayerDetailBackBtn');
+                if (back) {
+                    const fresh = back.cloneNode(true);
+                    back.parentNode.replaceChild(fresh, back);
+                    fresh.addEventListener('click', () => this._navBack());
+                }
+            }
+
+            // Tiny inline status badges shown at the end of a player's name
+            // in any grid: injury cross, red-card / suspension chip, yellow
+            // warning (≥4 yellows accumulated). Returns "" when fit + clean.
+            _playerStatusIcons(p) {
+                if (!p) return '';
+                const parts = [];
+                if (p.injury && p.injury.daysRemaining > 0) {
+                    parts.push(`<span class="csc-stat stat-injury" title="Injured · ${p.injury.daysRemaining}d remaining">🤕</span>`);
+                }
+                if (p.suspension && p.suspension.matchesRemaining > 0) {
+                    parts.push(`<span class="csc-stat stat-suspended" title="Suspended · ${p.suspension.matchesRemaining} match${p.suspension.matchesRemaining === 1 ? '' : 'es'}">🟥</span>`);
+                }
+                const yellows = p.career?.yellowCards || 0;
+                if (yellows >= 4 && !(p.suspension && p.suspension.matchesRemaining > 0)) {
+                    parts.push(`<span class="csc-stat stat-warn" title="${yellows} yellow cards — close to a ban">🟨</span>`);
+                }
+                return parts.length ? ' ' + parts.join('') : '';
+            }
+
+            // Returns the inner HTML for a player detail card — extracted
+            // from _renderSquadDetail so both the squad overlay and the
+            // dedicated player-detail view can render the same content.
+            _buildPlayerDetailHTML(player) {
+                const ovr = Math.round(player.overall || 60);
+                const ovrCls = ovr >= 90 ? 'ovr-90' : ovr >= 80 ? 'ovr-80'
+                             : ovr >= 70 ? 'ovr-70' : ovr >= 60 ? 'ovr-60'
+                             : ovr >= 50 ? 'ovr-50' : 'ovr-40';
+                const jersey = this.playerTeam?.jerseyColor || '#888';
+                const av = (typeof AvatarGenerator !== 'undefined' && player.avatar)
+                    ? AvatarGenerator.createSVG(player.avatar, 84, jersey) : '';
+                const ATTR_GROUPS = [
+                    { label: 'Physical',    keys: ['pace', 'stamina', 'strength'] },
+                    { label: 'Mental',      keys: ['composure', 'determination', 'anticipation',
+                                                   'vision', 'creativity', 'offTheBall', 'positioning'] },
+                    { label: 'Technical',   keys: ['finishing', 'passing', 'dribbling', 'crossing',
+                                                   'heading', 'tackling', 'marking'] },
+                    { label: 'Goalkeeping', keys: ['reflexes', 'handling'] },
+                ];
+                const attrLabel = k => k.replace(/([A-Z])/g, ' $1').replace(/^./, s => s.toUpperCase());
+                const attrColor = v => v >= 85 ? '#16A34A' : v >= 70 ? '#86EFAC'
+                                     : v >= 55 ? '#A0A0A0' : v >= 40 ? '#FACC15' : '#EF4444';
+                const attrRow = k => {
+                    const v = Math.round(player[k] || 0);
+                    return `<div class="ch-attr-row">
+                        <span>${attrLabel(k)}</span>
+                        <span class="ch-attr-bar"><div style="width:${v}%;background:${attrColor(v)};"></div></span>
+                        <span class="ch-attr-val">${v}</span>
+                    </div>`;
+                };
+                const groupSection = g => `
+                    <div class="ch-detail-section">
+                        <div class="ch-detail-section-head">${g.label}</div>
+                        <div class="ch-attr-grid">${g.keys.map(attrRow).join('')}</div>
+                    </div>`;
+                // ─── Compact meta strip — positions · form · status ─────
+                // One condensed row replacing the old "Positions" + "Form" +
+                // "Status" sections. Wraps on narrow viewports.
+                const secondaries = (player.secondaryPositions || []).filter(Boolean);
+                const posChips = `
+                    <span class="cdc-pill cdc-pos cdc-natural">${player.naturalPosition || player.position || '?'}</span>` +
+                    secondaries.map(s => `<span class="cdc-pill cdc-pos">${s}</span>`).join('');
+
+                const formChip = (player.morale && this._moraleArrowSVG && this._moraleColor && this._moraleLabel)
+                    ? `<span class="cdc-pill cdc-form" style="color:${this._moraleColor(player.morale)};">
+                            ${this._moraleArrowSVG(player.morale, 12)}
+                            <span>${this._moraleLabel(player.morale)}</span>
+                       </span>`
+                    : '';
+
+                const statusChips = [];
+                if (player.injury && player.injury.daysRemaining > 0) {
+                    const d = player.injury.daysRemaining;
+                    const desc = player.injury.description ? ` (${player.injury.description})` : '';
+                    statusChips.push(`<span class="cdc-pill cdc-injured" title="Injured${desc}">🤕 ${d}d</span>`);
+                }
+                if (player.suspension && player.suspension.matchesRemaining > 0) {
+                    const m = player.suspension.matchesRemaining;
+                    statusChips.push(`<span class="cdc-pill cdc-suspended" title="${player.suspension.reason || 'sent off'}">🟥 ${m}m</span>`);
+                }
+                if (!statusChips.length) {
+                    statusChips.push(`<span class="cdc-pill cdc-available">✓ Available</span>`);
+                }
+                const yC = player.career?.yellowCards || 0;
+                const rC = player.career?.redCards    || 0;
+                statusChips.push(`<span class="cdc-pill cdc-cards" title="Career cards">🟨 ${yC} · 🟥 ${rC}</span>`);
+
+                const metaHtml = `<div class="ch-detail-meta">
+                    <span class="cdc-label">POS</span>${posChips}
+                    ${formChip ? `<span class="cdc-sep"></span><span class="cdc-label">FORM</span>${formChip}` : ''}
+                    <span class="cdc-sep"></span><span class="cdc-label">STATUS</span>${statusChips.join('')}
+                </div>`;
+
+                const career = `${player.appearances || 0} apps · ${player.goals || 0} g · ${player.assists || 0} a`;
+
+                // ─── Contract block — sits after attributes, beneath a divider
+                let contractHtml = '';
+                if (player.contract && typeof player.contract.wage === 'number') {
+                    const c = player.contract;
+                    const fmt = (n) => '£' + Math.round(n).toLocaleString();
+                    const expiryStr = (() => {
+                        if (!c.signedDate || !c.lengthYears) return '—';
+                        try {
+                            const d = new Date(c.signedDate);
+                            d.setFullYear(d.getFullYear() + c.lengthYears);
+                            return this._formatDate(d.toISOString().slice(0, 10));
+                        } catch (e) { return '—'; }
+                    })();
+                    contractHtml = `
+                        <div class="ch-detail-divider"></div>
+                        <div class="ch-detail-section">
+                            <div class="ch-detail-section-head">Contract</div>
+                            <div class="ch-contract-grid">
+                                <div class="ch-contract-line"><span>Weekly wage</span><b>${fmt(c.wage)}</b></div>
+                                <div class="ch-contract-line"><span>Length</span><b>${c.lengthYears || '—'} yr${c.lengthYears === 1 ? '' : 's'}</b></div>
+                                <div class="ch-contract-line"><span>Expires</span><b>${expiryStr}</b></div>
+                                ${c.signOnFee  ? `<div class="ch-contract-line"><span>Sign-on fee</span><b>${fmt(c.signOnFee)}</b></div>` : ''}
+                                ${c.yearlyRise ? `<div class="ch-contract-line"><span>Yearly rise</span><b>${c.yearlyRise}%</b></div>` : ''}
+                            </div>
+                        </div>`;
+                }
+
+                const oop = (this._isOutOfPosition && this._isOutOfPosition(player))
+                    ? ` · <span style="color:#FF9500;">⚠ playing ${player.position}</span>` : '';
+
+                return `
+                    <div class="ch-detail-head">
+                        <div class="ch-detail-avatar">${av}</div>
+                        <div class="ch-detail-titles">
+                            <div class="ch-detail-name">${player.flag ? player.flag + ' ' : ''}${player.name}${this._playerStatusIcons(player)}</div>
+                            <div class="ch-detail-pos">${player.nationality ? player.nationality + ' · ' : ''}${this._positionDisplay(player)}
+                                <span class="ch-ovr ${ovrCls}">${ovr}</span>
+                            </div>
+                            <div class="ch-detail-bio">Age ${player.age ?? '?'} · ${player.height ?? '?'} cm · ${this._footDisplay(player.foot)}${oop}</div>
+                            <div class="ch-detail-bio" style="margin-top:6px;">${player.number != null ? '#' + player.number + ' · ' : ''}${career}</div>
+                        </div>
+                    </div>
+                    ${metaHtml}
+                    ${ATTR_GROUPS.map(groupSection).join('')}
+                    ${this._buildPerformanceSectionHTML(player)}
+                    ${contractHtml}
+                `;
+            }
+
+            // Walk GameStorage.loadHistory() for matches this player featured
+            // in. Returns rows newest-first with opponent / score / line stats.
+            // Only the user's matches are stored (history doesn't snapshot
+            // CPU-vs-CPU lineups), so this is empty for non-user-club players.
+            _getPlayerMatchHistory(player) {
+                if (!player || typeof GameStorage === 'undefined') return [];
+                const history = GameStorage.loadHistory() || [];
+                const out = [];
+                for (const h of history) {
+                    const inP = h.playerLineup?.lineup?.find(l => l.name === player.name);
+                    const inC = h.cpuLineup?.lineup?.find(l => l.name === player.name);
+                    const lineup = inP || inC;
+                    if (!lineup) continue;
+                    const opponent = inP ? h.cpuTeam : h.playerTeam;
+                    const myScore  = inP ? h.playerScore : h.cpuScore;
+                    const oppScore = inP ? h.cpuScore    : h.playerScore;
+                    out.push({
+                        date:     h.date,
+                        opponent: opponent || '—',
+                        myScore, oppScore,
+                        position: lineup.position,
+                        minutes:  lineup.minutes,
+                        goals:    lineup.goals,
+                        assists:  lineup.assists,
+                        yellow:   lineup.yellowCards,
+                        red:      lineup.redCards,
+                        rating:   lineup.rating,
+                    });
+                }
+                return out.reverse();
+            }
+
+            // Build the Performance section HTML — paginated 5 rows per page.
+            // Resets to page 0 when switching to a different player.
+            _buildPerformanceSectionHTML(player) {
+                const rows = this._getPlayerMatchHistory(player);
+                if (this._perfPagePlayerId !== player.id) {
+                    this._perfPage = 0;
+                    this._perfPagePlayerId = player.id;
+                }
+                if (!rows.length) {
+                    return `
+                        <div class="ch-detail-section ch-detail-performance">
+                            <div class="ch-detail-section-head">Performance</div>
+                            <div class="ch-perf-empty">No matches recorded yet — play a few games to populate this.</div>
+                        </div>`;
+                }
+                const PAGE_SIZE = 5;
+                const totalPages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
+                const safePage = Math.min(Math.max(0, this._perfPage || 0), totalPages - 1);
+                this._perfPage = safePage;
+                const slice = rows.slice(safePage * PAGE_SIZE, safePage * PAGE_SIZE + PAGE_SIZE);
+
+                const fmtDate = (d) => {
+                    try { return this._formatDate(typeof d === 'string' ? d.slice(0, 10) : d); }
+                    catch (e) { return ''; }
+                };
+                const ratingTone = (v) =>
+                    v >= 7.5 ? '#86EFAC' : v >= 7.0 ? '#FFD700'
+                  : v >= 6.0 ? '#ddd'    : v >= 5.0 ? '#FACC15' : '#EF4444';
+
+                const rowHtml = (r) => {
+                    const score = `${r.myScore}-${r.oppScore}`;
+                    const result = r.myScore > r.oppScore ? 'win'
+                                 : r.myScore < r.oppScore ? 'loss' : 'draw';
+                    return `<div class="ch-perf-row">
+                        <span class="cp-date">${fmtDate(r.date)}</span>
+                        <span class="cp-opp">${r.opponent}</span>
+                        <span class="cp-score result-${result}">${score}</span>
+                        <span class="cp-pos">${r.position || '—'}</span>
+                        <span class="cp-min">${r.minutes || 0}'</span>
+                        <span class="cp-g">${r.goals || 0}</span>
+                        <span class="cp-a">${r.assists || 0}</span>
+                        <span class="cp-y">${r.yellow || 0}</span>
+                        <span class="cp-r">${r.red || 0}</span>
+                        <span class="cp-rtg" style="color:${ratingTone(r.rating || 0)};">${(r.rating || 0).toFixed(1)}</span>
+                    </div>`;
+                };
+
+                return `
+                    <div class="ch-detail-section ch-detail-performance">
+                        <div class="ch-detail-section-head">Performance</div>
+                        <div class="ch-perf-table">
+                            <div class="ch-perf-row header">
+                                <span class="cp-date">Date</span>
+                                <span class="cp-opp">Opponent</span>
+                                <span class="cp-score">Score</span>
+                                <span class="cp-pos">Pos</span>
+                                <span class="cp-min">Min</span>
+                                <span class="cp-g">G</span>
+                                <span class="cp-a">A</span>
+                                <span class="cp-y">Y</span>
+                                <span class="cp-r">R</span>
+                                <span class="cp-rtg">Rtg</span>
+                            </div>
+                            ${slice.map(rowHtml).join('')}
+                        </div>
+                        <div class="ch-perf-paginate">
+                            <button class="ch-perf-prev" type="button" ${safePage === 0 ? 'disabled' : ''}>‹</button>
+                            <span class="ch-perf-page">Page ${safePage + 1} / ${totalPages} · ${rows.length} match${rows.length === 1 ? '' : 'es'}</span>
+                            <button class="ch-perf-next" type="button" ${safePage >= totalPages - 1 ? 'disabled' : ''}>›</button>
+                        </div>
+                    </div>`;
+            }
+
+            // Re-renders the Performance section in place, after a pagination
+            // click. Called after _wirePerformancePagination updates this._perfPage.
+            _refreshPerformanceSection(player) {
+                const sect = document.querySelector('.ch-detail-performance');
+                if (!sect) return;
+                const wrap = document.createElement('div');
+                wrap.innerHTML = this._buildPerformanceSectionHTML(player);
+                const next = wrap.firstElementChild;
+                if (next) sect.replaceWith(next);
+                this._wirePerformancePagination(player);
+            }
+
+            // Wire ‹ / › buttons inside the active Performance section.
+            // Safe to call repeatedly — uses cloneNode to avoid stale listeners.
+            _wirePerformancePagination(player) {
+                ['.ch-perf-prev', '.ch-perf-next'].forEach(sel => {
+                    const btn = document.querySelector(sel);
+                    if (!btn) return;
+                    const fresh = btn.cloneNode(true);
+                    btn.parentNode.replaceChild(fresh, btn);
+                    fresh.addEventListener('click', () => {
+                        if (fresh.disabled) return;
+                        const delta = sel === '.ch-perf-prev' ? -1 : 1;
+                        this._perfPage = Math.max(0, (this._perfPage || 0) + delta);
+                        this._refreshPerformanceSection(player);
+                    });
+                });
+            }
+
+            // ─── Contract offer view (CM 03/04-style negotiation) ────────
+            // Four sliders: wage / length / sign-on / yearly rise. Default
+            // wage comes from Team.estimateWage adjusted by the player's
+            // personality demand multiplier. Submit fires the response.
+            _openContractOfferView(player) {
+                this._navigateTo(`📜 Offer · ${player.name}`, () => {
+                    this._setClubhouseView('contract-offer');
+                    this._renderContractOfferView(player);
+                });
+            }
+
+            _renderContractOfferView(player) {
+                const body = document.getElementById('chContractOfferBody');
+                if (!body) return;
+                const club = this.playerTeam;
+                const budget = club?.budget || 60;
+                const baseWage = Team.estimateWage(player, budget);
+                const demandedWage = this._playerDemandedWage(player, budget);
+
+                // If there's already a pending offer for this player, render
+                // the pending / response state instead of the form. The user
+                // can clear it to submit a fresh offer once a response is in.
+                const pending = this._getPendingOfferFor(player.id);
+                if (pending) {
+                    this._renderPendingOfferState(body, player, pending);
+                    return;
+                }
+
+                // Slider ranges scale with the demanded wage so the user can
+                // always reach both insulting-low and generous-high values.
+                const wageMax = Math.max(2000, Math.ceil(demandedWage * 2 / 500) * 500);
+                const wageStep = wageMax > 50000 ? 500 : 100;
+                const signOnMax = Math.max(50000, demandedWage * 12);
+                const signOnStep = signOnMax > 200000 ? 5000 : 1000;
+
+                const jersey = club?.jerseyColor || '#888';
+                const av = (typeof AvatarGenerator !== 'undefined' && player.avatar)
+                    ? AvatarGenerator.createSVG(player.avatar, 52, jersey) : '';
+                const ovr = Math.round(player.overall || 60);
+                const ovrCls = ovr >= 90 ? 'ovr-90' : ovr >= 80 ? 'ovr-80'
+                             : ovr >= 70 ? 'ovr-70' : ovr >= 60 ? 'ovr-60'
+                             : ovr >= 50 ? 'ovr-50' : 'ovr-40';
+
+                body.innerHTML = `
+                    <div class="ch-contract-form">
+                        <div class="ch-contract-meta">
+                            <div class="cm-avatar">${av}</div>
+                            <div>
+                                <div class="cm-name">${player.flag ? player.flag + ' ' : ''}${player.name}</div>
+                                <div class="cm-sub">${this._positionDisplay(player)} · Age ${player.age} · ${player.nationality || ''}</div>
+                                <div class="cm-sub" style="margin-top:4px;">Demanding around <b style="color:#FFD700;">£${demandedWage.toLocaleString()}/wk</b></div>
+                            </div>
+                            <span class="cm-ovr ${ovrCls}">${ovr}</span>
+                        </div>
+
+                        <div class="ch-contract-row">
+                            <div>
+                                <div class="cl-lbl">Weekly wage</div>
+                                <div class="cl-hint">Base estimate £${baseWage.toLocaleString()}</div>
+                            </div>
+                            <input type="range" id="coWage"
+                                min="500" max="${wageMax}" step="${wageStep}" value="${demandedWage}">
+                            <div class="cl-val" id="coWageVal">£${demandedWage.toLocaleString()}</div>
+                        </div>
+
+                        <div class="ch-contract-row">
+                            <div>
+                                <div class="cl-lbl">Contract length</div>
+                                <div class="cl-hint">1-5 years</div>
+                            </div>
+                            <input type="range" id="coLength" min="1" max="5" step="1" value="3">
+                            <div class="cl-val" id="coLengthVal">3 years</div>
+                        </div>
+
+                        <div class="ch-contract-row">
+                            <div>
+                                <div class="cl-lbl">Signing-on fee</div>
+                                <div class="cl-hint">One-off, paid on signing</div>
+                            </div>
+                            <input type="range" id="coSignOn"
+                                min="0" max="${signOnMax}" step="${signOnStep}" value="0">
+                            <div class="cl-val" id="coSignOnVal">£0</div>
+                        </div>
+
+                        <div class="ch-contract-row">
+                            <div>
+                                <div class="cl-lbl">Yearly wage rise</div>
+                                <div class="cl-hint">Compounds — watch the cost</div>
+                            </div>
+                            <input type="range" id="coRise" min="0" max="15" step="1" value="5">
+                            <div class="cl-val" id="coRiseVal">5%</div>
+                        </div>
+
+                        <div class="ch-contract-actions">
+                            <button id="coSubmitBtn" class="ch-cta-btn">Submit Offer</button>
+                        </div>
+
+                        <div id="coResponseSlot"></div>
+                    </div>
+                `;
+
+                // Live-update slider value labels.
+                const bind = (sliderId, labelId, fmt) => {
+                    const s = document.getElementById(sliderId);
+                    const l = document.getElementById(labelId);
+                    if (!s || !l) return;
+                    const update = () => { l.textContent = fmt(parseInt(s.value, 10)); };
+                    s.addEventListener('input', update);
+                    update();
+                };
+                bind('coWage',   'coWageVal',   v => `£${v.toLocaleString()}`);
+                bind('coLength', 'coLengthVal', v => `${v} year${v === 1 ? '' : 's'}`);
+                bind('coSignOn', 'coSignOnVal', v => `£${v.toLocaleString()}`);
+                bind('coRise',   'coRiseVal',   v => `${v}%`);
+
+                // Wire back + submit.
+                const back = document.getElementById('chContractOfferBackBtn');
+                if (back) {
+                    const fresh = back.cloneNode(true);
+                    back.parentNode.replaceChild(fresh, back);
+                    fresh.addEventListener('click', () => this._navBack());
+                }
+                const submit = document.getElementById('coSubmitBtn');
+                if (submit) {
+                    submit.addEventListener('click', () => {
+                        const terms = {
+                            wage:       parseInt(document.getElementById('coWage').value, 10),
+                            lengthYears: parseInt(document.getElementById('coLength').value, 10),
+                            signOnFee:  parseInt(document.getElementById('coSignOn').value, 10),
+                            yearlyRise: parseInt(document.getElementById('coRise').value, 10),
+                        };
+                        this._submitContractOffer(player, terms, demandedWage);
+                    });
+                }
+            }
+
+            // Evaluate the offer (accept / counter / reject), then schedule
+            // its delivery for 1-14 days into the in-game future. The user
+            // sees a "pending" card until the calendar advances past the
+            // response date (which happens via _fastForwardToMatch). The
+            // outcome is pre-computed and frozen at submit time — the delay
+            // is purely a reveal, not a re-roll.
+            _submitContractOffer(player, terms, demandedWage) {
+                const evalResult = this._evaluateContractOffer(player, terms, demandedWage);
+
+                // Random delay 1-14 days. Reject is often quicker (snap
+                // decision); accept/counter takes a beat longer. Sampling
+                // is biased toward the middle of each band.
+                const day = (lo, hi) => lo + Math.floor(Math.random() * (hi - lo + 1));
+                const days = evalResult.outcome === 'rejected' ? day(1, 5)
+                           : evalResult.outcome === 'counter'  ? day(2, 10)
+                           :                                     day(3, 14);
+
+                const startISO = (typeof GameStorage !== 'undefined')
+                    ? (GameStorage.loadCurrentDate() || new Date().toISOString().slice(0, 10))
+                    : new Date().toISOString().slice(0, 10);
+                const respDate = new Date(startISO);
+                respDate.setDate(respDate.getDate() + days);
+                const responseISO = respDate.toISOString().slice(0, 10);
+
+                const offer = {
+                    id: 'off_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
+                    playerId: player.id,
+                    playerName: player.name,
+                    terms,
+                    demandedWage,
+                    submittedDate: startISO,
+                    responseDate: responseISO,
+                    delayDays: days,
+                    outcome: evalResult.outcome,
+                    response: evalResult.response,
+                };
+                this._addPendingOffer(offer);
+
+                // Re-render the view to show the pending state.
+                const body = document.getElementById('chContractOfferBody');
+                if (body) this._renderPendingOfferState(body, player, offer);
+            }
+
+            // Pure outcome calculator — no UI, no persistence. Returns
+            // { outcome: 'accepted'|'counter'|'rejected', response: { headline, body } }.
+            _evaluateContractOffer(player, terms, demandedWage) {
+                const signOnPerWeek = terms.signOnFee / Math.max(1, terms.lengthYears * 52);
+                const effectiveWeekly = terms.wage + signOnPerWeek;
+                const riseBonus = 1 + (terms.yearlyRise / 100) * 0.5;
+                const satisfaction = (effectiveWeekly * riseBonus) / Math.max(1, demandedWage);
+
+                const age = player.age ?? 25;
+                const preferredLength = age >= 32 ? 1 : age >= 29 ? 2 : age >= 24 ? 3 : 4;
+                const lengthMiss = Math.abs(terms.lengthYears - preferredLength);
+                const lengthPenalty = 1 - lengthMiss * 0.03;
+                const finalScore = satisfaction * lengthPenalty;
+
+                let outcome, headline, body;
+                if (finalScore >= 1.0) {
+                    outcome  = 'accepted';
+                    headline = '✓ Contract Agreed';
+                    body     = `${player.name} has accepted your offer of <b>£${terms.wage.toLocaleString()}/wk</b> over <b>${terms.lengthYears} year${terms.lengthYears === 1 ? '' : 's'}</b>. The paperwork is being prepared.`;
+                } else if (finalScore >= 0.80) {
+                    outcome  = 'counter';
+                    const counterWage = Math.round((demandedWage / Math.max(0.85, lengthPenalty)) / 100) * 100;
+                    headline = '… Counter Offer';
+                    body     = `${player.name} isn't quite sold. They'd sign for <b>£${counterWage.toLocaleString()}/wk</b> on the same terms. Adjust your offer and try again.`;
+                } else {
+                    outcome  = 'rejected';
+                    headline = '✗ Offer Rejected';
+                    body     = `${player.name} has walked away from the negotiating table. Your offer was a long way short of expectations.`;
+                }
+                return { outcome, response: { headline, body } };
+            }
+
+            // ─── Pending offers store ────────────────────────────────────
+            _getPendingOfferFor(playerId) {
+                if (typeof GameStorage === 'undefined') return null;
+                const list = GameStorage.loadPendingOffers();
+                return list.find(o => o.playerId === playerId) || null;
+            }
+            _addPendingOffer(offer) {
+                if (typeof GameStorage === 'undefined') return;
+                const list = GameStorage.loadPendingOffers()
+                    .filter(o => o.playerId !== offer.playerId);   // replace any existing offer
+                list.push(offer);
+                GameStorage.savePendingOffers(list);
+            }
+            _clearPendingOffer(playerId) {
+                if (typeof GameStorage === 'undefined') return;
+                const list = GameStorage.loadPendingOffers().filter(o => o.playerId !== playerId);
+                GameStorage.savePendingOffers(list);
+            }
+
+            // ─── Club finance ────────────────────────────────────────────
+            // Initialise finance for the user club + assign default contracts
+            // to any squad player that doesn't have one. Idempotent: skips
+            // clubs that already have finance set up. Called from onboarding;
+            // also lazily from the Manager's Office view for older saves.
+            _initialiseClubFinance(league) {
+                if (!Array.isArray(league)) return;
+                const user = league.find(c => c.isUserClub);
+                if (!user) return;
+                if (user.finance && typeof user.finance.cash === 'number') {
+                    this._ensureSquadContracts(user);
+                    return;
+                }
+                const budgetM = user.budget || 60;
+                user.finance = {
+                    cash:        Math.round(budgetM * 1_000_000),
+                    initialCash: Math.round(budgetM * 1_000_000),
+                    history:     [],     // newest last
+                    lastTickDate: GameStorage.loadCurrentDate?.() || null,
+                    totals: { tickets: 0, sponsorship: 0, wages: 0, operations: 0 },
+                };
+                this._ensureSquadContracts(user);
+            }
+
+            // Assign a sensible default contract to every player on the
+            // user-club roster that lacks one. Wage from Team.estimateWage;
+            // length skewed by age. Called once at onboarding and any time
+            // a roster might have unsigned-but-on-squad entries.
+            _ensureSquadContracts(club) {
+                if (!club || !Array.isArray(club.players)) return;
+                const budget = club.budget || 60;
+                const today = GameStorage.loadCurrentDate?.() || new Date().toISOString().slice(0, 10);
+                for (const p of club.players) {
+                    if (p.contract && typeof p.contract.wage === 'number') continue;
+                    const wage = Team.estimateWage(p, budget);
+                    const age = p.age || 25;
+                    const lengthYears = age >= 32 ? 1 : age >= 28 ? 2 : age >= 24 ? 3 : 4;
+                    p.contract = {
+                        wage,
+                        lengthYears,
+                        signOnFee:  0,
+                        yearlyRise: 4,
+                        signedDate: today,
+                    };
+                }
+            }
+
+            // Compute weekly wage bill — sum of contract wages across the
+            // user squad. Falls back to estimateWage for unsigned players
+            // (defensive; _ensureSquadContracts should have filled them).
+            _weeklyWageBill(club) {
+                if (!club || !Array.isArray(club.players)) return 0;
+                const budget = club.budget || 60;
+                return club.players.reduce((s, p) => {
+                    const w = p.contract?.wage ?? Team.estimateWage(p, budget);
+                    return s + w;
+                }, 0);
+            }
+
+            // Operations cost per week — staff, stadium upkeep, training
+            // ground, travel. Scales with stadium capacity (which itself
+            // tracks budget). Anchor: 25k capacity ≈ £37k/wk.
+            _weeklyOperationsCost(club) {
+                const budget = club.budget || 60;
+                // Approximate cap from _stadiumInfo formula
+                const cap = Math.round(7000 + (budget / 100) * 35000 + Math.pow(budget / 100, 1.7) * 12000);
+                return Math.round(cap * 1.5);
+            }
+
+            // Sponsorship trickle per week — flat seasonal rate spread over
+            // 52 weeks. Anchor: 60M budget ≈ £58k/wk; better league rank
+            // adds a small premium (top of table = up to +25%).
+            _weeklySponsorshipIncome(club, leagueRank, leagueSize) {
+                const budget = club.budget || 60;
+                const annual = budget * 50_000;     // 60M → £3M/yr
+                const rankBoost = (leagueRank && leagueSize)
+                    ? 1.0 + (1 - (leagueRank - 1) / Math.max(1, leagueSize - 1)) * 0.25
+                    : 1.0;
+                return Math.round((annual / 52) * rankBoost);
+            }
+
+            // Estimate match-day attendance + revenue. Form scales attendance
+            // between 45% and 110% of capacity by league rank (1st → high,
+            // bottom → low). Ticket price = standard band (premium ignored
+            // for simplicity; weighted blend would be marginal).
+            _matchDayTicketIncome(club, leagueRank, leagueSize) {
+                const budget = club.budget || 60;
+                const cap = Math.round(7000 + (budget / 100) * 35000 + Math.pow(budget / 100, 1.7) * 12000);
+                const ticket = Math.round(10 + budget * 0.45);   // £/seat
+                const rankPct = (leagueRank && leagueSize)
+                    ? (leagueRank - 1) / Math.max(1, leagueSize - 1)
+                    : 0.5;
+                const formFactor = 1.10 - rankPct * 0.65;        // 1st: 1.10, last: 0.45
+                const attendance = Math.round(cap * Math.max(0.30, formFactor));
+                return Math.max(0, attendance * ticket);
+            }
+
+            // Apply one finance "tick" — runs after each user match-day
+            // result is persisted. Income (tickets when home + sponsorship
+            // for the days elapsed) and expenses (wages + ops for the
+            // elapsed period) are both applied to cash + logged in history.
+            _applyFinanceForMatchDay() {
+                if (typeof GameStorage === 'undefined') return;
+                const league = GameStorage.loadLeague();
+                if (!Array.isArray(league)) return;
+                const user = league.find(c => c.isUserClub);
+                if (!user) return;
+                this._initialiseClubFinance(league);    // lazy-init for older saves
+
+                const lastRound = this._lastPlayedRound;
+                if (!lastRound) return;
+                const userMatch = (lastRound.matches || [])
+                    .find(m => m.home === user.clubName || m.away === user.clubName);
+                if (!userMatch) return;
+                const isHome = userMatch.home === user.clubName;
+
+                const today = GameStorage.loadCurrentDate?.() || new Date().toISOString().slice(0, 10);
+                const fin = user.finance;
+                // Days since last tick — for the very first tick we span
+                // from kickoff (≈ 8wk into pre-season → first match).
+                let days = 7;
+                if (fin.lastTickDate) {
+                    try {
+                        const ms = new Date(today) - new Date(fin.lastTickDate);
+                        days = Math.max(1, Math.round(ms / 86400000));
+                    } catch (e) {}
+                }
+
+                // Standings-driven scalars
+                const sorted = (typeof LeagueGenerator !== 'undefined')
+                    ? LeagueGenerator.sortTable(league) : league.slice();
+                const rank = sorted.findIndex(c => c.clubName === user.clubName) + 1 || sorted.length;
+                const size = sorted.length;
+
+                const weeks = days / 7;
+                const months = days / 30;
+
+                // ── Income ───────────────────────────────────────────────
+                const tickets = isHome ? this._matchDayTicketIncome(user, rank, size) : 0;
+                const sponsorship = Math.round(this._weeklySponsorshipIncome(user, rank, size) * weeks);
+
+                // ── Expenses ────────────────────────────────────────────
+                const wagesWk = this._weeklyWageBill(user);
+                const wages   = Math.round(wagesWk * weeks);
+                const opsWk   = this._weeklyOperationsCost(user);
+                const ops     = Math.round(opsWk * weeks);
+
+                const net = tickets + sponsorship - wages - ops;
+                fin.cash += net;
+                fin.lastTickDate = today;
+                fin.totals.tickets     += tickets;
+                fin.totals.sponsorship += sponsorship;
+                fin.totals.wages       += wages;
+                fin.totals.operations  += ops;
+
+                // History entries — newest last so the office view shows
+                // most-recent items at the top after a reverse.
+                const push = (type, amount, note) => fin.history.push({ date: today, type, amount, note });
+                if (tickets)     push('tickets',     tickets,     `Match-day vs ${isHome ? userMatch.away : userMatch.home}`);
+                if (sponsorship) push('sponsorship', sponsorship, `${Math.round(weeks * 10) / 10}wk sponsorship`);
+                if (wages)       push('wages',      -wages,      `${Math.round(weeks * 10) / 10}wk wages bill`);
+                if (ops)         push('operations', -ops,        `${Math.round(weeks * 10) / 10}wk operations`);
+                // Trim history to last 50 entries to keep storage bounded.
+                if (fin.history.length > 50) fin.history = fin.history.slice(-50);
+
+                GameStorage.saveLeague(league);
+            }
+
+            // Decrement injury (by days elapsed) and suspension (by 1
+            // match) for every player on every club roster. Clears the
+            // field when remaining ≤ 0. Runs once per match-day cycle.
+            _tickPlayerStatuses() {
+                if (typeof GameStorage === 'undefined') return;
+                const league = GameStorage.loadLeague();
+                if (!Array.isArray(league)) return;
+                const today = GameStorage.loadCurrentDate?.() || null;
+
+                let changed = false;
+                for (const club of league) {
+                    if (!Array.isArray(club.players)) continue;
+                    for (const p of club.players) {
+                        if (p.injury) {
+                            // Drain days. Days-since-tick is approximated from
+                            // the injury start (or fall back to a 7-day step).
+                            let days = 7;
+                            if (today && p.injury.startDate) {
+                                try {
+                                    const ms = new Date(today) - new Date(p.injury.startDate);
+                                    const elapsed = Math.max(0, Math.round(ms / 86400000));
+                                    days = Math.max(1, elapsed - (p.injury._lastElapsed || 0));
+                                    p.injury._lastElapsed = elapsed;
+                                } catch (e) {}
+                            }
+                            p.injury.daysRemaining = Math.max(0, (p.injury.daysRemaining || 0) - days);
+                            if (p.injury.daysRemaining <= 0) {
+                                p.injury = null;
+                            }
+                            changed = true;
+                        }
+                        if (p.suspension && (p.suspension.matchesRemaining || 0) > 0) {
+                            p.suspension.matchesRemaining -= 1;
+                            if (p.suspension.matchesRemaining <= 0) p.suspension = null;
+                            changed = true;
+                        }
+                    }
+                }
+                if (changed) GameStorage.saveLeague(league);
+            }
+
+            // Intrinsic wage demand for a player — what they think they're
+            // worth, before any offering club's perspective. Used both by
+            // the user-facing offer form and by the CPU bidding simulator
+            // so all offers are evaluated against the same yardstick.
+            _playerDemandedWage(player, refBudget) {
+                const budget = refBudget || (this.playerTeam?.budget || 60);
+                const base = Team.estimateWage(player, budget);
+                let mult = 1.0;
+                if (typeof PlayerPersonality !== 'undefined' && player.personality) {
+                    const ev = PlayerPersonality.evaluateWageNegotiation?.(player, player.personality, budget);
+                    mult = ev?.demandMultiplier || 1.0;
+                }
+                return Math.round(base * mult / 100) * 100;
+            }
+
+            // ─── Free-agent market simulator (Tier 3 — full CPU bidding) ─
+            // Called once per match-day calendar advance from
+            // _fastForwardToMatch. Every CPU club scouts the free-agent pool;
+            // those willing to bid put forward terms. For each player, the
+            // best accepted bid (highest wage satisfaction) wins. If the
+            // user has a pending offer that the player would prefer, the
+            // user keeps it; otherwise the CPU signs and the user gets a
+            // poach bulletin queued for the next news cycle.
+            _simulateFreeAgentMarket() {
+                if (typeof GameStorage === 'undefined') return;
+                const freeAgents = GameStorage.loadFreeAgents();
+                const league     = GameStorage.loadLeague();
+                if (!Array.isArray(freeAgents) || !freeAgents.length) return;
+                if (!Array.isArray(league)     || !league.length)     return;
+
+                const cpuClubs = league.filter(c => !c.isUserClub);
+                const pending  = GameStorage.loadPendingOffers();
+                const bulletins = [];
+                const signedIds = new Set();
+
+                for (const player of freeAgents) {
+                    if (signedIds.has(player.id)) continue;
+
+                    // Intrinsic demanded wage — same for every offer evaluation.
+                    const demanded = this._playerDemandedWage(player, this.playerTeam?.budget || 60);
+
+                    // Collect CPU bids that the player would accept.
+                    const cpuBids = [];
+                    for (const club of cpuClubs) {
+                        if (!Team.cpuConsidersFreeAgent(player, club)) continue;
+                        const terms = Team.cpuOfferTermsForFreeAgent(player, club);
+                        const res = this._evaluateContractOffer(player, terms, demanded);
+                        if (res.outcome === 'accepted') {
+                            // Satisfaction: effective weekly wage vs. demanded.
+                            const signOnPerWk = terms.signOnFee / Math.max(1, terms.lengthYears * 52);
+                            const eff = (terms.wage + signOnPerWk) * (1 + terms.yearlyRise / 100 * 0.5);
+                            cpuBids.push({ club, terms, sat: eff / demanded });
+                        }
+                    }
+                    if (!cpuBids.length) continue;
+                    cpuBids.sort((a, b) => b.sat - a.sat);
+                    const best = cpuBids[0];
+
+                    // User's pending offer satisfaction — if the player
+                    // already prefers the user's deal, leave the offer alone.
+                    const userOffer = pending.find(o => o.playerId === player.id);
+                    if (userOffer && userOffer.outcome === 'accepted') {
+                        const u = userOffer.terms;
+                        const signOnPerWk = u.signOnFee / Math.max(1, u.lengthYears * 52);
+                        const eff = (u.wage + signOnPerWk) * (1 + u.yearlyRise / 100 * 0.5);
+                        const userSat = eff / Math.max(1, userOffer.demandedWage);
+                        if (userSat >= best.sat) continue;     // user wins, no poach
+                    }
+
+                    // CPU wins — player signs with `best.club`.
+                    signedIds.add(player.id);
+                    this._signFreeAgentToClub(player, best.club, best.terms, league);
+                    // Bulletin if the user was in the running.
+                    if (userOffer) {
+                        bulletins.push(this._buildFreeAgentPoachBulletin(player, best.club, best.terms, userOffer));
+                        // Clear the pending offer — the player is gone.
+                        const idx = pending.findIndex(o => o.playerId === player.id);
+                        if (idx >= 0) pending.splice(idx, 1);
+                    }
+                }
+
+                if (signedIds.size > 0) {
+                    GameStorage.saveFreeAgents(freeAgents.filter(p => !signedIds.has(p.id)));
+                    GameStorage.saveLeague(league);
+                    GameStorage.savePendingOffers(pending);
+                }
+                if (bulletins.length) {
+                    if (!this.eventQueue) this.eventQueue = [];
+                    // Push to back of queue so user reads them on their next
+                    // Next-Event click. Each is logged into bulletin history
+                    // when rendered (via _appendBulletinHistory).
+                    bulletins.forEach(b => this.eventQueue.push({ type: 'social', event: b }));
+                }
+            }
+
+            // Move a free agent onto a CPU club's roster + tag with contract
+            // terms. Updates the league entry in place; caller persists.
+            _signFreeAgentToClub(player, club, terms, league) {
+                const target = league.find(c => c.clubName === club.clubName);
+                if (!target) return;
+                if (!Array.isArray(target.players)) target.players = [];
+                // Take a roster shirt number — lowest unused 1-30, else 30+.
+                const taken = new Set(target.players.map(p => p.number).filter(n => n != null));
+                let num = 1; while (taken.has(num) && num < 99) num++;
+                const signedISO = GameStorage.loadCurrentDate() || new Date().toISOString().slice(0, 10);
+                const signed = {
+                    ...player,
+                    number: num,
+                    contract: {
+                        wage:        terms.wage,
+                        lengthYears: terms.lengthYears,
+                        signOnFee:   terms.signOnFee,
+                        yearlyRise:  terms.yearlyRise,
+                        signedDate:  signedISO,
+                    },
+                };
+                target.players.push(signed);
+            }
+
+            // Construct a "rival signed your target" bulletin event in the
+            // same shape SocialEvents.pickWeek would produce, so the existing
+            // event queue + render path picks it up unchanged. Uses `media`
+            // category (transfer story) and `scope: 'info'` so the morale
+            // applier skips it.
+            _buildFreeAgentPoachBulletin(player, signingClub, cpuTerms, userOffer) {
+                const flag = player.flag ? player.flag + ' ' : '';
+                const cw = cpuTerms.wage.toLocaleString();
+                const cl = cpuTerms.lengthYears;
+                const uw = userOffer?.terms?.wage?.toLocaleString() || '—';
+                return {
+                    id:        'poach_' + player.id + '_' + Date.now(),
+                    category:  'media',
+                    icon:      '🔁',
+                    scope:     'info',
+                    eventType: 'transferRumor',    // no morale impact on user squad
+                    player:    null,
+                    headline:  `${flag}${player.name} signs for ${signingClub.clubName}`,
+                    body:      `Your contract talks with ${player.name} have collapsed. ` +
+                               `${signingClub.clubName} have completed a deal worth ` +
+                               `<b>£${cw}/wk</b> over <b>${cl} year${cl === 1 ? '' : 's'}</b>, ` +
+                               `which the player chose ahead of your offer of <b>£${uw}/wk</b>.`,
+                };
+            }
+
+            // True once the in-game date has passed the offer's response date.
+            _isOfferDue(offer) {
+                if (!offer?.responseDate) return false;
+                const now = (typeof GameStorage !== 'undefined')
+                    ? GameStorage.loadCurrentDate() : null;
+                return !!(now && now >= offer.responseDate);
+            }
+
+            // Renders either the "awaiting response" countdown card or the
+            // revealed outcome card, depending on whether the response date
+            // has arrived. Includes a "Submit another offer" reset button
+            // once the response is in.
+            _renderPendingOfferState(body, player, offer) {
+                const isDue = this._isOfferDue(offer);
+                const jersey = this.playerTeam?.jerseyColor || '#888';
+                const av = (typeof AvatarGenerator !== 'undefined' && player.avatar)
+                    ? AvatarGenerator.createSVG(player.avatar, 52, jersey) : '';
+                const ovr = Math.round(player.overall || 60);
+                const ovrCls = ovr >= 90 ? 'ovr-90' : ovr >= 80 ? 'ovr-80'
+                             : ovr >= 70 ? 'ovr-70' : ovr >= 60 ? 'ovr-60'
+                             : ovr >= 50 ? 'ovr-50' : 'ovr-40';
+
+                const fmtDate = (iso) => { try { return this._formatDate(iso); } catch { return iso; } };
+                const t = offer.terms;
+                const termsLine = `£${t.wage.toLocaleString()}/wk · ${t.lengthYears}yr · sign-on £${t.signOnFee.toLocaleString()} · ${t.yearlyRise}%/yr`;
+
+                // Days remaining until the player responds.
+                let daysRemaining = 0;
+                try {
+                    const now = (typeof GameStorage !== 'undefined') ? GameStorage.loadCurrentDate() : null;
+                    if (now) {
+                        const ms = new Date(offer.responseDate) - new Date(now);
+                        daysRemaining = Math.max(0, Math.round(ms / 86400000));
+                    }
+                } catch (e) {}
+
+                const stateBlock = isDue
+                    ? `
+                        <div class="ch-contract-response ${offer.outcome}">
+                            <div class="cr-head">${offer.response.headline}</div>
+                            <div class="cr-body">${offer.response.body}</div>
+                        </div>
+                        <div class="ch-contract-actions">
+                            <button id="coResetBtn" class="ch-cta-btn">Submit another offer</button>
+                        </div>`
+                    : `
+                        <div class="ch-contract-response counter">
+                            <div class="cr-head">⏳ Offer Sent — Awaiting Response</div>
+                            <div class="cr-body">
+                                You submitted on <b>${fmtDate(offer.submittedDate)}</b>.
+                                ${player.name}'s agent has indicated a response by <b>${fmtDate(offer.responseDate)}</b>
+                                (<b>${daysRemaining}</b> day${daysRemaining === 1 ? '' : 's'} from now).
+                                Play through fixtures to advance the calendar.
+                            </div>
+                        </div>`;
+
+                body.innerHTML = `
+                    <div class="ch-contract-form">
+                        <div class="ch-contract-meta">
+                            <div class="cm-avatar">${av}</div>
+                            <div>
+                                <div class="cm-name">${player.flag ? player.flag + ' ' : ''}${player.name}</div>
+                                <div class="cm-sub">${this._positionDisplay(player)} · Age ${player.age} · ${player.nationality || ''}</div>
+                                <div class="cm-sub" style="margin-top:4px;">Your offer: <b style="color:#FFD700;">${termsLine}</b></div>
+                            </div>
+                            <span class="cm-ovr ${ovrCls}">${ovr}</span>
+                        </div>
+                        ${stateBlock}
+                    </div>
+                `;
+
+                // Wire back + reset.
+                const back = document.getElementById('chContractOfferBackBtn');
+                if (back) {
+                    const fresh = back.cloneNode(true);
+                    back.parentNode.replaceChild(fresh, back);
+                    fresh.addEventListener('click', () => this._navBack());
+                }
+                const reset = document.getElementById('coResetBtn');
+                if (reset) {
+                    reset.addEventListener('click', () => {
+                        this._clearPendingOffer(player.id);
+                        this._renderContractOfferView(player);
+                    });
+                }
+            }
+
+            // Every league club — crest, name, city, budget. Click → visit
+            // that club's clubhouse (uses the existing _wireClubLinks hook).
+            _renderSearchClubs(body) {
+                const league = (typeof GameStorage !== 'undefined') ? GameStorage.loadLeague() : [];
+                if (!league || !league.length) {
+                    body.innerHTML = `<div class="tm-hist-empty">No clubs loaded.</div>`;
+                    return;
+                }
+                const crest = (c) => (typeof CrestGenerator !== 'undefined')
+                    ? CrestGenerator.generateSVG(c.crestSeed, c.jerseyColor, 28) : '';
+                body.innerHTML = `
+                    <div class="ch-search-list">
+                        <div class="ch-search-row header clubs">
+                            <span></span>
+                            <span class="cs-name">Club</span>
+                            <span class="cs-city">City</span>
+                            <span class="cs-budget">Budget</span>
+                        </div>
+                        ${league.map(c => `
+                            <div class="ch-search-row clubs ${c.isUserClub ? 'user-club' : ''}">
+                                <span class="cs-crest">${crest(c)}</span>
+                                <span class="cs-name club-link" data-club-name="${c.clubName}">${c.clubName}</span>
+                                <span class="cs-city">${c.cityName || '—'}</span>
+                                <span class="cs-budget">£${c.budget || 0}M</span>
+                            </div>
+                        `).join('')}
+                    </div>
+                `;
+                this._wireClubLinks(body);
+            }
+
+            // SEA_NATIONS reference — flag, name, league name, kickoff date,
+            // city count. Read-only for now; later this could filter players
+            // by nation, show league standings cross-save, etc.
+            _renderSearchNations(body) {
+                const list = (typeof SEA_NATIONS !== 'undefined') ? SEA_NATIONS : [];
+                if (!list.length) {
+                    body.innerHTML = `<div class="tm-hist-empty">No nation data loaded.</div>`;
+                    return;
+                }
+                const monthName = (m) => ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][(m||1)-1];
+                body.innerHTML = `
+                    <div class="ch-search-list">
+                        <div class="ch-search-row header nations">
+                            <span class="cs-flag"></span>
+                            <span class="cs-name">Nation</span>
+                            <span class="cs-league">League</span>
+                            <span class="cs-kick">Kickoff</span>
+                            <span class="cs-cities">Cities</span>
+                        </div>
+                        ${list.map(n => `
+                            <div class="ch-search-row nations">
+                                <span class="cs-flag">${n.flag || ''}</span>
+                                <span class="cs-name">${n.name}</span>
+                                <span class="cs-league">${n.leagueName || '—'}</span>
+                                <span class="cs-kick">${n.leagueStart ? monthName(n.leagueStart.month) + ' ' + n.leagueStart.day : '—'}</span>
+                                <span class="cs-cities">${(n.cities || []).length}</span>
+                            </div>
+                        `).join('')}
+                    </div>
+                `;
+            }
+
+            // ─── Manager's Office (finance dashboard) ────────────────────
+            // Shows current bank balance, season-to-date income/expense
+            // breakdown, and the recent transaction ledger. Lazy-inits the
+            // finance object for saves that pre-date this feature.
+            _renderManagersOffice() {
+                const body = document.getElementById('chOfficeBody');
+                if (!body) return;
+                const league = (typeof GameStorage !== 'undefined') ? GameStorage.loadLeague() : null;
+                if (!Array.isArray(league)) {
+                    body.innerHTML = `<div class="ch-office-empty">No club data loaded yet.</div>`;
+                    return;
+                }
+                this._initialiseClubFinance(league);
+                GameStorage.saveLeague(league);
+
+                const user = league.find(c => c.isUserClub);
+                const fin = user?.finance;
+                if (!fin) {
+                    body.innerHTML = `<div class="ch-office-empty">No finance data available.</div>`;
+                    return;
+                }
+
+                const fmt = (n) => '£' + Math.round(n).toLocaleString();
+                const fmtSigned = (n) => (n >= 0 ? '+' : '−') + fmt(Math.abs(n));
+
+                const t = fin.totals;
+                const totalIncome  = (t.tickets || 0) + (t.sponsorship || 0);
+                const totalExpense = (t.wages || 0)   + (t.operations  || 0);
+                const pnl = totalIncome - totalExpense;
+                const cashDelta = fin.cash - (fin.initialCash || 0);
+                const deltaCls = cashDelta >= 0 ? 'pos' : 'neg';
+
+                // Projected weekly burn — useful at-a-glance scan.
+                const sorted = (typeof LeagueGenerator !== 'undefined')
+                    ? LeagueGenerator.sortTable(league) : league.slice();
+                const rank = sorted.findIndex(c => c.clubName === user.clubName) + 1 || sorted.length;
+                const size = sorted.length;
+                const wkWages = this._weeklyWageBill(user);
+                const wkOps   = this._weeklyOperationsCost(user);
+                const wkSpons = this._weeklySponsorshipIncome(user, rank, size);
+                const wkBurn  = wkSpons - wkWages - wkOps;     // tickets are bursty, not weekly
+
+                const ledger = (fin.history || []).slice(-20).reverse();
+                const ledgerHtml = ledger.length
+                    ? ledger.map(h => {
+                        const cls = h.amount >= 0 ? 'pos' : 'neg';
+                        return `<div class="ol-row">
+                            <span class="ol-date">${this._formatDate(h.date)}</span>
+                            <span class="ol-note">${h.note || h.type}</span>
+                            <span class="ol-amt ${cls}">${fmtSigned(h.amount)}</span>
+                        </div>`;
+                    }).join('')
+                    : `<div class="ch-office-empty">No transactions yet — play a match to start the ledger.</div>`;
+
+                body.innerHTML = `
+                    <div class="ch-office">
+                        <div class="ch-office-balance">
+                            <div class="obh-lbl">Cash balance</div>
+                            <div class="obh-val">${fmt(fin.cash)}</div>
+                            <div class="obh-sub">
+                                Net since career start:
+                                <span class="obh-delta ${deltaCls}">${fmtSigned(cashDelta)}</span>
+                                ·  Weekly run-rate (excl. tickets):
+                                <span class="obh-delta ${wkBurn >= 0 ? 'pos' : 'neg'}">${fmtSigned(wkBurn)}</span>
+                            </div>
+                        </div>
+
+                        <div class="ch-office-grid">
+                            <div class="ch-office-card income">
+                                <div class="oc-head">Income (to date)</div>
+                                <div class="oc-row"><span>Match tickets</span><span class="oc-val pos">${fmt(t.tickets || 0)}</span></div>
+                                <div class="oc-row"><span>Sponsorship</span><span class="oc-val pos">${fmt(t.sponsorship || 0)}</span></div>
+                                <div class="oc-row total"><span>Total</span><span class="oc-val pos">${fmt(totalIncome)}</span></div>
+                            </div>
+                            <div class="ch-office-card expenses">
+                                <div class="oc-head">Expenses (to date)</div>
+                                <div class="oc-row"><span>Wages</span><span class="oc-val">${fmt(t.wages || 0)}</span></div>
+                                <div class="oc-row"><span>Operations</span><span class="oc-val">${fmt(t.operations || 0)}</span></div>
+                                <div class="oc-row total"><span>Total</span><span class="oc-val">${fmt(totalExpense)}</span></div>
+                            </div>
+                        </div>
+
+                        <div class="ch-office-grid">
+                            <div class="ch-office-card">
+                                <div class="oc-head">Profit / Loss</div>
+                                <div class="oc-row"><span>Income − Expenses</span>
+                                    <span class="oc-val" style="color:${pnl >= 0 ? '#86EFAC' : '#EF4444'};">${fmtSigned(pnl)}</span></div>
+                            </div>
+                            <div class="ch-office-card">
+                                <div class="oc-head">Weekly outlook</div>
+                                <div class="oc-row"><span>Wages</span><span class="oc-val" style="color:#EF4444;">${fmt(wkWages)}</span></div>
+                                <div class="oc-row"><span>Operations</span><span class="oc-val" style="color:#EF4444;">${fmt(wkOps)}</span></div>
+                                <div class="oc-row"><span>Sponsorship</span><span class="oc-val" style="color:#86EFAC;">${fmt(wkSpons)}</span></div>
+                            </div>
+                        </div>
+
+                        <div class="ch-office-ledger">
+                            <div class="olh">Recent transactions</div>
+                            ${ledgerHtml}
+                        </div>
+                    </div>
+                `;
+            }
+
             // Navigate to the bulletin-history clubhouse view (right pane).
             // Uses the standard _navigateTo + _setClubhouseView pattern so
             // Back / Forward nav respects it. The view sits "on top of" the
@@ -4099,6 +5604,11 @@
                         if (typeof GameStorage !== 'undefined' && endISO) {
                             GameStorage.saveCurrentDate(endISO);
                         }
+                        // CPU clubs scout the free-agent pool this cycle.
+                        // Runs after date save so pending-offer due-checks
+                        // use the new calendar. Bulletins (if any) go onto
+                        // the event queue for the user's next news cycle.
+                        this._simulateFreeAgentMarket();
                         this._recoverConditionOverDays(totalDays);
                         this._refreshDateLabel();
                         overlay.classList.remove('active');
@@ -4122,6 +5632,12 @@
                 this._showSimOverlay('Simulating other matches…', 1200, () => {
                     // (a) record the user's match result + (b) simulate the rest.
                     this._persistRoundResults();
+                    // (a.4) tick player statuses — drain injury days remaining
+                    // by days elapsed; decrement suspension matches by 1.
+                    this._tickPlayerStatuses();
+                    // (a.5) finance tick — tickets (if home), sponsorship,
+                    // wages, operations. Drives the Manager's Office numbers.
+                    this._applyFinanceForMatchDay();
                     // (c) reset the live match state so the player team / tactics
                     //     reload cleanly when the user next opens Tactics or Play.
                     this.reset();
@@ -4254,6 +5770,15 @@
                 if (!listEl || !team?.players) return;
                 this._hideSquadDetail();
 
+                // Backfill default contracts on the user's own squad so the
+                // detail view can show wage/length (saves that pre-date the
+                // contract system don't have them). Persist immediately so
+                // the Manager's Office wage bill sees the same numbers.
+                if (team === this.playerTeam && this._ensureSquadContracts) {
+                    this._ensureSquadContracts(team);
+                    try { GameStorage?.savePlayerTeam?.(this.playerTeam.serialize()); } catch (e) {}
+                }
+
                 const isOwnTeam = !this._visitingClub;
                 const isOn   = id => isOwnTeam && team.onField?.some(p => p.id === id);
                 const isBench = id => isOwnTeam && team.bench?.some(p => p.id === id);
@@ -4383,7 +5908,8 @@
                         if (key === 'num')  return `<span class="csc-num">${p.number ?? '·'}</span>`;
                         if (key === 'name') {
                             const flag = p.flag ? `<span class="csc-flag">${p.flag}</span>` : '';
-                            return `<span class="csc-name">${flag}${p.name}</span>`;
+                            const status = this._playerStatusIcons(p);
+                            return `<span class="csc-name">${flag}${p.name}${status}</span>`;
                         }
                         if (key === 'pos')  return `<span class="csc-pos">${this._positionDisplay(p)}</span>`;
                         if (key === 'age')  return `<span class="csc-age">${p.age ?? '·'}</span>`;
@@ -4587,91 +6113,9 @@
             _renderSquadDetail(player) {
                 const inner = document.getElementById('chSquadDetailInner');
                 if (!inner) return;
-                if (!player) {
-                    inner.innerHTML = '';
-                    return;
-                }
-
-                const ovr = Math.round(player.overall || 60);
-                const ovrCls = ovr >= 90 ? 'ovr-90' : ovr >= 80 ? 'ovr-80'
-                             : ovr >= 70 ? 'ovr-70' : ovr >= 60 ? 'ovr-60'
-                             : ovr >= 50 ? 'ovr-50' : 'ovr-40';
-                const av = (typeof AvatarGenerator !== 'undefined' && player.avatar)
-                    ? AvatarGenerator.createSVG(player.avatar, 84, this.playerTeam.jerseyColor)
-                    : '';
-
-                // Visible CM 03/04 attribute groups (everything but hidden + aliases)
-                const ATTR_GROUPS = [
-                    { label: 'Physical',    keys: ['pace', 'stamina', 'strength'] },
-                    { label: 'Mental',      keys: ['composure', 'determination', 'anticipation',
-                                                   'vision', 'creativity', 'offTheBall', 'positioning'] },
-                    { label: 'Technical',   keys: ['finishing', 'passing', 'dribbling', 'crossing',
-                                                   'heading', 'tackling', 'marking'] },
-                    { label: 'Goalkeeping', keys: ['reflexes', 'handling'] },
-                ];
-                const attrLabel = k => k
-                    .replace(/([A-Z])/g, ' $1')         // camelCase → spaced
-                    .replace(/^./, s => s.toUpperCase());
-                const attrColor = v =>
-                    v >= 85 ? '#16A34A' : v >= 70 ? '#86EFAC'
-                  : v >= 55 ? '#A0A0A0' : v >= 40 ? '#FACC15' : '#EF4444';
-                const attrRow = k => {
-                    const v = Math.round(player[k] || 0);
-                    return `<div class="ch-attr-row">
-                        <span>${attrLabel(k)}</span>
-                        <span class="ch-attr-bar"><div style="width:${v}%;background:${attrColor(v)};"></div></span>
-                        <span class="ch-attr-val">${v}</span>
-                    </div>`;
-                };
-                const groupSection = g => `
-                    <div class="ch-detail-section">
-                        <div class="ch-detail-section-head">${g.label}</div>
-                        <div class="ch-attr-grid">${g.keys.map(attrRow).join('')}</div>
-                    </div>`;
-
-                // Position summary — natural + secondary list
-                const secondaries = (player.secondaryPositions || []).filter(Boolean);
-                const positionsHtml = `
-                    <div class="ch-detail-section">
-                        <div class="ch-detail-section-head">Positions</div>
-                        <div class="ch-pos-list">
-                            <span class="ch-pos-pill ch-pos-natural">${player.naturalPosition || player.position || '?'} · Natural</span>
-                            ${secondaries.map(s => `<span class="ch-pos-pill">${s} · Secondary</span>`).join('')}
-                        </div>
-                    </div>`;
-
-                // Form (PES-style morale arrow + label)
-                const moraleHtml = `
-                    <div class="ch-detail-section">
-                        <div class="ch-detail-section-head">Form</div>
-                        <div class="ch-form-row">
-                            ${this._moraleArrowSVG(player.morale, 22)}
-                            <span style="color:${this._moraleColor(player.morale)}; font-weight: 700; letter-spacing: 0.4px;">${this._moraleLabel(player.morale)}</span>
-                        </div>
-                    </div>`;
-
-                const career = `${player.appearances || 0} apps · ${player.goals || 0} g · ${player.assists || 0} a`;
-
-                inner.innerHTML = `
-                    <div class="ch-detail-head">
-                        <div class="ch-detail-avatar">${av}</div>
-                        <div class="ch-detail-titles">
-                            <div class="ch-detail-name">${player.flag ? player.flag + ' ' : ''}${player.name}</div>
-                            <div class="ch-detail-pos">${player.nationality ? player.nationality + ' · ' : ''}${this._positionDisplay(player)}
-                                <span class="ch-ovr ${ovrCls}">${ovr}</span>
-                            </div>
-                            <div class="ch-detail-bio">Age ${player.age ?? '?'} · ${player.height ?? '?'} cm · ${this._footDisplay(player.foot)}${
-                                this._isOutOfPosition(player)
-                                    ? ` · <span style="color:#FF9500;">⚠ playing ${player.position}</span>`
-                                    : ''
-                            }</div>
-                            <div class="ch-detail-bio" style="margin-top:6px;">#${player.number ?? '·'} · ${career}</div>
-                        </div>
-                    </div>
-                    ${positionsHtml}
-                    ${moraleHtml}
-                    ${ATTR_GROUPS.map(groupSection).join('')}
-                `;
+                if (!player) { inner.innerHTML = ''; return; }
+                inner.innerHTML = this._buildPlayerDetailHTML(player);
+                this._wirePerformancePagination(player);
             }
 
             // ─── Navigation stack (back / forward) ─────────────────────────
@@ -7093,12 +8537,24 @@
                 const minute = this.rules.getMatchMinute(this.timeRemaining);
                 const teamLabel = team === 'player' ? 'Your team' : 'CPU';
 
+                // Helper — instant pitch-card-icon update for the booked
+                // player (otherwise it would lag the next 5-tick refresh).
+                const flashCardIcon = (kind) => {
+                    if (!this.pitchRenderer) return;
+                    const list = teamObj.onField || [];
+                    const idx = list.findIndex(x => x.id === player.id);
+                    if (idx < 0) return;
+                    const slotId = team === 'player' ? idx : 100 + idx;
+                    this.pitchRenderer.updateCardIcon(slotId, kind);
+                };
+
                 if (result.cardType === 'yellow') {
                     const count = this.rules.yellowCount(player);
                     this.cardData[team].push({ player: player.name, type: 'yellow', time: minute });
                     this._addStat(player, 'yellowCards');
                     this._applyPersonality(player, 'yellowCard');
                     this.audio?.yellowCard();
+                    flashCardIcon('yellow');
                     this.addEvent(
                         `🟡 YELLOW CARD (${minute}') — <b class="ev-name">${player.name}</b> is booked!` +
                         (count === 1 ? ' One more and they walk.' : ''),
@@ -7111,6 +8567,8 @@
                     this._addStat(player, 'redCards');
                     this._applyPersonality(player, 'sentOff');
                     this.audio?.redCard();
+                    flashCardIcon('red');
+                    player.suspension = { matchesRemaining: 1, reason: 'second yellow' };
                     this.dramatic?.play('redCard', { name: player.name, minute, kind: 'second' });
                     this.addEvent(
                         `🟡🔴 SECOND YELLOW (${minute}') — <b class="ev-name">${player.name}</b> is sent off!`,
@@ -7128,6 +8586,8 @@
                     this._addStat(player, 'redCards');
                     this._applyPersonality(player, 'sentOff');
                     this.audio?.redCard();
+                    flashCardIcon('red');
+                    player.suspension = { matchesRemaining: 2, reason: 'red card' };
                     this.dramatic?.play('redCard', { name: player.name, minute, kind: 'red' });
                     this.addEvent(
                         `🔴 RED CARD (${minute}') — <b class="ev-name">${player.name}</b> is sent off!`,
@@ -7168,6 +8628,19 @@
                     this.addEvent(`⚠️ <b class="ev-name">${injuredPlayer.name}</b> takes a knock but plays on (auto-sub disabled).`, 'injury', team);
                     return;
                 }
+                // Assign a persistent injury — surface in Squad / Player
+                // Details. Severity bands: a "stretchered off" is at least
+                // a 2-3 week absence; the worst rolls are season-enders.
+                const days = severity < 0.85 ? Random.gaussianInt(14, 5, 7, 28)
+                           : severity < 0.95 ? Random.gaussianInt(45, 15, 21, 75)
+                           :                   Random.gaussianInt(120, 30, 60, 200);
+                const today = (typeof GameStorage !== 'undefined') ? GameStorage.loadCurrentDate?.() : null;
+                injuredPlayer.injury = {
+                    daysRemaining: days,
+                    startDate: today,
+                    description: severity < 0.85 ? 'Knock' : severity < 0.95 ? 'Strain' : 'Serious injury',
+                };
+
                 const canSub = teamObj.bench.length > 0 && this.rules.canSubstitute(team);
                 if (canSub) {
                     // Prefer same-type replacement (GK for GK, outfield for outfield)

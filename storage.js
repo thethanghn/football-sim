@@ -23,6 +23,8 @@ class GameStorage {
         league:      'league',        // the generated 10-club league + standings
         fixtures:    'fixtures',      // round-robin schedule for the season
         currentDate: 'currentDate',   // in-game calendar (YYYY-MM-DD)
+        freeAgents:  'freeAgents',    // unemployed players pool (signable any time)
+        pendingOffers: 'pendingOffers',// contract offers awaiting a response (1-14 day delay)
         playerTeam:  'playerTeam',
         tactics:     'tactics',
         history:     'history',
@@ -144,6 +146,21 @@ class GameStorage {
     static loadCurrentDate() { return this._read(this.KEYS.currentDate); }
     static saveCurrentDate(iso) { return this._write(this.KEYS.currentDate, iso); }
 
+    // ─── Free-agents pool (unemployed players) ─────────────────────────
+    // Generated once at onboarding, refilled at end-of-season. Array of
+    // plain player objects (same shape as Team.createPlayer output), with
+    // no `clubName` because they aren't on any roster.
+    static loadFreeAgents() { return this._read(this.KEYS.freeAgents) || []; }
+    static saveFreeAgents(pool) { return this._write(this.KEYS.freeAgents, pool); }
+
+    // ─── Pending contract offers ───────────────────────────────────────
+    // List of offers awaiting a response. Each entry pre-computes its
+    // outcome at submit time but holds it back until responseDate ≤
+    // currentDate. The game flow advances the calendar on match days,
+    // so offers tick down naturally as the user plays through fixtures.
+    static loadPendingOffers() { return this._read(this.KEYS.pendingOffers) || []; }
+    static savePendingOffers(list) { return this._write(this.KEYS.pendingOffers, list); }
+
     // ─── Player team snapshot ───────────────────────────────────────────
     // Expects a plain object produced by Team#serialize():
     //   { teamName, jerseyColor, clubName, crestSeed, players, formation }
@@ -186,6 +203,8 @@ class GameStorage {
         this._remove(this.KEYS.league);
         this._remove(this.KEYS.fixtures);
         this._remove(this.KEYS.currentDate);
+        this._remove(this.KEYS.freeAgents);
+        this._remove(this.KEYS.pendingOffers);
         this._remove(this.KEYS.playerTeam);
         this._remove(this.KEYS.tactics);
         this._remove(this.KEYS.history);

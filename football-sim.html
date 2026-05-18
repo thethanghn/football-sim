@@ -2403,6 +2403,301 @@
         .ch-stat-row .cs-club { text-align: left; color: #aaa; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         .ch-stat-row.user-club .cs-club { color: rgba(255,215,0,0.7); }
 
+        /* Search view rows — three tab layouts share the same shell.
+           Default (players): Name | Pos | Age | OVR | Nation
+           clubs:             Crest | Name | City | Budget
+           nations:           Flag | Name | League | Kickoff | Cities */
+        .ch-search-list { padding: 4px 0; }
+        .ch-search-row {
+            display: grid;
+            grid-template-columns: 1.6fr 56px 56px 56px 1.4fr;
+            gap: 8px; align-items: center;
+            padding: 7px 14px; font-size: 12px; color: #ddd;
+            border-top: 1px solid rgba(255,255,255,0.05);
+        }
+        .ch-search-row.clubs   { grid-template-columns: 36px 1.6fr 1fr 90px; }
+        .ch-search-row.nations { grid-template-columns: 36px 1.4fr 1.4fr 100px 60px; }
+        .ch-search-row.header {
+            background: rgba(255,215,0,0.06); color: #FFD700;
+            font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px;
+            font-weight: 700;
+            border-top: none;
+        }
+        .ch-search-row.user-club { background: rgba(255,215,0,0.10); color: #FFD700; font-weight: 700; }
+        .ch-search-row .cs-name  { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .ch-search-row .cs-pos   { text-align: center; color: #aaa; font-weight: 700; }
+        .ch-search-row .cs-age   { text-align: center; color: #aaa; }
+        .ch-search-row .cs-ovr   { text-align: center; font-weight: 800; }
+        .ch-search-row .cs-nat,
+        .ch-search-row .cs-city,
+        .ch-search-row .cs-league { color: #aaa; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .ch-search-row .cs-budget { text-align: right; color: #FFD700; font-weight: 700; font-size: 11px; }
+        .ch-search-row .cs-kick   { text-align: center; color: #aaa; font-size: 11px; }
+        .ch-search-row .cs-cities { text-align: center; color: #aaa; }
+        .ch-search-row .cs-flag,
+        .ch-search-row .cs-crest  { text-align: center; }
+        .ch-search-row .cs-crest svg { width: 28px; height: 32px; display: inline-block; vertical-align: middle; }
+        .ch-search-row .club-link { cursor: pointer; }
+        .ch-search-row .club-link:hover { color: #FFD700; text-decoration: underline; }
+
+        /* Inline status badges after player names (squad grid / search grid) */
+        .ch-squad-row .csc-stat,
+        .ch-search-row .csc-stat { margin-left: 4px; font-size: 10px; vertical-align: middle; }
+        .ch-squad-row .csc-name { display: inline-flex; align-items: center; gap: 0; }
+
+        /* Player detail — compact meta strip (positions · form · status).
+           Replaces three full-width sections; wraps onto two rows when
+           the detail pane is narrow. */
+        .ch-detail-meta {
+            display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+            padding: 10px 0 6px;
+            border-bottom: 1px solid rgba(255,255,255,0.06);
+            margin-bottom: 10px;
+            font-size: 11px;
+        }
+        .ch-detail-meta .cdc-label {
+            color: #FFD700; font-size: 9px; font-weight: 800;
+            letter-spacing: 0.6px;
+            opacity: 0.85;
+            margin-right: 2px;
+        }
+        .ch-detail-meta .cdc-sep {
+            width: 1px; height: 14px; background: rgba(255,255,255,0.12);
+            margin: 0 6px;
+        }
+        .ch-detail-meta .cdc-pill {
+            display: inline-flex; align-items: center; gap: 4px;
+            padding: 2px 8px; border-radius: 10px;
+            background: rgba(255,255,255,0.06);
+            border: 1px solid rgba(255,255,255,0.10);
+            color: #ddd; font-size: 11px; font-weight: 600;
+            line-height: 1.4;
+        }
+        .ch-detail-meta .cdc-pos.cdc-natural {
+            background: rgba(255,215,0,0.16);
+            border-color: rgba(255,215,0,0.45);
+            color: #FFD700;
+        }
+        .ch-detail-meta .cdc-form    { background: rgba(0,0,0,0.25); }
+        .ch-detail-meta .cdc-injured { background: rgba(250,204,21,0.10); border-color: rgba(250,204,21,0.40); color: #FACC15; }
+        .ch-detail-meta .cdc-suspended { background: rgba(239,68,68,0.10); border-color: rgba(239,68,68,0.40); color: #EF4444; }
+        .ch-detail-meta .cdc-available { background: rgba(34,197,94,0.10); border-color: rgba(34,197,94,0.35); color: #86EFAC; }
+        .ch-detail-meta .cdc-cards { color: #aaa; }
+
+        /* Player detail — Performance section (per-match stats, paginated 5/page) */
+        .ch-detail-performance { margin-top: 14px; }
+        .ch-perf-table {
+            background: rgba(10, 12, 20, 0.55);
+            border: 1px solid rgba(255,255,255,0.08);
+            border-radius: 5px;
+            overflow: hidden;
+        }
+        .ch-perf-row {
+            display: grid;
+            grid-template-columns: 72px 1fr 50px 38px 38px 22px 22px 22px 22px 38px;
+            gap: 6px; align-items: center;
+            padding: 5px 8px; font-size: 11px; color: #ddd;
+            border-top: 1px solid rgba(255,255,255,0.04);
+        }
+        .ch-perf-row.header {
+            background: rgba(255,215,0,0.06);
+            color: #FFD700;
+            font-size: 10px; font-weight: 700;
+            text-transform: uppercase; letter-spacing: 0.4px;
+            border-top: none;
+        }
+        .ch-perf-row .cp-date  { color: #aaa; font-variant-numeric: tabular-nums; }
+        .ch-perf-row .cp-opp   { color: #ddd; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .ch-perf-row .cp-score { text-align: center; font-weight: 700; font-variant-numeric: tabular-nums; }
+        .ch-perf-row .cp-score.result-win  { color: #86EFAC; }
+        .ch-perf-row .cp-score.result-loss { color: #EF4444; }
+        .ch-perf-row .cp-score.result-draw { color: #FACC15; }
+        .ch-perf-row .cp-pos   { color: #aaa; text-align: center; font-weight: 700; }
+        .ch-perf-row .cp-min,
+        .ch-perf-row .cp-g,
+        .ch-perf-row .cp-a,
+        .ch-perf-row .cp-y,
+        .ch-perf-row .cp-r,
+        .ch-perf-row .cp-rtg { text-align: center; font-variant-numeric: tabular-nums; }
+        .ch-perf-row .cp-rtg { font-weight: 800; }
+        .ch-perf-row .cp-y { color: #FACC15; }
+        .ch-perf-row .cp-r { color: #EF4444; }
+        .ch-perf-paginate {
+            display: flex; align-items: center; justify-content: flex-end;
+            gap: 10px; padding: 8px 4px 0;
+            font-size: 11px; color: #aaa;
+        }
+        .ch-perf-paginate button {
+            background: rgba(255,215,0,0.10);
+            border: 1px solid rgba(255,215,0,0.30);
+            color: #FFD700;
+            width: 28px; height: 22px;
+            border-radius: 4px; cursor: pointer;
+            font-size: 14px; font-weight: 700;
+            font-family: inherit;
+            padding: 0;
+        }
+        .ch-perf-paginate button:hover:not(:disabled) { background: rgba(255,215,0,0.18); }
+        .ch-perf-paginate button:disabled { opacity: 0.35; cursor: not-allowed; }
+        .ch-perf-empty {
+            padding: 14px 12px; color: #888; font-style: italic; font-size: 12px;
+            background: rgba(10, 12, 20, 0.55);
+            border: 1px dashed rgba(255,255,255,0.08);
+            border-radius: 5px;
+        }
+
+        /* Divider between the attributes block and the contract block */
+        .ch-detail-divider {
+            height: 1px;
+            background: linear-gradient(to right, transparent 0%, rgba(255,215,0,0.30) 50%, transparent 100%);
+            margin: 22px 0 6px;
+        }
+
+        /* Player detail — contract grid (two columns on wide, one on narrow) */
+        .ch-contract-grid {
+            display: grid; grid-template-columns: 1fr 1fr;
+            gap: 4px 24px;
+        }
+        .ch-contract-line {
+            display: grid; grid-template-columns: 1fr auto;
+            padding: 3px 0; font-size: 12px; color: #ddd;
+        }
+        .ch-contract-line b { color: #FFD700; font-variant-numeric: tabular-nums; }
+
+        /* Sortable squad-grid headers — click to toggle asc/desc. Hover
+           hints clickability; the active column shows ▲ / ▼ via ::after. */
+        .ch-squad-head .csh-sortable { cursor: pointer; user-select: none; }
+        .ch-squad-head .csh-sortable:hover { color: #fff; }
+        .ch-squad-head .csh-sortable.sort-asc::after  { content: ' ▲'; font-size: 9px; color: #FFD700; }
+        .ch-squad-head .csh-sortable.sort-desc::after { content: ' ▼'; font-size: 9px; color: #FFD700; }
+        /* Clickable name cell in Search → Players grid */
+        .ch-squad-row .csc-name.player-link { cursor: pointer; }
+        .ch-squad-row .csc-name.player-link:hover { color: #FFD700; text-decoration: underline; }
+
+        /* Player detail view (full-pane variant) + Offer Contract footer */
+        .ch-view-player-detail .ch-view-body { padding: 4px 4px 0; }
+        .ch-detail-footer {
+            padding: 12px 0 4px;
+            border-top: 1px solid rgba(255,215,0,0.20);
+            margin-top: 12px;
+            display: flex; justify-content: flex-end; gap: 10px;
+        }
+        .ch-cta-btn {
+            background: linear-gradient(180deg, #FFD700 0%, #C9A600 100%);
+            color: #1a1a1a;
+            border: none;
+            padding: 10px 22px;
+            font-size: 13px; font-weight: 800;
+            letter-spacing: 0.4px; text-transform: uppercase;
+            border-radius: 5px; cursor: pointer;
+            font-family: inherit;
+        }
+        .ch-cta-btn:hover { background: linear-gradient(180deg, #FFE34D 0%, #D4B500 100%); }
+        .ch-cta-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+        /* Contract offer view — sliders + summary card */
+        .ch-contract-form { padding: 8px 4px; max-width: 640px; }
+        .ch-contract-meta {
+            display: flex; align-items: center; gap: 14px;
+            padding: 12px 16px;
+            background: rgba(255,215,0,0.06);
+            border: 1px solid rgba(255,215,0,0.20);
+            border-radius: 6px;
+            margin-bottom: 18px;
+        }
+        .ch-contract-meta .cm-avatar { width: 52px; height: 52px; border-radius: 6px; overflow: hidden; background: #1a1a1a; border: 1px solid #333; flex-shrink: 0; }
+        .ch-contract-meta .cm-avatar svg { width: 100%; height: 100%; display: block; }
+        .ch-contract-meta .cm-name { color: #FFD700; font-weight: 800; font-size: 14px; }
+        .ch-contract-meta .cm-sub  { color: #aaa; font-size: 11px; margin-top: 2px; }
+        .ch-contract-meta .cm-ovr  { margin-left: auto; padding: 4px 10px; border-radius: 5px; font-weight: 800; font-size: 14px; }
+
+        .ch-contract-row {
+            display: grid;
+            grid-template-columns: 130px 1fr 100px;
+            gap: 12px; align-items: center;
+            padding: 10px 0;
+            border-bottom: 1px dashed rgba(255,255,255,0.06);
+        }
+        .ch-contract-row .cl-lbl { color: #ddd; font-size: 12px; font-weight: 700; }
+        .ch-contract-row .cl-hint { color: #888; font-size: 10px; margin-top: 2px; }
+        .ch-contract-row input[type="range"] { width: 100%; accent-color: #FFD700; }
+        .ch-contract-row .cl-val { text-align: right; color: #FFD700; font-weight: 800; font-size: 13px; font-variant-numeric: tabular-nums; }
+        .ch-contract-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px; }
+
+        /* Negotiation response card */
+        .ch-contract-response {
+            margin-top: 18px; padding: 14px 16px;
+            border-radius: 6px;
+            border: 1px solid; background: rgba(0,0,0,0.25);
+        }
+        .ch-contract-response.accepted { border-color: rgba(34,197,94,0.6);  color: #86EFAC; }
+        .ch-contract-response.counter  { border-color: rgba(250,204,21,0.6); color: #FACC15; }
+        .ch-contract-response.rejected { border-color: rgba(239,68,68,0.6);  color: #EF4444; }
+        .ch-contract-response .cr-head { font-weight: 800; font-size: 13px; letter-spacing: 0.4px; text-transform: uppercase; margin-bottom: 6px; }
+        .ch-contract-response .cr-body { color: #ddd; font-size: 12px; line-height: 1.5; }
+
+        /* Manager's Office — finance dashboard */
+        .ch-office { padding: 8px 4px; max-width: 720px; }
+        .ch-office-balance {
+            background: linear-gradient(180deg, rgba(255,215,0,0.10) 0%, rgba(255,215,0,0.03) 100%);
+            border: 1px solid rgba(255,215,0,0.30);
+            border-radius: 8px;
+            padding: 18px 22px;
+            margin-bottom: 18px;
+        }
+        .ch-office-balance .obh-lbl { color: #aaa; font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; }
+        .ch-office-balance .obh-val { color: #FFD700; font-size: 28px; font-weight: 800; font-variant-numeric: tabular-nums; margin-top: 4px; }
+        .ch-office-balance .obh-sub { color: #888; font-size: 11px; margin-top: 6px; }
+        .ch-office-balance .obh-delta.pos { color: #86EFAC; }
+        .ch-office-balance .obh-delta.neg { color: #EF4444; }
+
+        .ch-office-grid {
+            display: grid; grid-template-columns: 1fr 1fr;
+            gap: 14px; margin-bottom: 18px;
+        }
+        .ch-office-card {
+            background: rgba(10, 12, 20, 0.6);
+            border: 1px solid rgba(255,255,255,0.10);
+            border-radius: 6px;
+            padding: 12px 14px;
+        }
+        .ch-office-card .oc-head {
+            color: #FFD700; font-size: 11px; font-weight: 700;
+            text-transform: uppercase; letter-spacing: 0.5px;
+            padding-bottom: 6px; margin-bottom: 8px;
+            border-bottom: 1px solid rgba(255,215,0,0.15);
+        }
+        .ch-office-card .oc-row {
+            display: grid; grid-template-columns: 1fr auto;
+            padding: 4px 0; font-size: 12px; color: #ddd;
+        }
+        .ch-office-card .oc-row .oc-val { font-weight: 700; font-variant-numeric: tabular-nums; color: #ddd; }
+        .ch-office-card .oc-row.total { border-top: 1px dashed rgba(255,255,255,0.15); margin-top: 4px; padding-top: 6px; font-weight: 700; color: #FFD700; }
+        .ch-office-card .oc-row.total .oc-val { color: #FFD700; }
+        .ch-office-card.income .oc-val.pos { color: #86EFAC; }
+        .ch-office-card.expenses .oc-val   { color: #EF4444; }
+        .ch-office-card.expenses .oc-row.total .oc-val { color: #EF4444; }
+
+        .ch-office-ledger {
+            background: rgba(10, 12, 20, 0.6);
+            border: 1px solid rgba(255,255,255,0.10);
+            border-radius: 6px;
+            padding: 12px 14px;
+        }
+        .ch-office-ledger .olh { color: #FFD700; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 8px; }
+        .ch-office-ledger .ol-row {
+            display: grid; grid-template-columns: 90px 1fr auto;
+            gap: 10px; padding: 6px 0;
+            font-size: 11px; color: #ddd;
+            border-top: 1px solid rgba(255,255,255,0.05);
+        }
+        .ch-office-ledger .ol-row:first-of-type { border-top: none; }
+        .ch-office-ledger .ol-date { color: #888; font-variant-numeric: tabular-nums; }
+        .ch-office-ledger .ol-amt  { font-weight: 700; font-variant-numeric: tabular-nums; }
+        .ch-office-ledger .ol-amt.pos { color: #86EFAC; }
+        .ch-office-ledger .ol-amt.neg { color: #EF4444; }
+        .ch-office-empty { color: #888; font-size: 12px; padding: 8px 0; font-style: italic; }
+
         /* ═══════════════════════════════════════════════════════
            CLUBHOUSE SCREEN
         ════════════════════════════════════════════════════════ */
@@ -3374,7 +3669,7 @@
          the [data-screen] placeholders below. football-sim.js's bootstrap
          waits for the 'screensReady' event before calling getElementById on
          injected nodes. -->
-    <script src="screens/screen-loader.js?v=38"></script>
+    <script src="screens/screen-loader.js?v=49"></script>
 </head>
 <body>
     <!-- Top floating menu bar (always visible) -->
@@ -3774,28 +4069,28 @@
     <!-- SVG.js — programmatic SVG drawing / manipulation. Exposes global `SVG`. -->
     <script src="https://cdn.jsdelivr.net/npm/@svgdotjs/svg.js@3.2.4/dist/svg.min.js"></script>
 
-    <script src="audio.js?v=38"></script>
-    <script src="dramatic.js?v=38"></script>
+    <script src="audio.js?v=49"></script>
+    <script src="dramatic.js?v=49"></script>
     <!-- DramaticScenes — namespace + helpers must load before any individual scene file -->
-    <script src="dramatic-scenes/_helpers.js?v=38"></script>
-    <script src="dramatic-scenes/goal.js?v=38"></script>
-    <script src="dramatic-scenes/freekick.js?v=38"></script>
-    <script src="dramatic-scenes/kickoff.js?v=38"></script>
-    <script src="dramatic-scenes/corner.js?v=38"></script>
-    <script src="dramatic-scenes/redCard.js?v=38"></script>
-    <script src="dramatic-scenes/disallowed.js?v=38"></script>
-    <script src="dramatic-scenes/penalty.js?v=38"></script>
-    <script src="dramatic-scenes/injury.js?v=38"></script>
-    <script src="random.js?v=38"></script>
-    <script src="storage.js?v=38"></script>
-    <script src="screens/onboarding-data.js?v=38"></script>
-    <script src="league-generator.js?v=38"></script>
-    <script src="mgmt-components.js?v=38"></script>
-    <script src="game-flow.js?v=38"></script>
-    <script src="zone-strength.js?v=38"></script>
-    <script src="personality-system.js?v=38"></script>
-    <script src="social-events.js?v=38"></script>
-    <script src="football-sim.js?v=38"></script>
-    <script src="phaser-badge.js?v=38"></script>
+    <script src="dramatic-scenes/_helpers.js?v=49"></script>
+    <script src="dramatic-scenes/goal.js?v=49"></script>
+    <script src="dramatic-scenes/freekick.js?v=49"></script>
+    <script src="dramatic-scenes/kickoff.js?v=49"></script>
+    <script src="dramatic-scenes/corner.js?v=49"></script>
+    <script src="dramatic-scenes/redCard.js?v=49"></script>
+    <script src="dramatic-scenes/disallowed.js?v=49"></script>
+    <script src="dramatic-scenes/penalty.js?v=49"></script>
+    <script src="dramatic-scenes/injury.js?v=49"></script>
+    <script src="random.js?v=49"></script>
+    <script src="storage.js?v=49"></script>
+    <script src="screens/onboarding-data.js?v=49"></script>
+    <script src="league-generator.js?v=49"></script>
+    <script src="mgmt-components.js?v=49"></script>
+    <script src="game-flow.js?v=49"></script>
+    <script src="zone-strength.js?v=49"></script>
+    <script src="personality-system.js?v=49"></script>
+    <script src="social-events.js?v=49"></script>
+    <script src="football-sim.js?v=49"></script>
+    <script src="phaser-badge.js?v=49"></script>
 </body>
 </html>

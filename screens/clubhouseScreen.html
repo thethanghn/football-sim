@@ -35,6 +35,9 @@
                     <button class="ch-menu-item" data-clubhouse-action="office">
                         <span class="ch-icon">🪑</span><span>Manager's Office</span>
                     </button>
+                    <button class="ch-menu-item" data-clubhouse-action="search">
+                        <span class="ch-icon">🔍</span><span>Search</span>
+                    </button>
 
                     <!-- "Next Event" sits just above the nav pill: dispatches
                          to the next-match preview OR a social-event screen
@@ -180,6 +183,74 @@
                         </div>
                     </div>
 
+                    <!-- Search view — three tabs (Players / Clubs / Nations).
+                         Players tab lists the free-agent pool. Clubs tab
+                         lists every league club (click → visit clubhouse).
+                         Nations tab lists SEA_NATIONS reference data.
+                         Filled by _renderSearchView() + per-tab helpers. -->
+                    <div class="ch-view ch-view-table ch-view-search" data-view="search">
+                        <div class="ch-view-head">
+                            <span>🔍</span>
+                            <span>Search</span>
+                            <div class="ch-squad-tabs" id="chSearchTabs" role="tablist">
+                                <button class="ch-squad-tab active" data-search-tab="players" role="tab">Players</button>
+                                <button class="ch-squad-tab"        data-search-tab="clubs"   role="tab">Clubs</button>
+                                <button class="ch-squad-tab"        data-search-tab="nations" role="tab">Nations</button>
+                            </div>
+                        </div>
+                        <div class="ch-view-body" id="chSearchBody">
+                            <!-- Populated by _renderSearchView() -->
+                        </div>
+                    </div>
+
+                    <!-- Manager's Office — finance summary + recent ledger.
+                         Income: match tickets + sponsorship. Expenses: wages
+                         + operations. Profit/Loss colour-coded; recent
+                         transactions table below. -->
+                    <div class="ch-view ch-view-table ch-view-office" data-view="office">
+                        <div class="ch-view-head">
+                            <span>🪑</span>
+                            <span>Manager's Office</span>
+                        </div>
+                        <div class="ch-view-body" id="chOfficeBody">
+                            <!-- Populated by _renderManagersOffice() -->
+                        </div>
+                    </div>
+
+                    <!-- Player detail view — shown when the user clicks a
+                         player's name from Search → Players. Same content as
+                         the squad-overlay detail, plus an "Offer Contract"
+                         footer button (for unsigned free agents). -->
+                    <div class="ch-view ch-view-table ch-view-player-detail" data-view="player-detail">
+                        <div class="ch-view-head">
+                            <span>👤</span>
+                            <span id="chPlayerDetailTitle">Player</span>
+                            <button id="chPlayerDetailBackBtn" class="se-head-action" type="button" style="margin-left:auto;">← Back</button>
+                        </div>
+                        <div class="ch-view-body" id="chPlayerDetailBody">
+                            <!-- Populated by _showPlayerDetailView() -->
+                        </div>
+                        <div class="ch-detail-footer" id="chPlayerDetailFooter">
+                            <button id="chOfferContractBtn" class="ch-cta-btn" type="button">📜 Offer Contract</button>
+                        </div>
+                    </div>
+
+                    <!-- Contract offer view — CM 03/04-style negotiation
+                         screen. Sliders for wage / length / sign-on / yearly
+                         rise; Submit fires _submitContractOffer which uses
+                         PlayerPersonality.evaluateWageNegotiation to decide
+                         the player's response (accept / counter / reject). -->
+                    <div class="ch-view ch-view-table ch-view-contract-offer" data-view="contract-offer">
+                        <div class="ch-view-head">
+                            <span>📜</span>
+                            <span id="chContractOfferTitle">Contract Offer</span>
+                            <button id="chContractOfferBackBtn" class="se-head-action" type="button" style="margin-left:auto;">← Back</button>
+                        </div>
+                        <div class="ch-view-body" id="chContractOfferBody">
+                            <!-- Populated by _renderContractOfferView() -->
+                        </div>
+                    </div>
+
                     <!-- Squad view: full-width player list. Clicking a row
                          slides the detail overlay (`.ch-squad-detail`) over
                          the top of the list within the right pane. -->
@@ -259,6 +330,9 @@
                 </button>
                 <button class="ch-menu-item" data-clubhouse-action="office">
                     <span class="ch-icon">🪑</span><span>Manager's Office</span>
+                </button>
+                <button class="ch-menu-item" data-clubhouse-action="search">
+                    <span class="ch-icon">🔍</span><span>Search</span>
                 </button>
                 <button class="ch-menu-item ch-menu-item-next-event" data-clubhouse-action="play">
                     <span class="ch-icon">⏭️</span><span>Next Event</span>
