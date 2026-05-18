@@ -2063,6 +2063,28 @@
         .tm-hist-clickable:hover { background: rgba(255, 215, 0, 0.08); }
         .tm-hist-clickable:focus { outline: 2px solid #FFD700; outline-offset: -2px; }
 
+        /* Other-club names rendered as visit-able links — used in League Table
+           rows, Fixtures opponent names, Top Scorers/Assists club tags, etc.
+           Disabled while a match is in progress (handled in JS). */
+        .club-link {
+            cursor: pointer;
+            transition: color 0.12s;
+        }
+        .club-link:hover {
+            color: var(--c-gold);
+            text-decoration: underline;
+        }
+
+        /* Back-to-home button gets a softer, less competing tint so it doesn't
+           steal attention from the main menu items. */
+        .ch-menu-item-back-home {
+            margin-top: 4px;
+            color: var(--c-text-2);
+        }
+        .ch-menu-item-back-home:hover {
+            color: var(--c-text-1);
+        }
+
 
         /* Match-report detail view */
         .modal-card-wide { width: 760px; max-width: 95vw; }
@@ -3352,7 +3374,7 @@
          the [data-screen] placeholders below. football-sim.js's bootstrap
          waits for the 'screensReady' event before calling getElementById on
          injected nodes. -->
-    <script src="screens/screen-loader.js?v=37"></script>
+    <script src="screens/screen-loader.js?v=38"></script>
 </head>
 <body>
     <!-- Top floating menu bar (always visible) -->
@@ -3752,28 +3774,28 @@
     <!-- SVG.js — programmatic SVG drawing / manipulation. Exposes global `SVG`. -->
     <script src="https://cdn.jsdelivr.net/npm/@svgdotjs/svg.js@3.2.4/dist/svg.min.js"></script>
 
-    <script src="audio.js?v=37"></script>
-    <script src="dramatic.js?v=37"></script>
+    <script src="audio.js?v=38"></script>
+    <script src="dramatic.js?v=38"></script>
     <!-- DramaticScenes — namespace + helpers must load before any individual scene file -->
-    <script src="dramatic-scenes/_helpers.js?v=37"></script>
-    <script src="dramatic-scenes/goal.js?v=37"></script>
-    <script src="dramatic-scenes/freekick.js?v=37"></script>
-    <script src="dramatic-scenes/kickoff.js?v=37"></script>
-    <script src="dramatic-scenes/corner.js?v=37"></script>
-    <script src="dramatic-scenes/redCard.js?v=37"></script>
-    <script src="dramatic-scenes/disallowed.js?v=37"></script>
-    <script src="dramatic-scenes/penalty.js?v=37"></script>
-    <script src="dramatic-scenes/injury.js?v=37"></script>
-    <script src="random.js?v=37"></script>
-    <script src="storage.js?v=37"></script>
-    <script src="screens/onboarding-data.js?v=37"></script>
-    <script src="league-generator.js?v=37"></script>
-    <script src="mgmt-components.js?v=37"></script>
-    <script src="game-flow.js?v=37"></script>
-    <script src="zone-strength.js?v=37"></script>
-    <script src="personality-system.js?v=37"></script>
-    <script src="social-events.js?v=37"></script>
-    <script src="football-sim.js?v=37"></script>
-    <script src="phaser-badge.js?v=37"></script>
+    <script src="dramatic-scenes/_helpers.js?v=38"></script>
+    <script src="dramatic-scenes/goal.js?v=38"></script>
+    <script src="dramatic-scenes/freekick.js?v=38"></script>
+    <script src="dramatic-scenes/kickoff.js?v=38"></script>
+    <script src="dramatic-scenes/corner.js?v=38"></script>
+    <script src="dramatic-scenes/redCard.js?v=38"></script>
+    <script src="dramatic-scenes/disallowed.js?v=38"></script>
+    <script src="dramatic-scenes/penalty.js?v=38"></script>
+    <script src="dramatic-scenes/injury.js?v=38"></script>
+    <script src="random.js?v=38"></script>
+    <script src="storage.js?v=38"></script>
+    <script src="screens/onboarding-data.js?v=38"></script>
+    <script src="league-generator.js?v=38"></script>
+    <script src="mgmt-components.js?v=38"></script>
+    <script src="game-flow.js?v=38"></script>
+    <script src="zone-strength.js?v=38"></script>
+    <script src="personality-system.js?v=38"></script>
+    <script src="social-events.js?v=38"></script>
+    <script src="football-sim.js?v=38"></script>
+    <script src="phaser-badge.js?v=38"></script>
 </body>
 </html>

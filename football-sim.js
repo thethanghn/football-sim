@@ -2783,18 +2783,12 @@
                     return;
                 }
 
+                // Clear any leftover visiting state so re-entry lands on the
+                // user's own clubhouse (full menu + own data).
+                this._visitingClub = null;
+
                 // Header — club crest + name + sub-line
-                const crestSlot = document.getElementById('chCrestSlot');
-                if (crestSlot && this.playerTeam?.crestSVG) {
-                    crestSlot.innerHTML = this.playerTeam.crestSVG;
-                }
-                const setText = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
-                const clubName = this.playerTeam?.clubName || mgr.clubName || 'Your Club';
-                const subLine  = `${mgr.nationFlag || ''} ${mgr.city || ''}${mgr.city ? ' · ' : ''}${mgr.nationName || ''}`.trim();
-                setText('chClubName',   clubName);
-                setText('chClubSub',    subLine);
-                setText('chBannerName', clubName);
-                setText('chBannerSub',  subLine);
+                this._refreshClubhouseHeader();
                 this._wireDebugToggleTap('chClubSub');
                 this._wireDebugToggleTap('chBannerSub');
 
@@ -2802,6 +2796,7 @@
                 this._renderStadiumSVG(this.playerTeam?.jerseyColor || '#FFD700');
                 // Three info cards below the illustration: Kits / City / Stadium.
                 this._renderStadiumExtras();
+                this._refreshClubhouseMenuVisibility();
 
                 // Wire menu buttons (idempotent — re-attached each render).
                 // Picks up both the desktop rail items and the mobile bottom-sheet
@@ -2835,7 +2830,13 @@
                 }
                 switch (action) {
                     case 'home':
-                        this._navigateTo('🏟️ Stadium', () => this._setClubhouseView('stadium'));
+                        this._navigateTo('🏟️ Stadium', () => {
+                            this._setClubhouseView('stadium');
+                            // Re-render the Stadium-view cards so they reflect
+                            // whichever club we're currently viewing.
+                            this._renderStadiumSVG(this._currentClubhouseClub()?.jerseyColor || '#FFD700');
+                            this._renderStadiumExtras();
+                        });
                         break;
                     case 'squad':
                         this._navigateTo('👥 Squad', () => {
@@ -2844,8 +2845,6 @@
                         });
                         break;
                     case 'tactics':
-                        // Independent Match Management screen — adjusting tactics
-                        // from the Clubhouse (mode = 'tactics' → Back to Clubhouse).
                         this._navigateTo('📋 Tactics & XI', () => this._openTacticsView('tactics'));
                         break;
                     case 'play':
@@ -2866,10 +2865,116 @@
                             this._renderClubhouseFixtures();
                         });
                         break;
+                    case 'back-home':
+                        this._returnFromVisitingClubhouse();
+                        break;
                     case 'office':
                         alert(`Manager's office — coming soon.\n\nProfile: ${(GameStorage?.loadManager()?.name) || '—'}`);
                         break;
                 }
+            }
+
+            // ─── Visiting another club's clubhouse ──────────────────────────
+            // Returns the club whose data the clubhouse views should render —
+            // the visiting club if one is set, otherwise the user's own team.
+            _currentClubhouseClub() {
+                return this._visitingClub || this.playerTeam || null;
+            }
+
+            // Refresh the crest / name / sub-line in the clubhouse header.
+            // Reads from _currentClubhouseClub() so it works for both own and
+            // visiting modes.
+            _refreshClubhouseHeader() {
+                const mgr = (typeof GameStorage !== 'undefined') ? GameStorage.loadManager() : null;
+                const visiting = this._visitingClub;
+                const team = visiting || this.playerTeam;
+                if (!team) return;
+
+                const setText = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
+                const crestSlot = document.getElementById('chCrestSlot');
+                if (crestSlot) {
+                    if (team.crestSVG) {
+                        crestSlot.innerHTML = team.crestSVG;
+                    } else if (team.crestSeed && typeof CrestGenerator !== 'undefined') {
+                        crestSlot.innerHTML = CrestGenerator.generateSVG(team.crestSeed, team.jerseyColor || '#FFD700', 70);
+                    }
+                }
+                const clubName = team.clubName || (visiting ? 'Club' : (mgr?.clubName || 'Your Club'));
+                const cityName = team.cityName || (visiting ? '' : (mgr?.city || ''));
+                const nationFlag = visiting ? '' : (mgr?.nationFlag || '');
+                const nationName = visiting ? '' : (mgr?.nationName || '');
+                const subLine = `${nationFlag} ${cityName}${cityName && nationName ? ' · ' : ''}${nationName}`.trim();
+                setText('chClubName',   clubName);
+                setText('chClubSub',    subLine);
+                setText('chBannerName', clubName);
+                setText('chBannerSub',  subLine);
+            }
+
+            // Show only Stadium / Squad / Fixtures + Back-home when visiting;
+            // restore the full menu when back in the user's own clubhouse.
+            _refreshClubhouseMenuVisibility() {
+                const visiting = !!this._visitingClub;
+                const allowedWhenVisiting = new Set(['home', 'squad', 'fixtures']);
+                document.querySelectorAll('.ch-menu-item').forEach(btn => {
+                    const action = btn.dataset.clubhouseAction;
+                    if (action === 'back-home') {
+                        btn.style.display = visiting ? '' : 'none';
+                    } else {
+                        btn.style.display = (visiting && !allowedWhenVisiting.has(action)) ? 'none' : '';
+                    }
+                });
+            }
+
+            // Navigate to another club's clubhouse. Refuses while a match is
+            // in progress. The user's own team is a no-op (just stay home).
+            _enterVisitingClubhouse(club) {
+                if (this.isRunning || this._inMatch) return;
+                if (!club || club.isUserClub) return;
+                this._visitingClub = club;
+                this._navigateTo(`🏟️ ${club.clubName}`, () => {
+                    this.switchScreen('clubhouseScreen');
+                    this._setClubhouseView('stadium');
+                    this._refreshClubhouseHeader();
+                    this._refreshClubhouseMenuVisibility();
+                    this._renderStadiumSVG(club.jerseyColor || '#FFD700');
+                    this._renderStadiumExtras();
+                });
+            }
+
+            _returnFromVisitingClubhouse() {
+                this._visitingClub = null;
+                this._navigateTo('🏟️ Stadium', () => {
+                    this._setClubhouseView('stadium');
+                    this._refreshClubhouseHeader();
+                    this._refreshClubhouseMenuVisibility();
+                    this._renderStadiumSVG(this.playerTeam?.jerseyColor || '#FFD700');
+                    this._renderStadiumExtras();
+                });
+            }
+
+            // Walks `scope` (a container element) for `.club-link[data-club-name]`
+            // nodes and binds a click handler that opens that club's clubhouse.
+            // Clicking the user's own club name while visiting returns home.
+            // Idempotent — sets a flag on each element so re-binding is a no-op.
+            _wireClubLinks(scope) {
+                if (!scope) return;
+                scope.querySelectorAll('.club-link[data-club-name]').forEach(el => {
+                    if (el._clubLinkWired) return;
+                    el._clubLinkWired = true;
+                    el.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        if (this.isRunning || this._inMatch) return;
+                        const name  = el.dataset.clubName;
+                        const league = (typeof GameStorage !== 'undefined') ? GameStorage.loadLeague() : [];
+                        const club  = (league || []).find(c => c.clubName === name);
+                        if (!club) return;
+                        if (club.isUserClub) {
+                            if (this._visitingClub) this._returnFromVisitingClubhouse();
+                        } else {
+                            this._enterVisitingClubhouse(club);
+                        }
+                    });
+                });
             }
 
             // Mobile-only: wires the bottom app footer.
@@ -3209,24 +3314,27 @@
                             <span class="lp-num">P</span><span class="lp-num">W</span><span class="lp-num">D</span>
                             <span class="lp-num">L</span><span class="lp-num">GF:GA</span><span class="lp-num">Pts</span>
                         </div>
-                        ${ordered.map((c, i) => `
+                        ${ordered.map((c, i) => {
+                            const visitable = !c.isUserClub;
+                            return `
                             <div class="league-row ${c.isUserClub ? 'user-club' : ''}">
                                 <span class="lp-num">${i + 1}</span>
                                 <span class="lp-crest" style="background:${c.jerseyColor};"></span>
-                                <span class="lp-name">${c.clubName}</span>
+                                <span class="lp-name ${visitable ? 'club-link' : ''}"${visitable ? ` data-club-name="${c.clubName}"` : ''}>${c.clubName}</span>
                                 <span class="lp-num">${c.played}</span>
                                 <span class="lp-num">${c.wins}</span>
                                 <span class="lp-num">${c.draws}</span>
                                 <span class="lp-num">${c.losses}</span>
                                 <span class="lp-num">${c.goalsFor}:${c.goalsAgainst}</span>
                                 <span class="lp-num">${c.points}</span>
-                            </div>
-                        `).join('')}
+                            </div>`;
+                        }).join('')}
                     </div>
 
                     ${statTable('🥇 Top Scorers',  topScorers, 'G')}
                     ${statTable('🎯 Top Assists', topAssists, 'A')}
                 `;
+                this._wireClubLinks(body);
             }
 
             // Aggregates per-player career goals + assists across every club
@@ -3290,8 +3398,9 @@
             }
 
             // Renders the round-robin fixture list inline in the clubhouse right pane,
-            // grouped by round. User's club rows are highlighted gold; played fixtures
-            // show the final score in place of the vs separator.
+            // grouped by round. When visiting another club, each round shows ONLY
+            // that club's match (their fixture list); in own-clubhouse mode the
+            // full slate is shown with the user's row highlighted.
             _renderClubhouseFixtures() {
                 const body = document.getElementById('chFixturesBody');
                 if (!body) return;
@@ -3299,6 +3408,8 @@
                 const league   = (typeof GameStorage !== 'undefined') ? GameStorage.loadLeague() : [];
                 const currentISO = (typeof GameStorage !== 'undefined') ? GameStorage.loadCurrentDate() : null;
                 const userClubName = (league || []).find(c => c.isUserClub)?.clubName || null;
+                const focusClubName = this._visitingClub?.clubName || userClubName;
+                const visiting = !!this._visitingClub;
 
                 if (!fixtures || !fixtures.length) {
                     body.innerHTML = `<div class="tm-hist-empty">No fixtures generated yet.</div>`;
@@ -3314,26 +3425,39 @@
                     return 'upcoming';
                 };
 
-                body.innerHTML = fixtures.map(rd => {
-                    const cls = roundClass(rd);
-                    const tag = cls === 'today' ? `<span class="ch-fix-tag">TODAY</span>` : '';
-                    const dateLabel = rd.date
-                        ? `<span class="ch-fix-date">${this._formatDate(rd.date)}</span>` : '';
-                    return `<div class="ch-fix-round ${cls}">
-                        <div class="ch-fix-round-head">Round ${rd.round}${tag}${dateLabel}</div>
-                        ${rd.matches.map(m => {
-                            const isUser = userClubName && (m.home === userClubName || m.away === userClubName);
-                            const vsLabel = m.played
-                                ? `${m.homeScore ?? 0} – ${m.awayScore ?? 0}`
-                                : 'vs';
-                            return `<div class="ch-fix-match ${isUser ? 'user-club' : ''} ${m.played ? 'played' : ''}">
-                                <span class="ch-fix-home">${m.home}</span>
-                                <span class="ch-fix-vs">${vsLabel}</span>
-                                <span class="ch-fix-away">${m.away}</span>
-                            </div>`;
-                        }).join('')}
-                    </div>`;
-                }).join('');
+                // Filter helper: when visiting, only the focus club's match in
+                // each round is shown ("their fixture list"). At home, show all.
+                const matchesFor = (rd) => visiting
+                    ? (rd.matches || []).filter(m => m.home === focusClubName || m.away === focusClubName)
+                    : (rd.matches || []);
+
+                body.innerHTML = fixtures
+                    .map(rd => ({ rd, matches: matchesFor(rd) }))
+                    .filter(({ matches }) => matches.length)
+                    .map(({ rd, matches }) => {
+                        const cls = roundClass(rd);
+                        const tag = cls === 'today' ? `<span class="ch-fix-tag">TODAY</span>` : '';
+                        const dateLabel = rd.date
+                            ? `<span class="ch-fix-date">${this._formatDate(rd.date)}</span>` : '';
+                        return `<div class="ch-fix-round ${cls}">
+                            <div class="ch-fix-round-head">Round ${rd.round}${tag}${dateLabel}</div>
+                            ${matches.map(m => {
+                                const isFocus = focusClubName && (m.home === focusClubName || m.away === focusClubName);
+                                const vsLabel = m.played
+                                    ? `${m.homeScore ?? 0} – ${m.awayScore ?? 0}`
+                                    : 'vs';
+                                const homeVisit = m.home !== focusClubName;
+                                const awayVisit = m.away !== focusClubName;
+                                return `<div class="ch-fix-match ${isFocus ? 'user-club' : ''} ${m.played ? 'played' : ''}">
+                                    <span class="ch-fix-home ${homeVisit ? 'club-link' : ''}"${homeVisit ? ` data-club-name="${m.home}"` : ''}>${m.home}</span>
+                                    <span class="ch-fix-vs">${vsLabel}</span>
+                                    <span class="ch-fix-away ${awayVisit ? 'club-link' : ''}"${awayVisit ? ` data-club-name="${m.away}"` : ''}>${m.away}</span>
+                                </div>`;
+                            }).join('')}
+                        </div>`;
+                    })
+                    .join('');
+                this._wireClubLinks(body);
             }
 
             // ─── Next-match preview ────────────────────────────────────
@@ -4122,18 +4246,22 @@
 
             // Squad panel — full-pane player list (Starting XI, Bench, Reserves).
             // Clicking a row slides an overlayed detail panel over the list.
+            // When viewing another club, render the squad as one flat group
+            // (visiting clubs have no onField / bench grouping in storage).
             _renderClubhouseSquad() {
                 const listEl = document.getElementById('chSquadList');
-                if (!listEl || !this.playerTeam?.players) return;
-                // Start with the detail overlay hidden on every (re-)entry
+                const team   = this._currentClubhouseClub();
+                if (!listEl || !team?.players) return;
                 this._hideSquadDetail();
 
-                // Group players for the list (XI / bench / reserves)
-                const isOn   = id => this.playerTeam.onField?.some(p => p.id === id);
-                const isBench = id => this.playerTeam.bench?.some(p => p.id === id);
-                const xi      = this.playerTeam.players.filter(p => isOn(p.id));
-                const bench   = this.playerTeam.players.filter(p => isBench(p.id) && !isOn(p.id));
-                const others  = this.playerTeam.players.filter(p => !isOn(p.id) && !isBench(p.id));
+                const isOwnTeam = !this._visitingClub;
+                const isOn   = id => isOwnTeam && team.onField?.some(p => p.id === id);
+                const isBench = id => isOwnTeam && team.bench?.some(p => p.id === id);
+                const xi      = isOwnTeam ? team.players.filter(p => isOn(p.id)) : [];
+                const bench   = isOwnTeam ? team.players.filter(p => isBench(p.id) && !isOn(p.id)) : [];
+                const others  = isOwnTeam
+                    ? team.players.filter(p => !isOn(p.id) && !isBench(p.id))
+                    : team.players.slice();
 
                 // Tab dispatch — default 'attributes'. Tab buttons live in the
                 // ch-view-head; wired below so switching re-renders in place.
@@ -4721,15 +4849,19 @@
             }
 
             // Fills the three Stadium-view info cards (Kits / City / Stadium).
-            // Called from _enterClubhouse alongside _renderStadiumSVG.
+            // Reads from _currentClubhouseClub() so it works both for the
+            // user's own stadium and for any club they're visiting.
             _renderStadiumExtras() {
-                const team = this.playerTeam;
-                const mgr  = (typeof GameStorage !== 'undefined') ? GameStorage.loadManager() : null;
-                const league = (typeof GameStorage !== 'undefined') ? GameStorage.loadLeague() : null;
-                const club   = Array.isArray(league) ? league.find(c => c.isUserClub) : null;
+                const visiting = this._visitingClub;
+                const team     = visiting || this.playerTeam;
+                const mgr      = (typeof GameStorage !== 'undefined') ? GameStorage.loadManager() : null;
+                const league   = (typeof GameStorage !== 'undefined') ? GameStorage.loadLeague() : null;
+                const club     = visiting || (Array.isArray(league) ? league.find(c => c.isUserClub) : null);
+                // SEA league is single-nation so the user's nation applies to
+                // every other club too — keeps city / climate lookups working.
                 const nation = (mgr?.nation && typeof SEA_NATIONS !== 'undefined')
                     ? SEA_NATIONS.find(n => n.code === mgr.nation) : null;
-                const cityName = mgr?.city || club?.cityName;
+                const cityName = club?.cityName || (visiting ? '' : mgr?.city);
 
                 // ── Kits card ───────────────────────────────────────────────
                 const home = team?.homeColor || team?.jerseyColor || '#FFD700';

@@ -43,6 +43,13 @@
                         <span class="ch-icon">⏭️</span><span>Next Event</span>
                     </button>
 
+                    <!-- Back to home — only visible while viewing another club's
+                         clubhouse (set via _enterVisitingClubhouse). Hidden when
+                         the user is in their own clubhouse. -->
+                    <button class="ch-menu-item ch-menu-item-back-home" data-clubhouse-action="back-home" style="display:none;">
+                        <span class="ch-icon">↩</span><span>Back to home</span>
+                    </button>
+
                     <!-- Back / Forward pill — pinned to the bottom of the
                          left menu. Drives the navigation stack just like
                          the previous floating-nav did. -->
@@ -255,6 +262,9 @@
                 </button>
                 <button class="ch-menu-item ch-menu-item-next-event" data-clubhouse-action="play">
                     <span class="ch-icon">⏭️</span><span>Next Event</span>
+                </button>
+                <button class="ch-menu-item ch-menu-item-back-home" data-clubhouse-action="back-home" style="display:none;">
+                    <span class="ch-icon">↩</span><span>Back to home</span>
                 </button>
             </nav>
         </div>
