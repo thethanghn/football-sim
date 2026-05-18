@@ -1137,6 +1137,15 @@
                 // Persistent injury / suspension fields — null on older saves.
                 if (p.injury === undefined)     p.injury = null;
                 if (p.suspension === undefined) p.suspension = null;
+                // Tier 3 stat fields — backfill 0 on older `career` objects
+                // so summary readers don't need defensive `?? 0` everywhere.
+                if (p.career) {
+                    ['tacklesAttempted','foulsSuffered','dribblesPast','dribblesAttempted',
+                     'saves','crosses','crossesCompleted','interceptions','clearances',
+                     'aerialDuelsWon','groundDuelsWon','keyPasses',
+                     'freeKicksTaken','cornersTaken','distanceCovered'
+                    ].forEach(k => { if (p.career[k] == null) p.career[k] = 0; });
+                }
                 // Back-fill middle name on legacy last_first players whose
                 // saved name has only 2 words (older Vietnam data had no
                 // `middle` pool — players were generated as "Last First"
@@ -1491,6 +1500,52 @@
                                 : age <= 32 ? 1.05 - (age - 28) * 0.04
                                 :             0.85 - (age - 32) * 0.04;
                 return Math.max(300, Math.round(base * budgetFactor * Math.max(0.5, ageFactor) / 100) * 100);
+            }
+
+            // CM 03/04-style injury table. Each entry: name + day range +
+            // weight (relative frequency) + kind. `kind: 'minor'` is the
+            // novel tier — player is still selectable, just carries a knock
+            // icon for a couple of days. Everything else blocks selection.
+            static INJURY_TYPES = [
+                // ── Minor — does NOT block selection, 1-5 days
+                { kind: 'minor',    name: 'Bruise',              minDays:  1, maxDays:  3,  weight: 14 },
+                { kind: 'minor',    name: 'Dead leg',            minDays:  1, maxDays:  4,  weight: 10 },
+                { kind: 'minor',    name: 'Cut',                 minDays:  1, maxDays:  4,  weight:  6 },
+                { kind: 'minor',    name: 'Cramp recovery',      minDays:  1, maxDays:  2,  weight:  8 },
+                { kind: 'minor',    name: 'Slight knock',        minDays:  2, maxDays:  5,  weight: 12 },
+                // ── Moderate — blocks selection, ~1-3 weeks
+                { kind: 'moderate', name: 'Knock',               minDays:  5, maxDays: 14,  weight: 12 },
+                { kind: 'moderate', name: 'Twisted ankle',       minDays:  7, maxDays: 14,  weight:  9 },
+                { kind: 'moderate', name: 'Pulled muscle',       minDays: 10, maxDays: 21,  weight:  8 },
+                { kind: 'moderate', name: 'Hamstring strain',    minDays: 14, maxDays: 28,  weight:  8 },
+                { kind: 'moderate', name: 'Concussion',          minDays:  7, maxDays: 14,  weight:  4 },
+                { kind: 'moderate', name: 'Back spasm',          minDays:  7, maxDays: 18,  weight:  4 },
+                // ── Severe — blocks selection, 3-10 weeks
+                { kind: 'severe',   name: 'Sprained ankle',      minDays: 21, maxDays: 42,  weight:  6 },
+                { kind: 'severe',   name: 'Groin strain',        minDays: 21, maxDays: 45,  weight:  5 },
+                { kind: 'severe',   name: 'Achilles tendinitis', minDays: 28, maxDays: 60,  weight:  4 },
+                { kind: 'severe',   name: 'Damaged ligaments',   minDays: 35, maxDays: 75,  weight:  3 },
+                { kind: 'severe',   name: 'Cracked rib',         minDays: 28, maxDays: 50,  weight:  3 },
+                { kind: 'severe',   name: 'Broken foot',         minDays: 42, maxDays: 60,  weight:  2 },
+                // ── Critical — season-/career-threatening, 4-12 months
+                { kind: 'critical', name: 'Cruciate ligament tear', minDays: 180, maxDays: 270, weight: 2 },
+                { kind: 'critical', name: 'Broken leg',             minDays: 120, maxDays: 200, weight: 1 },
+                { kind: 'critical', name: 'Career-threatening',     minDays: 270, maxDays: 365, weight: 1 },
+            ];
+
+            // Roll a random injury — biased toward the severity tier passed
+            // in (one of 'minor' | 'moderate' | 'severe' | 'critical').
+            // Within a tier, picks weighted-random; days uniformly within
+            // the type's [minDays, maxDays] range.
+            static rollInjury(severityTier) {
+                const pool = Team.INJURY_TYPES.filter(t => t.kind === severityTier);
+                if (!pool.length) return Team.INJURY_TYPES[0];
+                const total = pool.reduce((s, t) => s + t.weight, 0);
+                let r = Math.random() * total;
+                let pick = pool[0];
+                for (const t of pool) { r -= t.weight; if (r <= 0) { pick = t; break; } }
+                const days = pick.minDays + Math.floor(Math.random() * (pick.maxDays - pick.minDays + 1));
+                return { name: pick.name, kind: pick.kind, days };
             }
 
             // CPU clubs scout the free-agent pool every match-day cycle.
@@ -4339,7 +4394,12 @@
                 if (!p) return '';
                 const parts = [];
                 if (p.injury && p.injury.daysRemaining > 0) {
-                    parts.push(`<span class="csc-stat stat-injury" title="Injured · ${p.injury.daysRemaining}d remaining">🤕</span>`);
+                    const inj = p.injury;
+                    const isMinor = inj.severity === 'minor';
+                    const tip = (inj.description || 'Injury') +
+                                ` · ${inj.daysRemaining}d` +
+                                (isMinor ? ' (still available)' : ' remaining');
+                    parts.push(`<span class="csc-stat stat-injury${isMinor ? ' stat-injury-minor' : ''}" title="${tip}">🤕</span>`);
                 }
                 if (p.suspension && p.suspension.matchesRemaining > 0) {
                     parts.push(`<span class="csc-stat stat-suspended" title="Suspended · ${p.suspension.matchesRemaining} match${p.suspension.matchesRemaining === 1 ? '' : 'es'}">🟥</span>`);
@@ -4404,8 +4464,11 @@
                 const statusChips = [];
                 if (player.injury && player.injury.daysRemaining > 0) {
                     const d = player.injury.daysRemaining;
-                    const desc = player.injury.description ? ` (${player.injury.description})` : '';
-                    statusChips.push(`<span class="cdc-pill cdc-injured" title="Injured${desc}">🤕 ${d}d</span>`);
+                    const desc = player.injury.description || 'Injury';
+                    const isMinorInjury = player.injury.severity === 'minor';
+                    const cls = isMinorInjury ? 'cdc-pill cdc-warn' : 'cdc-pill cdc-injured';
+                    const label = isMinorInjury ? `🤕 ${desc} · ${d}d (still available)` : `🤕 ${desc} · ${d}d`;
+                    statusChips.push(`<span class="${cls}" title="${desc} — ${isMinorInjury ? 'still available' : 'out for ' + d + ' days'}">${label}</span>`);
                 }
                 if (player.suspension && player.suspension.matchesRemaining > 0) {
                     const m = player.suspension.matchesRemaining;
@@ -5851,14 +5914,20 @@
                     ['minutes',  'Min', 'count'],
                     ['goals',    'Gls', 'count'],
                     ['assists',  'Ast', 'count'],
+                    ['keyPasses','KP',  'count'],
                     ['shots',    'Sht', 'count'],
                     ['shotsOnTarget','SoT','count'],
+                    ['saves',    'Sv',  'count'],
                     ['tackles',  'Tck', 'count'],
+                    ['interceptions','Int', 'count'],
+                    ['clearances','Clr', 'count'],
+                    ['aerialDuelsWon','AD','count'],
+                    ['crosses',  'Crs', 'count'],
+                    ['dribblesPast','Drb','count'],
                     ['fouls',    'Fls', 'count'],
                     ['yellowCards','Y', 'card-y'],
                     ['redCards','R',   'card-r'],
-                    ['shotsPerMatch','Sht/M','avg'],
-                    ['tacklesPerMatch','Tck/M','avg'],
+                    ['distanceCovered','Km','avg'],
                     ['passPct',  'Pas%','passpct'],
                     ['avgRating','Avg', 'rating'],
                     ['form',     'Form','form'],
@@ -5923,10 +5992,21 @@
                         if (key === 'minutes')        return `<span class="csc-att csc-count">${c.minutes || '·'}</span>`;
                         if (key === 'goals')          return `<span class="csc-att csc-count">${c.goals   || '·'}</span>`;
                         if (key === 'assists')        return `<span class="csc-att csc-count">${c.assists || '·'}</span>`;
+                        if (key === 'keyPasses')      return `<span class="csc-att csc-count">${c.keyPasses || '·'}</span>`;
                         if (key === 'shots')          return `<span class="csc-att csc-count">${c.shots   || '·'}</span>`;
                         if (key === 'shotsOnTarget')  return `<span class="csc-att csc-count">${c.shotsOnTarget || '·'}</span>`;
+                        if (key === 'saves')          return `<span class="csc-att csc-count">${c.saves || '·'}</span>`;
                         if (key === 'tackles')        return `<span class="csc-att csc-count">${c.tackles || '·'}</span>`;
+                        if (key === 'interceptions')  return `<span class="csc-att csc-count">${c.interceptions || '·'}</span>`;
+                        if (key === 'clearances')     return `<span class="csc-att csc-count">${c.clearances || '·'}</span>`;
+                        if (key === 'aerialDuelsWon') return `<span class="csc-att csc-count">${c.aerialDuelsWon || '·'}</span>`;
+                        if (key === 'crosses')        return `<span class="csc-att csc-count">${c.crosses || '·'}</span>`;
+                        if (key === 'dribblesPast')   return `<span class="csc-att csc-count">${c.dribblesPast || c.dribbles || '·'}</span>`;
                         if (key === 'fouls')          return `<span class="csc-att csc-count">${c.fouls   || '·'}</span>`;
+                        if (key === 'distanceCovered') {
+                            const km = (c.distanceCovered || 0);
+                            return `<span class="csc-att csc-avg">${km > 0 ? km.toFixed(1) : '·'}</span>`;
+                        }
                         if (key === 'yellowCards') {
                             const y = c.yellowCards || 0;
                             return `<span class="csc-att csc-count ${y > 0 ? 'card-y-tone' : 'att-na'}">${y || '·'}</span>`;
@@ -6522,27 +6602,44 @@
             _initPlayerStats() {
                 const reset = p => {
                     p.stats = p.stats || {};
-                    p.stats.dribbles        = 0;
-                    p.stats.passes          = 0;
-                    p.stats.passesCompleted = 0;
-                    p.stats.shots           = 0;
-                    p.stats.shotsOnTarget   = 0;
-                    p.stats.tackles         = 0;   // successful tackles (separate from generic duelsWon)
-                    p.stats.fouls           = 0;
-                    p.stats.yellowCards     = 0;
-                    p.stats.redCards        = 0;
-                    p.stats.goalsScored     = 0;   // per-match (career `goals` lives on the player too)
-                    p.stats.assistsGiven    = 0;
-                    p.stats.duelsWon        = 0;
-                    p.stats.minutesPlayed   = 0;
-                    p.stats.subbedOnMinute  = null;
-                    p.stats.rating          = 0;   // 1–10, computed at endMatch
-                    // Clear any leftover in-match injury flag from a previous game.
+                    // Existing counters
+                    p.stats.dribblesPast      = 0;   // successful (renamed from `dribbles`)
+                    p.stats.dribblesAttempted = 0;   // including failed take-ons
+                    p.stats.passes            = 0;
+                    p.stats.passesCompleted   = 0;
+                    p.stats.shots             = 0;
+                    p.stats.shotsOnTarget     = 0;
+                    p.stats.tacklesAttempted  = 0;   // every tackle try
+                    p.stats.tackles           = 0;   // tackles won
+                    p.stats.fouls             = 0;
+                    p.stats.yellowCards       = 0;
+                    p.stats.redCards          = 0;
+                    p.stats.goalsScored       = 0;
+                    p.stats.assistsGiven      = 0;
+                    p.stats.minutesPlayed     = 0;
+                    p.stats.subbedOnMinute    = null;
+                    p.stats.rating            = 0;
+                    // Tier 3 — full CM 03/04 set
+                    p.stats.saves             = 0;   // GK
+                    p.stats.crosses           = 0;
+                    p.stats.crossesCompleted  = 0;
+                    p.stats.interceptions     = 0;
+                    p.stats.clearances        = 0;
+                    p.stats.aerialDuelsWon    = 0;   // headers won (defensive + duels)
+                    p.stats.groundDuelsWon    = 0;   // alias of `tackles` for completeness
+                    p.stats.keyPasses         = 0;   // pass leading to a shot, not a goal
+                    p.stats.foulsSuffered     = 0;
+                    p.stats.freeKicksTaken    = 0;
+                    p.stats.cornersTaken      = 0;
+                    p.stats.distanceCovered   = 0;   // km, accrued each tick
+                    // Backwards-compat: keep `dribbles` and `duelsWon` writable
+                    // so any legacy reader gets sensible totals.
+                    p.stats.dribbles          = 0;
+                    p.stats.duelsWon          = 0;
                     p.injuryUntil = null;
                 };
                 this.playerTeam?.players?.forEach(reset);
                 this.cpuTeam?.players?.forEach(reset);
-                // Starters get subbedOnMinute = 0 so finalize captures the full 90 if they stay on.
                 this.playerTeam?.onField?.forEach(p => { if (p.stats) p.stats.subbedOnMinute = 0; });
                 this.cpuTeam?.onField?.forEach   (p => { if (p.stats) p.stats.subbedOnMinute = 0; });
             }
@@ -6550,6 +6647,16 @@
             _addStat(player, key, n = 1) {
                 if (!player?.stats) return;
                 player.stats[key] = (player.stats[key] || 0) + n;
+            }
+
+            // Credit the last completed passer with a "key pass" if a shot
+            // for the same team follows the pass. Cleared after crediting
+            // or whenever possession changes (failed pass, tackle, intercept).
+            _creditKeyPass(team) {
+                const lp = this._lastPasser;
+                if (!lp || lp.team !== team) return;
+                this._addStat(lp.player, 'keyPasses');
+                this._lastPasser = null;
             }
 
             // CM 03/04-style between-match condition recovery. Called when the
@@ -6609,30 +6716,72 @@
                     if (g) p.goals   = (p.goals   || 0) + g;
                     if (a) p.assists = (p.assists || 0) + a;
 
-                    // Career-stat aggregate
+                    // Career-stat aggregate — full CM 03/04 set.
                     if (!p.career) p.career = {
                         appearances: 0, minutes: 0,
                         goals: 0, assists: 0,
                         shots: 0, shotsOnTarget: 0,
-                        tackles: 0, fouls: 0,
+                        tackles: 0, tacklesAttempted: 0,
+                        fouls: 0, foulsSuffered: 0,
                         yellowCards: 0, redCards: 0,
                         passes: 0, passesCompleted: 0,
+                        dribblesPast: 0, dribblesAttempted: 0,
+                        saves: 0,
+                        crosses: 0, crossesCompleted: 0,
+                        interceptions: 0, clearances: 0,
+                        aerialDuelsWon: 0, groundDuelsWon: 0,
+                        keyPasses: 0,
+                        freeKicksTaken: 0, cornersTaken: 0,
+                        distanceCovered: 0,
+                        // Legacy fields kept for older code paths
                         dribbles: 0, duelsWon: 0,
                     };
+                    const add = (k) => { p.career[k] = (p.career[k] || 0) + (s[k] || 0); };
                     p.career.appearances     += 1;
                     p.career.minutes         += mins;
                     p.career.goals           += g;
                     p.career.assists         += a;
-                    p.career.shots           += s.shots           || 0;
-                    p.career.shotsOnTarget   += s.shotsOnTarget   || 0;
-                    p.career.tackles         += s.tackles         || 0;
-                    p.career.fouls           += s.fouls           || 0;
-                    p.career.yellowCards     += s.yellowCards     || 0;
-                    p.career.redCards        += s.redCards        || 0;
-                    p.career.passes          += s.passes          || 0;
-                    p.career.passesCompleted += s.passesCompleted || 0;
-                    p.career.dribbles        += s.dribbles        || 0;
-                    p.career.duelsWon        += s.duelsWon        || 0;
+                    ['shots','shotsOnTarget','tackles','tacklesAttempted','fouls','foulsSuffered',
+                     'yellowCards','redCards','passes','passesCompleted',
+                     'dribblesPast','dribblesAttempted','saves',
+                     'crosses','crossesCompleted','interceptions','clearances',
+                     'aerialDuelsWon','groundDuelsWon','keyPasses',
+                     'freeKicksTaken','cornersTaken','distanceCovered',
+                     'dribbles','duelsWon'].forEach(add);
+
+                    // Snapshot of this match's stats — Tactic view reads it
+                    // for "booked in last match" indicators. Extended set
+                    // available for Performance section + future reports.
+                    const snapshot = {
+                        yellowCards:      s.yellowCards      || 0,
+                        redCards:         s.redCards         || 0,
+                        goals:            g,
+                        assists:          a,
+                        rating:           s.rating           || 0,
+                        minutes:          mins,
+                        shots:            s.shots            || 0,
+                        shotsOnTarget:    s.shotsOnTarget    || 0,
+                        passes:           s.passes           || 0,
+                        passesCompleted:  s.passesCompleted  || 0,
+                        tackles:          s.tackles          || 0,
+                        tacklesAttempted: s.tacklesAttempted || 0,
+                        dribblesPast:     s.dribblesPast     || 0,
+                        dribblesAttempted: s.dribblesAttempted || 0,
+                        crosses:          s.crosses          || 0,
+                        crossesCompleted: s.crossesCompleted || 0,
+                        interceptions:    s.interceptions    || 0,
+                        clearances:       s.clearances       || 0,
+                        aerialDuelsWon:   s.aerialDuelsWon   || 0,
+                        keyPasses:        s.keyPasses        || 0,
+                        saves:            s.saves            || 0,
+                        foulsSuffered:    s.foulsSuffered    || 0,
+                        freeKicksTaken:   s.freeKicksTaken   || 0,
+                        cornersTaken:     s.cornersTaken     || 0,
+                        distanceCovered:  Math.round((s.distanceCovered || 0) * 10) / 10,
+                    };
+                    p.lastMatchStats = snapshot;
+                    const onFieldCopy = (teamObj.onField || []).find(x => x.id === p.id);
+                    if (onFieldCopy) onFieldCopy.lastMatchStats = snapshot;
                 });
             }
 
@@ -7320,6 +7469,10 @@
                     this.isPreMatch = false;
                     this._inMatch   = true;       // gate clubhouse access until match ends
                     this.rules.reset();
+                    // Clear last match's sent-off slots so the Formation View
+                    // doesn't carry over greyed-out players from a prior game.
+                    if (this.playerTeam) this.playerTeam.sentOffPool = [];
+                    if (this.cpuTeam)    this.cpuTeam.sentOffPool    = [];
                     // Wipe everything tied to the previous match so the HUD
                     // reads zero from kickoff onwards. reset() handles this
                     // when the user clicks "Back to Clubhouse", but a fresh
@@ -8143,6 +8296,11 @@
                 const defTeamObj = team === 'player' ? this.cpuTeam : this.playerTeam;
                 if (teamObj.onField.length === 0) return;
 
+                // Every goal event is a shot — the last passer (if any)
+                // gets a key-pass credit. Assist supersedes when the shot
+                // becomes a goal, but the key-pass tally still moves.
+                this._creditKeyPass(team);
+
                 // Prefer attackers (ST/CF/LW/RW/CAM) as scorer, biased by their forwardRuns
                 // instruction so "often" runners are more likely to be on the end of moves.
                 const attackers = teamObj.onField.filter(p => ['ST','CF','LW','RW','CAM'].includes(p.position));
@@ -8246,6 +8404,8 @@
                 // Prefer CDM/CB/LB/RB as tacklers
                 const tacklers = teamObj.onField.filter(p => ['CDM','CB','LB','RB','LWB','RWB'].includes(p.position));
                 const defender = tacklers.length > 0 ? tacklers[Math.floor(Math.random() * tacklers.length)] : teamObj.getRandomPlayer(true);
+                // Every attempt counts — success rate = tackles / tacklesAttempted
+                this._addStat(defender, 'tacklesAttempted');
 
                 // Tackle success: tackling + anticipation vs stamina
                 const staminaFactor = (defender.stamina || 70) / 100;
@@ -8269,6 +8429,13 @@
                     if (Math.random() < effectiveFoulRate) {
                         this.audio?.foul();
                         this._addStat(defender, 'fouls');
+                        // Credit a victim from the opposing team — picks a random
+                        // attacker as the player who was fouled.
+                        const victims = (team === 'player' ? this.cpuTeam : this.playerTeam)?.onField || [];
+                        if (victims.length) {
+                            const victim = victims[Math.floor(Math.random() * victims.length)];
+                            this._addStat(victim, 'foulsSuffered');
+                        }
                         if (team === 'player') this.stats.playerFouls++;
                         else                   this.stats.cpuFouls++;
                         this.addEvent(`🟡 Foul by <b class="ev-name">${defender.name}</b> (${minute}')! Free kick awarded.`, 'tackle', team, 'medium');
@@ -8299,6 +8466,7 @@
                 }
 
                 this._addStat(defender, 'duelsWon');
+                this._addStat(defender, 'groundDuelsWon');
                 this._addStat(defender, 'tackles');   // per-player tackle counter for rating
                 if (team === 'player') {
                     this.stats.playerTackles++;
@@ -8348,6 +8516,13 @@
                     this._addStat(passer, 'passes');
                     if (team === 'player') this.stats.playerPasses++;
                     else                   this.stats.cpuPasses++;
+                    // Credit an interception to a defender on the opposing
+                    // team. Prefers CDM/CB/CM (good readers of the game).
+                    const opp = (team === 'player' ? this.cpuTeam : this.playerTeam)?.onField || [];
+                    const readers = opp.filter(p => ['CDM','CB','CM','LB','RB','LWB','RWB'].includes(p.position));
+                    const interceptor = (readers.length ? readers : opp)[Math.floor(Math.random() * (readers.length ? readers.length : opp.length))];
+                    if (interceptor) this._addStat(interceptor, 'interceptions');
+                    this._lastPasser = null;     // failed pass — clear key-pass candidate
                     return false;     // turnover → caller must hand possession to opp
                 }
 
@@ -8385,6 +8560,9 @@
 
                 this._addStat(passer, 'passes');
                 this._addStat(passer, 'passesCompleted');
+                // Remember the last completed pass — used by shot/header
+                // events to credit key passes when a shot follows soon after.
+                this._lastPasser = { player: passer, team, minute: this.rules.getMatchMinute(this.timeRemaining) };
                 if (team === 'player') {
                     this.stats.playerPasses++;
                     this.stats.playerPassesCompleted++;
@@ -8408,6 +8586,7 @@
 
                 this.audio?.save();
                 if (keeper) {
+                    this._addStat(keeper, 'saves');
                     const reflexes = keeper.reflexes || 75;
                     const quality = reflexes > 85 ? 'world-class save' : reflexes > 72 ? 'excellent save' : 'decent stop';
                     this.addEvent(`🧤 <b class="ev-name">${keeper.name}</b> — ${quality}!`, 'save', team);
@@ -8493,7 +8672,11 @@
             cornerEvent(team) {
                 const teamObj = team === 'player' ? this.playerTeam : this.cpuTeam;
                 const defTeamObj = team === 'player' ? this.cpuTeam : this.playerTeam;
-                const player = teamObj.getRandomPlayer(true);
+                // Pick the best crosser (highest `crossing`) to take the corner.
+                const corners = teamObj.onField.slice().sort((a,b) => (b.crossing || 50) - (a.crossing || 50));
+                const player = corners[0] || teamObj.getRandomPlayer(true);
+                this._addStat(player, 'cornersTaken');
+                this._addStat(player, 'crosses');
                 if (team === 'player') this.stats.playerCorners++;
                 else                   this.stats.cpuCorners++;
                 this.audio?.kick();
@@ -8560,6 +8743,7 @@
                         (count === 1 ? ' One more and they walk.' : ''),
                         'card', team
                     );
+                    if (team === 'player') this._refreshFormationView();
                 } else if (result.cardType === 'second_yellow') {
                     this.cardData[team].push({ player: player.name, type: 'yellow', time: minute });
                     this.cardData[team].push({ player: player.name, type: 'red',    time: minute });
@@ -8574,12 +8758,14 @@
                         `🟡🔴 SECOND YELLOW (${minute}') — <b class="ev-name">${player.name}</b> is sent off!`,
                         'card', team, 'critical'
                     );
+                    this._recordSentOffSlot(teamObj, player, 'second_yellow');
                     this.rules.removeFromField(teamObj, player);
                     if (player.position === 'GK') {
                         this.rules.handleGKSendOff(teamObj, team, this.addEvent.bind(this));
                     } else {
                         this.addEvent(`🚨 ${teamLabel} reduced to ${teamObj.onField.length} players!`, 'card', team);
                     }
+                    if (team === 'player') this._refreshFormationView();
                 } else {
                     // Direct red card
                     this.cardData[team].push({ player: player.name, type: 'red', time: minute });
@@ -8593,13 +8779,39 @@
                         `🔴 RED CARD (${minute}') — <b class="ev-name">${player.name}</b> is sent off!`,
                         'card', team, 'critical'
                     );
+                    this._recordSentOffSlot(teamObj, player, 'red');
                     this.rules.removeFromField(teamObj, player);
                     if (player.position === 'GK') {
                         this.rules.handleGKSendOff(teamObj, team, this.addEvent.bind(this));
                     } else {
                         this.addEvent(`🚨 ${teamLabel} reduced to ${teamObj.onField.length} players!`, 'card', team);
                     }
+                    if (team === 'player') this._refreshFormationView();
                 }
+            }
+
+            // Re-render the open Formation View (Match Management screen
+            // OR Clubhouse Tactic view) so live match-event badges — cards,
+            // injuries, send-offs — appear without waiting for the next sub.
+            // Cheap no-op when no pitch element is on-screen.
+            _refreshFormationView() {
+                try { this.renderFormationPitch(); } catch (e) {}
+            }
+
+            // Stash a sent-off player's last on-pitch slot so the Formation
+            // View can render them as a blurry "ghost" slot in place. The
+            // pool is cleared at match start (see `reset()` / `_setupSquad`).
+            _recordSentOffSlot(teamObj, player, kind) {
+                if (!teamObj || !player) return;
+                const slot = teamObj.onField.findIndex(p => p.id === player.id);
+                if (slot < 0) return;
+                teamObj.sentOffPool = teamObj.sentOffPool || [];
+                teamObj.sentOffPool.push({
+                    player,
+                    lastSlot: slot,
+                    customPos: player.customPos ? { ...player.customPos } : null,
+                    kind: kind || 'red',
+                });
             }
 
             injuryEvent() {
@@ -8610,11 +8822,33 @@
                 const minute = this.rules.getMatchMinute(this.timeRemaining);
 
                 const severity = Math.random();
-                if (severity < 0.6) {
-                    // Light knock — player stays on. Flag with `injuryUntil`
-                    // so the on-pitch injury cross stays visible for ~3 minutes.
+                const today = (typeof GameStorage !== 'undefined') ? GameStorage.loadCurrentDate?.() : null;
+
+                // Map severity roll → tier. Most injuries are minor/moderate;
+                // critical injuries are rare (1% of injury events).
+                const tier = severity < 0.55 ? 'minor'
+                           : severity < 0.85 ? 'moderate'
+                           : severity < 0.99 ? 'severe'
+                           :                   'critical';
+                const roll = Team.rollInjury(tier);
+
+                if (tier === 'minor') {
+                    // Player stays on — quick treatment, ~3 in-match minutes
+                    // — and carries the injury for a couple of days. They
+                    // can still be selected for the next match but the icon
+                    // shows on the bench / pitch slot as a warning.
                     injuredPlayer.injuryUntil = minute + 3;
-                    this.addEvent(`⚠️ <b class="ev-name">${injuredPlayer.name}</b> receives treatment on the touchline`, 'injury', team);
+                    injuredPlayer.injury = {
+                        daysRemaining: roll.days,
+                        startDate:     today,
+                        description:   roll.name,
+                        severity:      roll.kind,
+                    };
+                    this.addEvent(
+                        `⚠️ <b class="ev-name">${injuredPlayer.name}</b> picks up a ${roll.name.toLowerCase()} — receives treatment but plays on`,
+                        'injury', team
+                    );
+                    if (team === 'player') this._refreshFormationView();
                     return;
                 }
 
@@ -8625,21 +8859,24 @@
                 const playerAutoSubOff = team === 'player'
                     && (this.tactics?.autoSubs?.onInjury || 'on') === 'off';
                 if (playerAutoSubOff) {
-                    this.addEvent(`⚠️ <b class="ev-name">${injuredPlayer.name}</b> takes a knock but plays on (auto-sub disabled).`, 'injury', team);
+                    // Persistent injury still flagged — they shouldn't be in
+                    // the next match either way — but stay on the pitch now.
+                    injuredPlayer.injury = {
+                        daysRemaining: roll.days,
+                        startDate:     today,
+                        description:   roll.name,
+                        severity:      roll.kind,
+                    };
+                    this.addEvent(`⚠️ <b class="ev-name">${injuredPlayer.name}</b> (${roll.name}) plays on — auto-sub disabled.`, 'injury', team);
                     return;
                 }
-                // Assign a persistent injury — surface in Squad / Player
-                // Details. Severity bands: a "stretchered off" is at least
-                // a 2-3 week absence; the worst rolls are season-enders.
-                const days = severity < 0.85 ? Random.gaussianInt(14, 5, 7, 28)
-                           : severity < 0.95 ? Random.gaussianInt(45, 15, 21, 75)
-                           :                   Random.gaussianInt(120, 30, 60, 200);
-                const today = (typeof GameStorage !== 'undefined') ? GameStorage.loadCurrentDate?.() : null;
                 injuredPlayer.injury = {
-                    daysRemaining: days,
-                    startDate: today,
-                    description: severity < 0.85 ? 'Knock' : severity < 0.95 ? 'Strain' : 'Serious injury',
+                    daysRemaining: roll.days,
+                    startDate:     today,
+                    description:   roll.name,
+                    severity:      roll.kind,
                 };
+                if (team === 'player') this._refreshFormationView();
 
                 const canSub = teamObj.bench.length > 0 && this.rules.canSubstitute(team);
                 if (canSub) {
@@ -8665,7 +8902,7 @@
                     this.dramatic?.play('injury', { name: injuredPlayer.name, minute });
                     this._renderSubsStrip?.();   // instant chip update
                     this.addEvent(
-                        `🚑 <b class="ev-name">${injuredPlayer.name}</b> stretchered off (${minute}')! <b class="ev-name">${replacement.name}</b> comes on`,
+                        `🚑 <b class="ev-name">${injuredPlayer.name}</b> (${roll.name}) stretchered off (${minute}')! <b class="ev-name">${replacement.name}</b> comes on`,
                         'injury', team, 'critical'
                     );
                 } else if (teamObj.bench.length === 0) {
@@ -8722,6 +8959,7 @@
                     this._emitMatchEvent('goal', { team });
                     this.showCelebration(taker, team);
                 } else if (r < goalP + (1 - goalP) * 0.55 && gk) {
+                    this._addStat(gk, 'saves');
                     this.addEvent(`🧤 SAVED! <b class="ev-name">${gk.name}</b> dives to push the penalty away!`, 'save', team === 'player' ? 'cpu' : 'player');
                     this._emitMatchEvent('save', { team: team === 'player' ? 'cpu' : 'player' });
                 } else {
@@ -8759,6 +8997,7 @@
                 const r = Math.random();
                 if (team === 'player') this.stats.playerShots++; else this.stats.cpuShots++;
                 this._addStat(taker, 'shots');
+                this._addStat(taker, 'freeKicksTaken');
 
                 if (r < skill * 0.18) {
                     // Direct free kick goal
@@ -8773,6 +9012,7 @@
                 } else if (r < 0.32) {
                     this.addEvent(`🧱 The wall blocks <b class="ev-name">${taker.name}</b>'s effort!`, 'save', team);
                 } else if (r < 0.55) {
+                    if (gk) this._addStat(gk, 'saves');
                     this.addEvent(`🧤 <b class="ev-name">${gk?.name || 'The keeper'}</b> tips it over for a corner!`, 'save', team === 'player' ? 'cpu' : 'player');
                     this.cornerEvent(team);
                 } else {
@@ -8831,9 +9071,25 @@
                 const teamObj = team === 'player' ? this.playerTeam : this.cpuTeam;
                 if (teamObj.onField.length === 0) return;
                 if (attacking) {
+                    // Pick a crosser — wide players with the highest crossing
+                    // — and credit them with crosses/crossesCompleted whether
+                    // or not the header finds the target. The header that
+                    // follows is a separate shot stat.
+                    const wide = teamObj.onField.filter(p => ['LB','RB','LWB','RWB','LM','RM','LW','RW'].includes(p.position));
+                    const crosser = wide.length
+                        ? wide.slice().sort((a,b) => (b.crossing || 50) - (a.crossing || 50))[0]
+                        : teamObj.getRandomPlayer(true);
+                    if (crosser) this._addStat(crosser, 'crosses');
+
                     const tall = teamObj.onField.filter(p => ['ST','CF','CB','CAM'].includes(p.position));
                     const headerer = tall.length ? tall[Math.floor(Math.random() * tall.length)] : teamObj.getRandomPlayer(true);
                     this._addStat(headerer, 'shots');
+                    this._addStat(headerer, 'aerialDuelsWon');     // contested the cross
+                    // A shot or goal from the cross = the cross found a man.
+                    if (crosser) this._addStat(crosser, 'crossesCompleted');
+                    // Crosser is the de-facto last passer for key-pass purposes.
+                    this._lastPasser = { player: crosser || headerer, team, minute: this.rules.getMatchMinute(this.timeRemaining) };
+
                     const r = Math.random();
                     const head = (headerer.heading || 60) / 100;
                     if (r < head * 0.25) {
@@ -8843,16 +9099,25 @@
                         // Saved by the keeper — counts as a shot on target.
                         if (team === 'player') { this.stats.playerShots++; this.stats.playerShotsOnTarget++; }
                         else                   { this.stats.cpuShots++;    this.stats.cpuShotsOnTarget++;    }
+                        this._creditKeyPass(team);
+                        // Credit the saving keeper.
+                        const defGk = (team === 'player' ? this.cpuTeam : this.playerTeam)?.onField?.find(p => p.position === 'GK');
+                        if (defGk) this._addStat(defGk, 'saves');
                         this.addEvent(`🧤 <b class="ev-name">${headerer.name}</b>'s header is well saved!`, 'save', team === 'player' ? 'cpu' : 'player');
                     } else {
                         // Over the bar — shot, but off target.
                         if (team === 'player') this.stats.playerShots++; else this.stats.cpuShots++;
+                        this._creditKeyPass(team);
                         this.addEvent(`💢 <b class="ev-name">${headerer.name}</b> rises but heads it over!`, 'chance', team);
                     }
                 } else {
                     const cbs = teamObj.onField.filter(p => ['CB','CDM'].includes(p.position));
                     const clearer = cbs.length ? cbs[Math.floor(Math.random() * cbs.length)] : teamObj.getRandomPlayer(true);
+                    // Defensive header — both an aerial duel won and a clearance.
                     this._addStat(clearer, 'duelsWon');
+                    this._addStat(clearer, 'aerialDuelsWon');
+                    this._addStat(clearer, 'clearances');
+                    this._lastPasser = null;                         // possession changes
                     this.addEvent(`🛡️ <b class="ev-name">${clearer.name}</b> wins the aerial duel and clears!`, 'tackle', team);
                 }
             }
@@ -8881,12 +9146,15 @@
                 const dribbler = pool.length
                     ? this._pickByInstruction(pool, 'runWithBall')
                     : teamObj.getRandomPlayer(true);
+                this._addStat(dribbler, 'dribblesAttempted');
                 const drib = (dribbler.dribbling || 60) / 100;
                 if (Math.random() < drib * 0.7) {
-                    this._addStat(dribbler, 'dribbles');
+                    this._addStat(dribbler, 'dribbles');         // legacy
+                    this._addStat(dribbler, 'dribblesPast');
                     this.addEvent(`🏃 <b class="ev-name">${dribbler.name}</b> dances past two defenders!`, 'pass', team);
                 } else {
                     this.addEvent(`🛡️ <b class="ev-name">${dribbler.name}</b> tries to take on the defence but loses it`, 'tackle', team === 'player' ? 'cpu' : 'player');
+                    this._lastPasser = null;     // dispossessed → possession changes
                 }
             }
 
@@ -9061,6 +9329,24 @@
 
                 if (this.playerTeam) this.playerTeam.onField.forEach(drainPlayer);
                 if (this.cpuTeam) this.cpuTeam.onField.forEach(drainPlayer);
+
+                // Distance covered per tick — accrued in km, calibrated so a
+                // full-match starter covers ~9-13 km depending on attributes.
+                // Match runs ~120 ticks across 60s real / 90 in-game min, so
+                // per-tick delta is in metres.
+                //   base = 90m per tick, ±30m from pace + stamina, ±15m by
+                //   position (wide/full-backs cover the most ground).
+                const accrueDist = (p) => {
+                    const stam = (p.stamina || 70) / 100;
+                    const pace = (p.pace || 65) / 100;
+                    const positionBonus = ['LB','RB','LM','RM','LWB','RWB','CM','CDM'].includes(p.position) ? 1.10
+                                        : ['GK'].includes(p.position) ? 0.30
+                                        :                                  1.00;
+                    const metres = (75 + pace * 25 + stam * 15) * positionBonus;
+                    p.stats.distanceCovered = (p.stats.distanceCovered || 0) + metres / 1000;
+                };
+                this.playerTeam?.onField?.forEach(p => p.stats && accrueDist(p));
+                this.cpuTeam?.onField?.forEach   (p => p.stats && accrueDist(p));
 
                 // Live-refresh the per-player condition bars on the match pitch.
                 // (The renderer's `updateStamina` API name is historical.)
@@ -9571,6 +9857,20 @@
                     };
                 });
 
+                // Append sent-off players from the per-match pool as ghost
+                // slots, anchored on their last on-pitch position. Rendered
+                // blurry + non-interactive; show a red-card badge.
+                const sentOffSlots = (this.playerTeam.sentOffPool || []).map(entry => {
+                    const [defX, defY] = coords[entry.lastSlot] || [50, 50];
+                    return {
+                        p: entry.player,
+                        defX, defY,
+                        cx: entry.customPos?.x ?? defX,
+                        cy: entry.customPos?.y ?? defY,
+                        sentOff: true,
+                    };
+                });
+
                 // CM 01/02-style arrow overlay — long dashed lines from each player's slot to
                 // their movement target. Drawn as an SVG that fills the pitch and is non-interactive.
                 const arrowsSvg = `
@@ -9617,12 +9917,12 @@
                         <div class="fm-box-bot"></div>
                     </div>
                     ${arrowsSvg}
-                    ${slotPositions.map(s => {
+                    ${[...slotPositions, ...sentOffSlots].map(s => {
                         if (!s) return '';
-                        const { p, defX, defY, cx, cy } = s;
+                        const { p, defX, defY, cx, cy, sentOff } = s;
                         const lastName  = this._shortName(p);
                         const ovr       = this.calculateOverall(p);
-                        const sel       = this.selectedPlayerOut?.id === p.id;
+                        const sel       = !sentOff && this.selectedPlayerOut?.id === p.id;
                         const avatarSVG = AvatarGenerator.createSVG(p.avatar, 34, this._jerseyFor(p, this.playerTeam.jerseyColor));
                         const ovrColor  = this._overallColor(ovr);
                         // Bar shows rolling match-day condition (0–100), not
@@ -9631,35 +9931,66 @@
                         const stamPct = Math.max(0, Math.min(100, Math.round(p.condition ?? 100)));
                         const stamCol = this._staminaColor(stamPct);
                         const moraleCol = this._moraleColor(p.morale);
-                        const moraleGl  = this._moraleGlyph(p.morale);
                         const moraleLb  = this._moraleLabel(p.morale);
-                        // Show the SLOT position (what the formation expects of them)
-                        // prominently, with their natural position in dimmed parens if
-                        // different. Out-of-position slots get an orange warning.
                         const slotPos    = p.position;
                         const naturalPos = p.naturalPosition || p.position;
-                        const oop        = this._isOutOfPosition(p);
+                        const oop        = !sentOff && this._isOutOfPosition(p);
                         const slotColor  = oop ? '#FF9500' : '#FFD700';
                         const natSuffix  = (slotPos !== naturalPos)
                             ? `<span style="opacity:0.6;font-weight:400;"> (${naturalPos})</span>`
                             : '';
                         const posHtml    = `<b style="color:${slotColor};letter-spacing:0.5px;" title="${oop ? `playing ${slotPos} — out of natural/secondary list` : `slot ${slotPos}`}">${slotPos}${oop ? '*' : ''}</b>${natSuffix}`;
-                        // Yellow-card indicator: only relevant during a live
-                        // match (this.rules tracks bookings per-match). Sent-off
-                        // players are removed from onField so we don't render
-                        // a red-only badge here.
+
+                        // ── In-match status badges ──────────────────────
+                        // Card badge: red for sent-off ghost slots, yellow
+                        // for a live booking (this.rules.yellowCount) OR a
+                        // booking carried in from the previous match (from
+                        // p.lastMatchStats). The latter persists across the
+                        // calendar advance so the user can see "this player
+                        // got a yellow last time" in the Tactic view.
                         const yc = (this.rules?.yellowCount?.(p)) || 0;
-                        const cardBadge = yc > 0
-                            ? `<span class="fm-card-badge" title="On a booking — one more and they walk"></span>`
+                        const lastYc = p.lastMatchStats?.yellowCards || 0;
+                        const showYellow = yc > 0 || lastYc > 0;
+                        const cardBadge = sentOff
+                            ? `<span class="fm-card-badge red" title="Sent off"></span>`
+                            : showYellow
+                                ? `<span class="fm-card-badge" title="${yc > 0 ? 'On a booking — one more and they walk' : 'Booked in last match'}"></span>`
+                                : '';
+                        // Live match rating — only meaningful once a real
+                        // value has been computed during play.
+                        const matchRating = (!sentOff && p.stats?.rating > 0) ? p.stats.rating : 0;
+                        const ratingTone = matchRating >= 7.5 ? '#16A34A'
+                                         : matchRating >= 7.0 ? '#FFD700'
+                                         : matchRating >= 6.0 ? '#aaa'
+                                         : matchRating >= 5.0 ? '#FACC15'
+                                         :                      '#EF4444';
+                        const ratingBadge = matchRating > 0
+                            ? `<span class="fm-rating-badge" title="Match rating ${matchRating.toFixed(1)}" style="background:${ratingTone};">${matchRating.toFixed(1)}</span>`
                             : '';
-                        return `<button class="fm-player-slot${sel ? ' selected' : ''}${oop ? ' out-of-position' : ''}"
+                        // Injury indicator — in-match treatment (p.injuryUntil)
+                        // OR a persistent injury carried in from a prior match.
+                        const liveMin = this.rules?.getMatchMinute?.(this.timeRemaining) ?? 0;
+                        const inMatchInjury  = !sentOff && p.injuryUntil != null && liveMin < p.injuryUntil;
+                        const persistentInjury = !sentOff && p.injury && p.injury.daysRemaining > 0;
+                        const injuryBadge = (inMatchInjury || persistentInjury)
+                            ? `<span class="fm-injury-badge" title="${persistentInjury ? `Injured · ${p.injury.daysRemaining}d` : 'Receiving treatment'}">✚</span>`
+                            : '';
+
+                        const cls = ['fm-player-slot'];
+                        if (sel)     cls.push('selected');
+                        if (oop)     cls.push('out-of-position');
+                        if (sentOff) cls.push('sent-off');
+
+                        return `<button class="${cls.join(' ')}"
                                 style="left:${cx}%;top:${cy}%;transform:translate(-50%,-50%);"
-                                draggable="true"
+                                ${sentOff ? 'disabled aria-disabled="true"' : 'draggable="true"'}
                                 data-player-id="${p.id}"
                                 data-default-x="${defX}" data-default-y="${defY}">
                             ${cardBadge}
+                            ${injuryBadge}
                             <span class="fm-morale-arrow" title="${moraleLb} form" style="background:${moraleCol};">${this._moraleArrowSVG(p.morale, 14)}</span>
                             <span class="fm-player-ovr-badge" title="Overall ${ovr}" style="background:${ovrColor};">${ovr}</span>
+                            ${ratingBadge}
                             <div class="fm-player-avatar">${avatarSVG}</div>
                             <span class="fm-player-name">${lastName}</span>
                             <span class="fm-player-meta">${posHtml}</span>
@@ -10196,8 +10527,17 @@
 
             createPlayerElement(player, isOnField) {
                 const div = document.createElement('div');
-                div.className = `player-item ${isOnField ? 'onfield' : ''}`;
+                // Suspended / injured players are visually "out" — disabled
+                // for selection and rendered blurry. Booking from last match
+                // is a soft warning (still selectable).
+                const isSuspended    = !!(player.suspension && player.suspension.matchesRemaining > 0);
+                const isInjured      = !!(player.injury && player.injury.daysRemaining > 0);
+                const bookedLastGame = (player.lastMatchStats?.yellowCards || 0) > 0;
+                const unavailable    = isSuspended || isInjured;
+
+                div.className = `player-item ${isOnField ? 'onfield' : ''} ${unavailable ? 'unavailable' : ''}`;
                 div.dataset.playerId = player.id;
+                if (unavailable) div.dataset.unavailable = '1';
 
                 const avatarSVG = AvatarGenerator.createSVG(player.avatar, 50, this._jerseyFor(player, this.playerTeam?.jerseyColor));
                 // Bench bar reads rolling condition — same as pitch slots.
@@ -10207,13 +10547,34 @@
                 const moraleGl  = this._moraleGlyph(player.morale);
                 const moraleLb  = this._moraleLabel(player.morale);
 
+                // Status badges shown inline after the player's name.
+                const statusBadges = [];
+                if (isSuspended) {
+                    const m = player.suspension.matchesRemaining;
+                    statusBadges.push(`<span class="pi-stat pi-suspended" title="Suspended · ${m} match${m === 1 ? '' : 'es'}">🟥</span>`);
+                }
+                if (isInjured) {
+                    const d = player.injury.daysRemaining;
+                    const isMinorInjury = player.injury.severity === 'minor';
+                    const cls = isMinorInjury ? 'pi-injured pi-warn' : 'pi-injured';
+                    const desc = player.injury.description ? ' (' + player.injury.description + ')' : '';
+                    const tip = isMinorInjury
+                        ? `Carrying knock${desc} · ${d}d — still available`
+                        : `Injured${desc} · ${d}d remaining`;
+                    statusBadges.push(`<span class="pi-stat ${cls}" title="${tip}">🤕</span>`);
+                }
+                if (bookedLastGame && !isSuspended) {
+                    statusBadges.push(`<span class="pi-stat pi-warn" title="Booked in last match — at risk of suspension">🟨</span>`);
+                }
+                const statusHtml = statusBadges.length ? ' ' + statusBadges.join('') : '';
+
                 div.innerHTML = `
                     <div style="display: flex; align-items: center; gap: 10px; width: 100%;">
                         <div style="flex-shrink: 0;">
                             ${avatarSVG}
                         </div>
                         <div class="player-info" style="flex: 1;">
-                            <div class="player-name">${player.flag ? player.flag + ' ' : ''}${player.name}</div>
+                            <div class="player-name">${player.flag ? player.flag + ' ' : ''}${player.name}${statusHtml}</div>
                             <div class="player-position">${player.nationality ? player.nationality + ' · ' : ''}${this._positionDisplay(player)} · <span style="font-weight:600;color:var(--c-text-1);">#${player.number}</span> <span class="morale-arrow" title="${moraleLb} form">${this._moraleArrowSVG(player.morale, 14)}</span></div>
                             <div class="stamina-bar" title="Stamina ${stamPct}%">
                                 <div class="stamina-bar-fill" style="width:${stamPct}%;background:${stamCol};"></div>
@@ -10227,7 +10588,19 @@
                 return div;
             }
 
+            // True for players who can't take part in the next match —
+            // currently injured (above a minor knock) or suspended. Minor
+            // injuries (bruise, dead leg, cramp …) still let the player
+            // turn out, just with a warning icon next to their name.
+            _isPlayerUnavailable(player) {
+                if (!player) return false;
+                if (player.injury && player.injury.daysRemaining > 0 && player.injury.severity !== 'minor') return true;
+                if (player.suspension && player.suspension.matchesRemaining > 0) return true;
+                return false;
+            }
+
             selectPlayer(player, isOnField) {
+                if (!isOnField && this._isPlayerUnavailable(player)) return;
                 if (isOnField) {
                     // Deselect if clicking the same player
                     if (this.selectedPlayerOut?.id === player.id) {
@@ -10471,10 +10844,24 @@
                                     passes:   p.stats?.passes       || 0,
                                     passesCompleted: p.stats?.passesCompleted || 0,
                                     tackles:  p.stats?.tackles      || 0,
-                                    dribbles: p.stats?.dribbles     || 0,
+                                    tacklesAttempted: p.stats?.tacklesAttempted || 0,
+                                    dribbles: p.stats?.dribblesPast || p.stats?.dribbles || 0,
+                                    dribblesAttempted: p.stats?.dribblesAttempted || 0,
                                     fouls:    p.stats?.fouls        || 0,
+                                    foulsSuffered: p.stats?.foulsSuffered || 0,
                                     yellowCards: p.stats?.yellowCards || 0,
                                     redCards:    p.stats?.redCards    || 0,
+                                    // Tier 3 — full CM 03/04 set
+                                    saves:           p.stats?.saves           || 0,
+                                    crosses:         p.stats?.crosses         || 0,
+                                    crossesCompleted: p.stats?.crossesCompleted || 0,
+                                    interceptions:   p.stats?.interceptions   || 0,
+                                    clearances:      p.stats?.clearances      || 0,
+                                    aerialDuelsWon:  p.stats?.aerialDuelsWon  || 0,
+                                    keyPasses:       p.stats?.keyPasses       || 0,
+                                    freeKicksTaken:  p.stats?.freeKicksTaken  || 0,
+                                    cornersTaken:    p.stats?.cornersTaken    || 0,
+                                    distanceCovered: Math.round((p.stats?.distanceCovered || 0) * 10) / 10,
                                 }))
                                 .sort((a, b) => b.rating - a.rating);
                             return {

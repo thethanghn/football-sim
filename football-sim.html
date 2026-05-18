@@ -788,6 +788,26 @@
             text-shadow: none;
         }
 
+        /* Inline status badges on a bench player-item — sit at the end of
+           the name line. Same vocabulary as squad-grid .csc-stat. */
+        .player-item .pi-stat {
+            font-size: 10px;
+            margin-left: 4px;
+            vertical-align: middle;
+        }
+
+        /* Unavailable players (suspended / injured) — visually blurred and
+           non-interactive. They still occupy a slot in the bench list so
+           the manager knows who's out, but they can't be selected, dragged,
+           or swapped onto the pitch. */
+        .player-item.unavailable {
+            opacity: 0.4;
+            filter: blur(0.5px) grayscale(0.4);
+            pointer-events: none;
+            cursor: not-allowed;
+        }
+        .player-item.unavailable .pi-stat { filter: none; }
+
         /* PES-style match-day morale arrow (red ↑ best → purple ↓ worst).
            SVG-based — drawn as a chunky filled shape with a black outline so it reads at small
            sizes. The wrapper is a flex inline container that keeps the SVG vertically centred. */
@@ -1048,27 +1068,29 @@
         }
         .fm-player-avatar { display: block; flex-shrink: 0; line-height: 0; }
         .fm-player-avatar svg { width: 34px !important; height: 34px !important; border-radius: 2px; }
-        /* Card indicator pinned to the top-left of the player slot. Yellow
-           (1 booking) or, for the rare straight-red-still-on-pitch case,
-           red. Sent-off players are removed from onField so usually only
-           the yellow variant is visible. */
+        /* Card indicator — top-CENTER of the player slot, in the gap
+           between the morale arrow (top-left circle) and the OVR badge
+           (top-right circle). z-index 4 so it sits above both circles
+           if the slot is selected / hovered. Yellow for an active
+           booking, red for a sent-off ghost slot. */
         .fm-card-badge {
             position: absolute;
-            top: 2px; left: 2px;
-            width: 9px; height: 12px;
+            top: -7px;
+            left: 50%; transform: translateX(-50%);
+            width: 11px; height: 14px;
             background: #FFC107;
-            border: 1px solid #000;
-            border-radius: 1px;
-            z-index: 2;
-            box-shadow: 0 1px 2px rgba(0,0,0,0.45);
+            border: 1.5px solid rgba(0,0,0,0.65);
+            border-radius: 2px;
+            z-index: 4;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.55);
         }
         .fm-card-badge.red { background: #DC2626; }
         .fm-card-badge.dbl::after {
             content: '';
             position: absolute;
             inset: 0;
-            border-top: 6px solid #DC2626;
-            border-right: 6px solid transparent;
+            border-top: 7px solid #DC2626;
+            border-right: 7px solid transparent;
             border-radius: 1px 0 0 0;
         }
         .fm-player-name {
@@ -1106,6 +1128,54 @@
             z-index: 3;
             pointer-events: none;
         }
+        /* Live match-rating badge — bottom-right of the player card.
+           Mirrors the OVR badge size but in pill form so 7.5 fits. Background
+           is colour-tiered (gold = excellent, red = poor); applied inline. */
+        .fm-rating-badge {
+            position: absolute;
+            bottom: -7px; right: -7px;
+            min-width: 26px; height: 18px;
+            padding: 0 5px;
+            display: inline-flex; align-items: center; justify-content: center;
+            font-size: 11px; font-weight: 800;
+            color: #1a1a1a;
+            text-shadow: 0 1px 1px rgba(255,255,255,0.25);
+            background: #FFD700;
+            border: 1.5px solid rgba(0,0,0,0.55);
+            border-radius: 9px;
+            box-shadow: 0 2px 5px rgba(0,0,0,0.55);
+            font-variant-numeric: tabular-nums;
+            pointer-events: none;
+            z-index: 3;
+        }
+        /* Injury cross — bottom-left, mirrors the ratings badge position. */
+        .fm-injury-badge {
+            position: absolute;
+            bottom: -6px; left: -6px;
+            width: 18px; height: 18px;
+            background: #DC2626;
+            border: 1.5px solid rgba(0,0,0,0.55);
+            border-radius: 50%;
+            display: inline-flex; align-items: center; justify-content: center;
+            color: #fff;
+            font-size: 11px; font-weight: 900; line-height: 1;
+            box-shadow: 0 2px 5px rgba(0,0,0,0.55);
+            pointer-events: none;
+            z-index: 3;
+        }
+        /* Sent-off ghost slot — blurred + faded, non-interactive. The red
+           card badge stays sharp(ish) above the blur. */
+        .fm-player-slot.sent-off {
+            opacity: 0.40;
+            filter: blur(0.6px) grayscale(0.5);
+            pointer-events: none;
+            cursor: default;
+        }
+        .fm-player-slot.sent-off .fm-card-badge.red {
+            opacity: 1;
+            filter: none;
+        }
+
         .fm-formation-label {
             position: absolute; bottom: 4px; right: 6px;
             font-size: 10px; font-weight: 700;
@@ -2479,7 +2549,8 @@
             color: #FFD700;
         }
         .ch-detail-meta .cdc-form    { background: rgba(0,0,0,0.25); }
-        .ch-detail-meta .cdc-injured { background: rgba(250,204,21,0.10); border-color: rgba(250,204,21,0.40); color: #FACC15; }
+        .ch-detail-meta .cdc-injured { background: rgba(239,68,68,0.10);  border-color: rgba(239,68,68,0.45);  color: #EF4444; }
+        .ch-detail-meta .cdc-warn    { background: rgba(250,204,21,0.10); border-color: rgba(250,204,21,0.40); color: #FACC15; }
         .ch-detail-meta .cdc-suspended { background: rgba(239,68,68,0.10); border-color: rgba(239,68,68,0.40); color: #EF4444; }
         .ch-detail-meta .cdc-available { background: rgba(34,197,94,0.10); border-color: rgba(34,197,94,0.35); color: #86EFAC; }
         .ch-detail-meta .cdc-cards { color: #aaa; }
@@ -3389,18 +3460,21 @@
             color: #FFD700;
         }
 
-        /* Performance-tab grid — 19 columns. Override the Attributes-tab
-           template via a parent .squad-tab-performance class. */
+        /* Performance-tab grid — full CM 03/04 stat set. Override the
+           Attributes-tab template via a parent .squad-tab-performance class. */
         .ch-squad-list.squad-tab-performance .ch-squad-row,
         .ch-squad-list.squad-tab-performance .ch-squad-head {
             grid-template-columns:
                 28px 160px 60px 30px           /* # · Name · Pos · Age */
                 34px 44px                       /* App · Min */
-                30px 30px                       /* Gls · Ast */
+                30px 30px 30px                  /* Gls · Ast · KP */
                 30px 30px                       /* Sht · SoT */
-                30px 30px                       /* Tck · Fls */
+                28px                            /* Sv */
+                30px 30px 30px 30px             /* Tck · Int · Clr · AD */
+                30px 30px                       /* Crs · Drb */
+                30px                            /* Fls */
                 26px 26px                       /* Y · R */
-                40px 40px                       /* Sht/M · Tck/M */
+                40px                            /* Km */
                 42px                            /* Pass% */
                 40px                            /* Avg */
                 86px;                           /* Form */
@@ -3669,7 +3743,7 @@
          the [data-screen] placeholders below. football-sim.js's bootstrap
          waits for the 'screensReady' event before calling getElementById on
          injected nodes. -->
-    <script src="screens/screen-loader.js?v=49"></script>
+    <script src="screens/screen-loader.js?v=56"></script>
 </head>
 <body>
     <!-- Top floating menu bar (always visible) -->
@@ -4069,28 +4143,28 @@
     <!-- SVG.js — programmatic SVG drawing / manipulation. Exposes global `SVG`. -->
     <script src="https://cdn.jsdelivr.net/npm/@svgdotjs/svg.js@3.2.4/dist/svg.min.js"></script>
 
-    <script src="audio.js?v=49"></script>
-    <script src="dramatic.js?v=49"></script>
+    <script src="audio.js?v=56"></script>
+    <script src="dramatic.js?v=56"></script>
     <!-- DramaticScenes — namespace + helpers must load before any individual scene file -->
-    <script src="dramatic-scenes/_helpers.js?v=49"></script>
-    <script src="dramatic-scenes/goal.js?v=49"></script>
-    <script src="dramatic-scenes/freekick.js?v=49"></script>
-    <script src="dramatic-scenes/kickoff.js?v=49"></script>
-    <script src="dramatic-scenes/corner.js?v=49"></script>
-    <script src="dramatic-scenes/redCard.js?v=49"></script>
-    <script src="dramatic-scenes/disallowed.js?v=49"></script>
-    <script src="dramatic-scenes/penalty.js?v=49"></script>
-    <script src="dramatic-scenes/injury.js?v=49"></script>
-    <script src="random.js?v=49"></script>
-    <script src="storage.js?v=49"></script>
-    <script src="screens/onboarding-data.js?v=49"></script>
-    <script src="league-generator.js?v=49"></script>
-    <script src="mgmt-components.js?v=49"></script>
-    <script src="game-flow.js?v=49"></script>
-    <script src="zone-strength.js?v=49"></script>
-    <script src="personality-system.js?v=49"></script>
-    <script src="social-events.js?v=49"></script>
-    <script src="football-sim.js?v=49"></script>
-    <script src="phaser-badge.js?v=49"></script>
+    <script src="dramatic-scenes/_helpers.js?v=56"></script>
+    <script src="dramatic-scenes/goal.js?v=56"></script>
+    <script src="dramatic-scenes/freekick.js?v=56"></script>
+    <script src="dramatic-scenes/kickoff.js?v=56"></script>
+    <script src="dramatic-scenes/corner.js?v=56"></script>
+    <script src="dramatic-scenes/redCard.js?v=56"></script>
+    <script src="dramatic-scenes/disallowed.js?v=56"></script>
+    <script src="dramatic-scenes/penalty.js?v=56"></script>
+    <script src="dramatic-scenes/injury.js?v=56"></script>
+    <script src="random.js?v=56"></script>
+    <script src="storage.js?v=56"></script>
+    <script src="screens/onboarding-data.js?v=56"></script>
+    <script src="league-generator.js?v=56"></script>
+    <script src="mgmt-components.js?v=56"></script>
+    <script src="game-flow.js?v=56"></script>
+    <script src="zone-strength.js?v=56"></script>
+    <script src="personality-system.js?v=56"></script>
+    <script src="social-events.js?v=56"></script>
+    <script src="football-sim.js?v=56"></script>
+    <script src="phaser-badge.js?v=56"></script>
 </body>
 </html>
