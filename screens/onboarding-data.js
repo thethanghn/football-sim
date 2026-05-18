@@ -16,6 +16,8 @@ window.SEA_NATIONS = [
         format: 'last_first',
         first: ['Minh','Quang','Hùng','Tuấn','Dũng','Nam','Đức','Long','Hải','Anh','Phong','Bảo','Kiên','Thành','Trọng','Tiến','Công','Vũ','Thắng','Khánh'],
         last:  ['Nguyễn','Trần','Lê','Phạm','Hoàng','Phan','Vũ','Đặng','Bùi','Đỗ','Hồ','Ngô','Dương','Lý','Đinh'],
+        middle: ['Văn','Đức','Quang','Minh','Hữu','Công','Quốc','Đình','Trọng','Xuân','Thế','Mạnh','Hoàng','Trung','Anh','Bá','Trí','Tuấn','Phúc','Đắc'],
+        middleProb: 1.0,
         outline: '50,4 60,8 56,18 62,28 58,40 65,52 62,64 56,76 50,90 44,84 40,72 36,60 34,46 36,32 40,20 44,10',
         cities: [
             { name: 'Hanoi',            x: 52, y: 10 },

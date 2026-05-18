@@ -29,14 +29,18 @@
                     <button class="ch-menu-item" data-clubhouse-action="fixtures">
                         <span class="ch-icon">📅</span><span>Fixtures</span>
                     </button>
-                    <button class="ch-menu-item" data-clubhouse-action="play">
-                        <span class="ch-icon">⚽</span><span>Play Next Match</span>
-                    </button>
                     <button class="ch-menu-item" data-clubhouse-action="history">
                         <span class="ch-icon">📜</span><span>Match History</span>
                     </button>
                     <button class="ch-menu-item" data-clubhouse-action="office">
                         <span class="ch-icon">🪑</span><span>Manager's Office</span>
+                    </button>
+
+                    <!-- "Next Event" sits just above the nav pill: dispatches
+                         to the next-match preview OR a social-event screen
+                         depending on what's at the front of the event queue. -->
+                    <button class="ch-menu-item ch-menu-item-next-event" data-clubhouse-action="play">
+                        <span class="ch-icon">⏭️</span><span>Next Event</span>
                     </button>
 
                     <!-- Back / Forward pill — pinned to the bottom of the
@@ -127,6 +131,35 @@
                         </div>
                     </div>
 
+                    <!-- Bulletin History view — list of past bulletins, opened
+                         via the 📜 button in the Bulletin head. Newest first. -->
+                    <div class="ch-view ch-view-bulletin-history" data-view="bulletin-history">
+                        <div class="ch-view-head">
+                            <span>📰</span>
+                            <span>Bulletin History</span>
+                            <span id="chBulletinHistoryCount" class="se-head-chip"></span>
+                            <button id="chBulletinHistoryBackBtn" class="se-head-action" type="button">← Back</button>
+                        </div>
+                        <div class="ch-view-body" id="chBulletinHistoryBody">
+                            <!-- Populated by _renderBulletinHistoryView() -->
+                        </div>
+                    </div>
+
+                    <!-- Bulletin view — news item shown when the next queue
+                         entry is a board / fan / media / personal story.
+                         Filled by _renderSocialEventView(event). -->
+                    <div class="ch-view ch-view-social-event" data-view="social-event">
+                        <div class="ch-view-head">
+                            <span id="chSocialEventIcon">📰</span>
+                            <span id="chSocialEventTitle">Bulletin</span>
+                            <span id="chSocialEventCategoryChip" class="se-head-chip"></span>
+                            <button id="chBulletinHistoryBtn" class="se-head-action" type="button" title="Past bulletins">📜 History</button>
+                        </div>
+                        <div class="ch-view-body" id="chSocialEventBody">
+                            <!-- Populated by _renderSocialEventView() -->
+                        </div>
+                    </div>
+
                     <!-- Today's fixture results — landed on after a match
                          finishes + the other 4 round matches are simulated.
                          Filled by _renderTodaysFixturePanel(). -->
@@ -214,14 +247,14 @@
                 <button class="ch-menu-item" data-clubhouse-action="fixtures">
                     <span class="ch-icon">📅</span><span>Fixtures</span>
                 </button>
-                <button class="ch-menu-item" data-clubhouse-action="play">
-                    <span class="ch-icon">⚽</span><span>Play Next Match</span>
-                </button>
                 <button class="ch-menu-item" data-clubhouse-action="history">
                     <span class="ch-icon">📜</span><span>Match History</span>
                 </button>
                 <button class="ch-menu-item" data-clubhouse-action="office">
                     <span class="ch-icon">🪑</span><span>Manager's Office</span>
+                </button>
+                <button class="ch-menu-item ch-menu-item-next-event" data-clubhouse-action="play">
+                    <span class="ch-icon">⏭️</span><span>Next Event</span>
                 </button>
             </nav>
         </div>

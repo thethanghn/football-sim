@@ -212,6 +212,20 @@ class PlayerPersonality {
             'playerOfMatch': 6,
             'sentOff': -12,
             'yellowCard': -4,
+            // ── Social events (CM 03/04-style news items) ────────────────
+            'fanPraise':        6,
+            'fanProtest':      -7,
+            'mediaPraise':      8,
+            'mediaCriticism': -10,
+            'transferRumor':   -3,   // unsettling regardless of upside
+            'boardEndorsement': 8,
+            'boardWarning':    -8,
+            'contractOffer':   10,
+            'newborn':         12,
+            'nightclubPhoto':  -8,
+            'charityWork':      5,
+            'gymInjury':       -6,
+            'derbyWeekHype':    4,
         };
         return bases[eventType] ?? 0;
     }
@@ -241,6 +255,19 @@ class PlayerPersonality {
             'captainArmbandLost': 1.0 + (t.ego / 100) * 0.8,
             'sentOff': 1.0 + (t.temperament / 100) * 0.5,
             'yellowCard': 1.0 + (t.temperament / 100) * 0.3,
+            // ── Social events ──────────────────────────────────────────
+            'fanPraise':        1.0 + (t.ego / 100) * 0.4,
+            'fanProtest':       1.0 + (t.loyalty / 100) * 0.5,         // loyal players hate fans turning
+            'mediaPraise':      1.0 + (t.ego / 100) * 0.3,
+            'mediaCriticism':   1.0 + (t.ego / 100) * 1.5,             // fragile egos spiral
+            'transferRumor':    1.0 + (t.ambition / 100) * 0.8,        // ambitious players unsettled most
+            'boardEndorsement': 1.0 + (t.professionalism / 100) * 0.3,
+            'boardWarning':     1.0 + (1 - t.professionalism / 100) * 0.7, // pros take it in stride
+            'contractOffer':    1.0 + (t.greed / 100) * 0.6,
+            'nightclubPhoto':   1.0 + (t.temperament / 100) * 0.3,     // hot-headed ones overreact
+            'charityWork':      1.0 + (t.sociability / 100) * 0.4,
+            'gymInjury':        1.0 + (1 - t.professionalism / 100) * 0.3,
+            'derbyWeekHype':    1.0 + (t.hunger / 100) * 0.5,
         };
 
         return modifiers[eventType] ?? 1.0;

@@ -736,10 +736,14 @@
             background: rgba(74,222,128,0.06);
         }
 
+        /* Selected for a pending substitution — red accent on the left edge
+           plus a faint red wash so the awaiting-target state is unambiguous.
+           !important wins over any sibling state (hover, drop-target) and
+           any view-specific override that may scope a stronger selector. */
         .player-item.selected {
-            background: rgba(255,215,0,0.14);
-            border-left-color: var(--c-gold);
-            box-shadow: inset 3px 0 0 var(--c-gold);
+            background: rgba(255, 68, 68, 0.16) !important;
+            border-left-color: var(--c-red) !important;
+            box-shadow: inset 3px 0 0 var(--c-red) !important;
         }
 
         .player-info { flex: 1; }
@@ -1035,16 +1039,42 @@
             background: rgba(255,215,0,0.22);
             border-color: rgba(255,215,0,0.7);
         }
+        /* Selected for a pending substitution — red border + faint red wash,
+           same vocabulary as the bench item's awaiting-target indicator. */
         .fm-player-slot.selected {
-            background: rgba(255,215,0,0.30);
-            border-color: var(--c-gold);
-            box-shadow: 0 0 8px rgba(255,215,0,0.50);
+            background: rgba(255, 68, 68, 0.22) !important;
+            border-color: var(--c-red) !important;
+            box-shadow: 0 0 8px rgba(255, 68, 68, 0.55) !important;
         }
         .fm-player-avatar { display: block; flex-shrink: 0; line-height: 0; }
         .fm-player-avatar svg { width: 34px !important; height: 34px !important; border-radius: 2px; }
+        /* Card indicator pinned to the top-left of the player slot. Yellow
+           (1 booking) or, for the rare straight-red-still-on-pitch case,
+           red. Sent-off players are removed from onField so usually only
+           the yellow variant is visible. */
+        .fm-card-badge {
+            position: absolute;
+            top: 2px; left: 2px;
+            width: 9px; height: 12px;
+            background: #FFC107;
+            border: 1px solid #000;
+            border-radius: 1px;
+            z-index: 2;
+            box-shadow: 0 1px 2px rgba(0,0,0,0.45);
+        }
+        .fm-card-badge.red { background: #DC2626; }
+        .fm-card-badge.dbl::after {
+            content: '';
+            position: absolute;
+            inset: 0;
+            border-top: 6px solid #DC2626;
+            border-right: 6px solid transparent;
+            border-radius: 1px 0 0 0;
+        }
         .fm-player-name {
             display: block; font-size: 7.5px; font-weight: 700;
-            white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+            white-space: normal;
+            word-break: break-word;
             width: 100%; text-transform: uppercase; letter-spacing: 0.2px; line-height: 1.2;
         }
         .fm-player-meta {
@@ -1246,7 +1276,6 @@
             flex-shrink: 0;
         }
 
-        .player-detail-header svg,
         .player-detail-avatar svg {
             border: 2px solid var(--c-border-gold);
             border-radius: var(--r-sm);
@@ -2034,6 +2063,7 @@
         .tm-hist-clickable:hover { background: rgba(255, 215, 0, 0.08); }
         .tm-hist-clickable:focus { outline: 2px solid #FFD700; outline-offset: -2px; }
 
+
         /* Match-report detail view */
         .modal-card-wide { width: 760px; max-width: 95vw; }
         .modal-card-wide .modal-head { display: grid; grid-template-columns: auto 1fr auto; gap: 12px; align-items: center; }
@@ -2441,6 +2471,327 @@
             background: rgba(10, 12, 20, 0.65);
             padding: 18px 24px;
             overflow-y: auto;
+        }
+
+        /* ─── Social event view (news item) ────────────────────────────── */
+        /* Per-category background image (set inline via JS to
+           resources/event-bg/<category>.jpg), darkened so the dark panel on
+           top blends with the rest of the UI. Typography + palette match
+           the system: sans-serif, gold accents, near-white body text. */
+        .ch-view-social-event {
+            flex-direction: column;
+            padding: 0;
+            overflow-y: auto;
+            background-color: #060e08;
+            background-size: cover;
+            background-position: center;
+            background-repeat: no-repeat;
+            background-blend-mode: multiply;
+        }
+        .ch-view-social-event .ch-view-head {
+            padding: 12px 20px;
+            background: rgba(6, 14, 8, 0.92);
+            backdrop-filter: blur(6px);
+            border-bottom: 1px solid rgba(255,215,0,0.25);
+        }
+        /* Small category chip next to "Bulletin" in the head. */
+        .se-head-chip {
+            display: inline-block;
+            font-size: 10px;
+            letter-spacing: 1.5px;
+            text-transform: uppercase;
+            color: var(--c-gold);
+            background: rgba(255,215,0,0.12);
+            border: 1px solid rgba(255,215,0,0.35);
+            border-radius: 4px;
+            padding: 2px 8px;
+            margin-left: 4px;
+            font-weight: 700;
+        }
+        .se-head-chip:empty { display: none; }
+        /* Header action button — pushed to the right side via margin-left:auto. */
+        .se-head-action {
+            margin-left: auto;
+            background: rgba(255,215,0,0.10);
+            color: var(--c-gold);
+            border: 1px solid rgba(255,215,0,0.35);
+            font: 600 12px -apple-system, sans-serif;
+            letter-spacing: 0.4px;
+            padding: 5px 11px;
+            border-radius: 4px;
+            cursor: pointer;
+            transition: background 0.15s, border-color 0.15s;
+        }
+        .se-head-action:hover {
+            background: rgba(255,215,0,0.22);
+            border-color: rgba(255,215,0,0.7);
+        }
+        .social-event-card {
+            background: linear-gradient(180deg, rgba(13,36,23,0.94) 0%, rgba(11,28,16,0.94) 100%);
+            color: var(--c-text-1);
+            padding: 26px 30px 22px;
+            max-width: 680px;
+            margin: 28px auto;
+            border: 1px solid rgba(255,215,0,0.35);
+            border-radius: 6px;
+            box-shadow: 0 18px 48px rgba(0,0,0,0.55);
+        }
+        .social-event-card .se-kicker {
+            font-size: 11px;
+            letter-spacing: 2.5px;
+            text-transform: uppercase;
+            color: var(--c-gold);
+            font-weight: 800;
+            margin-bottom: 8px;
+        }
+        .social-event-card .se-headline {
+            font-size: 1.6em;
+            font-weight: 800;
+            line-height: 1.2;
+            color: var(--c-gold);
+            margin: 0 0 10px 0;
+            letter-spacing: -0.2px;
+            text-shadow: 0 1px 0 rgba(0,0,0,0.4);
+        }
+        .social-event-card .se-byline {
+            font-size: 12px;
+            color: var(--c-text-2);
+            margin-bottom: 18px;
+            padding-bottom: 12px;
+            border-bottom: 1px solid rgba(255,215,0,0.18);
+        }
+        .social-event-card .se-body {
+            font-size: 15px;
+            line-height: 1.65;
+            color: var(--c-text-1);
+            margin: 0 0 22px 0;
+        }
+        .social-event-card .se-affected {
+            background: rgba(0,0,0,0.28);
+            border-left: 2px solid var(--c-gold);
+            padding: 12px 14px;
+            margin-top: 16px;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            border-radius: 0 4px 4px 0;
+        }
+        .social-event-card .se-affected-row {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+        .social-event-card .se-affected-row .se-name {
+            flex: 1;
+            color: var(--c-text-1);
+            font-weight: 600;
+            font-size: 14px;
+        }
+        .social-event-card .se-affected-row .se-arch {
+            color: var(--c-text-2);
+            font-size: 0.82em;
+        }
+        .social-event-card .se-delta {
+            font-weight: 800;
+            font-size: 1.05em;
+            min-width: 40px;
+            text-align: right;
+        }
+        .social-event-card .se-summary {
+            color: var(--c-text-2);
+            font-size: 12px;
+            margin-top: 8px;
+        }
+        /* Bottom-right nav: Previous / Next step through bulletin history. */
+        .social-event-card .se-nav {
+            display: flex;
+            justify-content: flex-end;
+            gap: 8px;
+            margin-top: 22px;
+            padding-top: 14px;
+            border-top: 1px solid rgba(255,215,0,0.12);
+        }
+        .se-nav-btn {
+            background: rgba(255,215,0,0.10);
+            color: var(--c-gold);
+            border: 1px solid rgba(255,215,0,0.35);
+            font: 600 12px -apple-system, sans-serif;
+            letter-spacing: 0.3px;
+            padding: 6px 14px;
+            border-radius: 4px;
+            cursor: pointer;
+            transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+        }
+        .se-nav-btn:hover:not(:disabled) {
+            background: rgba(255,215,0,0.22);
+            border-color: rgba(255,215,0,0.7);
+        }
+        .se-nav-btn:disabled {
+            opacity: 0.35;
+            cursor: not-allowed;
+        }
+        /* Player names embedded in bulletin headlines/body — rendered as
+           clickable links to the player detail view in Squad. */
+        .se-player-link {
+            color: #4499FF;
+            text-decoration: none;
+            border-bottom: 1px dashed rgba(68,153,255,0.5);
+            cursor: pointer;
+            font-weight: 700;
+        }
+        .se-player-link:hover {
+            color: #6EB4FF;
+            border-bottom-color: rgba(110,180,255,0.85);
+        }
+        .se-headline .se-player-link {
+            color: var(--c-gold);
+            border-bottom: 1px dashed rgba(255,215,0,0.55);
+        }
+        .se-headline .se-player-link:hover {
+            color: #FFE066;
+            border-bottom-color: rgba(255,224,102,0.9);
+        }
+
+        /* ─── Bulletin History view ────────────────────────────────────── */
+        .ch-view-bulletin-history {
+            flex-direction: column;
+            background: rgba(10, 12, 20, 0.75);
+            padding: 18px 24px;
+            overflow: hidden;
+        }
+        .ch-view-bulletin-history .ch-view-body {
+            margin-top: 12px;
+        }
+        .bh-row {
+            display: grid;
+            grid-template-columns: 32px auto 1fr auto;
+            gap: 12px;
+            align-items: center;
+            padding: 10px 12px;
+            border-bottom: 1px solid rgba(255,215,0,0.10);
+            transition: background 0.12s;
+        }
+        .bh-row:hover { background: rgba(255,215,0,0.06); }
+        .bh-icon    { font-size: 22px; text-align: center; }
+        .bh-headline {
+            color: var(--c-text-1);
+            font-weight: 600;
+            line-height: 1.35;
+        }
+        .bh-body {
+            color: var(--c-text-2);
+            font-size: 12px;
+            line-height: 1.4;
+            margin-top: 2px;
+        }
+        .bh-date {
+            color: var(--c-text-2);
+            font-size: 11px;
+            white-space: nowrap;
+        }
+        .bh-empty {
+            color: var(--c-text-2);
+            padding: 28px 12px;
+            text-align: center;
+            font-style: italic;
+        }
+
+        /* Skip-to-next-match action sits below the bulletin card. */
+        .se-skip-row {
+            max-width: 680px;
+            margin: 16px auto 4px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 14px;
+        }
+        .se-skip-btn {
+            background: linear-gradient(180deg, rgba(255,215,0,0.18) 0%, rgba(255,215,0,0.08) 100%);
+            color: var(--c-gold);
+            border: 1px solid rgba(255,215,0,0.55);
+            font: 700 13px -apple-system, sans-serif;
+            letter-spacing: 0.3px;
+            padding: 8px 18px;
+            border-radius: 6px;
+            cursor: pointer;
+            transition: background 0.15s, border-color 0.15s, transform 0.08s;
+        }
+        .se-skip-btn:hover {
+            background: linear-gradient(180deg, rgba(255,215,0,0.32) 0%, rgba(255,215,0,0.14) 100%);
+            border-color: var(--c-gold);
+        }
+        .se-skip-btn:active { transform: translateY(1px); }
+
+        /* Flash-through overlay used by Skip to Next Match. Each bulletin
+           headline appears briefly, with a progress bar tracking the run. */
+        .bs-overlay {
+            position: fixed; inset: 0;
+            background: rgba(6, 14, 8, 0.93);
+            backdrop-filter: blur(3px);
+            display: none;
+            align-items: center; justify-content: center;
+            z-index: 9000;
+        }
+        .bs-overlay.active { display: flex; }
+        .bs-card {
+            width: 520px; max-width: 92vw;
+            padding: 32px 36px;
+            background: linear-gradient(180deg, rgba(13,36,23,0.96) 0%, rgba(11,28,16,0.96) 100%);
+            border: 1px solid rgba(255,215,0,0.40);
+            border-radius: 10px;
+            text-align: center;
+            box-shadow: 0 20px 64px rgba(0,0,0,0.6);
+        }
+        .bs-icon {
+            font-size: 56px; line-height: 1;
+            margin-bottom: 10px;
+            transition: transform 0.2s;
+        }
+        .bs-category {
+            color: var(--c-gold);
+            font-size: 11px; letter-spacing: 2.5px; text-transform: uppercase;
+            font-weight: 800;
+            margin-bottom: 10px;
+        }
+        .bs-headline {
+            font-size: 1.4em; font-weight: 800;
+            color: var(--c-gold);
+            line-height: 1.3;
+            min-height: 60px;
+            transition: opacity 0.15s;
+        }
+        .bs-progress {
+            margin-top: 26px;
+            height: 4px;
+            background: rgba(255,255,255,0.10);
+            border-radius: 2px;
+            overflow: hidden;
+        }
+        .bs-progress-fill {
+            height: 100%; width: 0%;
+            background: linear-gradient(90deg, #FFD700 0%, #FF8C00 100%);
+            transition: width 0.25s ease-out;
+        }
+        .bs-status {
+            color: var(--c-text-2);
+            font-size: 11px;
+            margin-top: 14px;
+            letter-spacing: 1.5px;
+            text-transform: uppercase;
+        }
+
+        /* CTA now sits OUTSIDE the bulletin card — a quieter instructional
+           line below it, so the card itself reads as a self-contained news
+           item. Centred, muted, italic. */
+        .se-cta-outside {
+            max-width: 680px;
+            margin: 0 auto 28px;
+            padding: 8px 12px;
+            text-align: center;
+            font-size: 12px;
+            color: var(--c-text-2);
+            font-style: italic;
+            opacity: 0.85;
         }
         .ch-nm-body { margin-top: 18px; }
         .ch-nm-round {
@@ -3001,7 +3352,7 @@
          the [data-screen] placeholders below. football-sim.js's bootstrap
          waits for the 'screensReady' event before calling getElementById on
          injected nodes. -->
-    <script src="screens/screen-loader.js?v=32"></script>
+    <script src="screens/screen-loader.js?v=37"></script>
 </head>
 <body>
     <!-- Top floating menu bar (always visible) -->
@@ -3114,6 +3465,19 @@
             <div class="ff-title" id="ffTitle">Fast-forwarding</div>
             <div class="ff-date"  id="ffDate">—</div>
             <div class="ff-track"><div class="ff-fill" id="ffFill"></div></div>
+        </div>
+    </div>
+
+    <!-- Bulletin-skip overlay: flashes each remaining social event briefly
+         then transitions to the Next Match preview. Driven by
+         _skipToNextMatch(). -->
+    <div class="bs-overlay" id="bsOverlay" aria-hidden="true">
+        <div class="bs-card">
+            <div class="bs-icon" id="bsIcon">📰</div>
+            <div class="bs-category" id="bsCategory">NEWS</div>
+            <div class="bs-headline" id="bsHeadline">Skipping news…</div>
+            <div class="bs-progress"><div class="bs-progress-fill" id="bsProgressFill"></div></div>
+            <div class="bs-status" id="bsStatus">Advancing to next match</div>
         </div>
     </div>
 
@@ -3388,27 +3752,28 @@
     <!-- SVG.js — programmatic SVG drawing / manipulation. Exposes global `SVG`. -->
     <script src="https://cdn.jsdelivr.net/npm/@svgdotjs/svg.js@3.2.4/dist/svg.min.js"></script>
 
-    <script src="audio.js?v=32"></script>
-    <script src="dramatic.js?v=32"></script>
+    <script src="audio.js?v=37"></script>
+    <script src="dramatic.js?v=37"></script>
     <!-- DramaticScenes — namespace + helpers must load before any individual scene file -->
-    <script src="dramatic-scenes/_helpers.js?v=32"></script>
-    <script src="dramatic-scenes/goal.js?v=32"></script>
-    <script src="dramatic-scenes/freekick.js?v=32"></script>
-    <script src="dramatic-scenes/kickoff.js?v=32"></script>
-    <script src="dramatic-scenes/corner.js?v=32"></script>
-    <script src="dramatic-scenes/redCard.js?v=32"></script>
-    <script src="dramatic-scenes/disallowed.js?v=32"></script>
-    <script src="dramatic-scenes/penalty.js?v=32"></script>
-    <script src="dramatic-scenes/injury.js?v=32"></script>
-    <script src="random.js?v=32"></script>
-    <script src="storage.js?v=32"></script>
-    <script src="screens/onboarding-data.js?v=32"></script>
-    <script src="league-generator.js?v=32"></script>
-    <script src="mgmt-components.js?v=32"></script>
-    <script src="game-flow.js?v=32"></script>
-    <script src="zone-strength.js?v=32"></script>
-    <script src="personality-system.js?v=32"></script>
-    <script src="football-sim.js?v=32"></script>
-    <script src="phaser-badge.js?v=32"></script>
+    <script src="dramatic-scenes/_helpers.js?v=37"></script>
+    <script src="dramatic-scenes/goal.js?v=37"></script>
+    <script src="dramatic-scenes/freekick.js?v=37"></script>
+    <script src="dramatic-scenes/kickoff.js?v=37"></script>
+    <script src="dramatic-scenes/corner.js?v=37"></script>
+    <script src="dramatic-scenes/redCard.js?v=37"></script>
+    <script src="dramatic-scenes/disallowed.js?v=37"></script>
+    <script src="dramatic-scenes/penalty.js?v=37"></script>
+    <script src="dramatic-scenes/injury.js?v=37"></script>
+    <script src="random.js?v=37"></script>
+    <script src="storage.js?v=37"></script>
+    <script src="screens/onboarding-data.js?v=37"></script>
+    <script src="league-generator.js?v=37"></script>
+    <script src="mgmt-components.js?v=37"></script>
+    <script src="game-flow.js?v=37"></script>
+    <script src="zone-strength.js?v=37"></script>
+    <script src="personality-system.js?v=37"></script>
+    <script src="social-events.js?v=37"></script>
+    <script src="football-sim.js?v=37"></script>
+    <script src="phaser-badge.js?v=37"></script>
 </body>
 </html>

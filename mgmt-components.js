@@ -2,16 +2,17 @@
  * MgmtComponents — composable building blocks for the Match Management screen
  * and the Clubhouse Tactic view.
  *
- * Two layouts compose these blocks differently:
- *   - buildMatchMgmtLayout(): in-game (kickoff / live match). Includes the
- *     bench list (with sub quota), live score chip, primary action button
- *     ("▶ Kick Off" / "← Resume Match"), and a pending-subs slot.
- *   - buildTacticLayout(): clubhouse-embedded planning view. Includes the
- *     squad-depth list (positional breakdown), a next-match preview chip,
- *     and preset slots — but no primary action (clubhouse menu handles nav).
+ * A single buildMgmtLayout(mode) function produces both surfaces — the bones
+ * (header → main grid → left list | right stack of pitch + settings) are
+ * identical, so only mode-specific bits branch:
  *
- * Each block uses CLASS selectors only so multiple copies can coexist in the
- * DOM. Renderers in football-sim.js scope queries to the active panel:
+ *   mode 'match'  → Score chip, Pending-subs slot, Primary action
+ *   mode 'tactic' → Next-match chip, Auto-sub policy, Preset slots
+ *
+ * Bench list, Auto-XI, Formation Selector, Tactics Panel, and Formation
+ * Pitch are shared between modes. Each block uses CLASS selectors only so multiple
+ * copies can coexist in the DOM. Renderers in football-sim.js scope
+ * queries to the active panel:
  *     scope.querySelector('.bench-list')
  *
  * Each layout is wrapped in a .mgmt-panel root with a variant class
@@ -24,25 +25,13 @@ window.MgmtComponents = {
     // ─── Section builders ────────────────────────────────────────────────
     // Each returns an HTML string for one composable section.
 
-    // Bench / full squad list (Match Management variant — shows sub quota
-    // context via parent title).
+    // Bench / full squad list — used in both Match Management and Tactic
+    // (Clubhouse) modes. Same renderer in football-sim.js fills it.
     buildBenchList() {
         return `
         <div class="mgmt-section squad-section" data-section="bench">
             <div class="squad-title">👥 PLAYERS</div>
             <div class="squad-list bench-list"></div>
-        </div>`;
-    },
-
-    // Squad depth (Tactic variant). Phase 1: shares .bench-list class so the
-    // existing player-list renderer in football-sim.js still fills it. Phase 3
-    // will swap to a positional breakdown (GK/DEF/MID/FWD) by reading
-    // data-section="squad-depth" and using a Tactic-specific renderer.
-    buildSquadDepth() {
-        return `
-        <div class="mgmt-section squad-section" data-section="squad-depth">
-            <div class="squad-title">📊 SQUAD DEPTH</div>
-            <div class="squad-list squad-depth-list bench-list"></div>
         </div>`;
     },
 
@@ -257,18 +246,36 @@ window.MgmtComponents = {
 
     // Match Management layout — used at kick-off and during a live match.
     // Differs from Tactic by: bench list (with sub quota context), score
-    // chip, pending-subs slot, primary action.
-    buildMatchMgmtLayout() {
+    // Unified panel shell shared by Match Management and Tactic (Clubhouse).
+    // The two surfaces have identical layout bones — header → main grid →
+    // (left list | right stack with pitch + settings) — so the shell lives
+    // here once. Mode-specific bits (top chip, left list, side panels,
+    // primary action) are the only branches.
+    buildMgmtLayout(mode = 'match') {
+        const isTactic   = (mode === 'tactic');
+        const panelClass = isTactic ? 'mgmt-panel-tactic' : 'mgmt-panel-match';
+        const dataScope  = isTactic ? 'tactic'            : 'match-mgmt';
+        const topChip    = isTactic ? this.buildNextMatchChip() : this.buildScoreChip();
+        const leftList   = this.buildBenchList();
+
+        // Settings stack: shared core (Auto-XI, Formation, Tactics) wraps
+        // mode-specific top/bottom slots. Match Mgmt adds Pending Subs +
+        // Primary Action; Tactic adds Auto-Sub Policy + Preset Slots.
+        const pendingSubs = isTactic ? '' : this.buildPendingSubsPanel();
+        const tail = isTactic
+            ? `${this.buildAutoSubPanel()}${this.buildPresetSlots()}`
+            : `${this.buildPrimaryAction()}`;
+
         return `
-        <div class="mgmt-panel mgmt-panel-match" data-scope="match-mgmt" style="display: flex; flex-direction: column; height: 100%; overflow: hidden;">
+        <div class="mgmt-panel ${panelClass}" data-scope="${dataScope}" style="display: flex; flex-direction: column; height: 100%; overflow: hidden;">
 
             <div class="mobile-player-detail"></div>
 
-            ${this.buildScoreChip()}
+            ${topChip}
 
             <div class="mgmt-main-grid" style="display: grid; grid-template-columns: 1fr 2fr; gap: 15px; flex: 1; overflow: hidden; min-height: 0;">
 
-                ${this.buildBenchList()}
+                ${leftList}
 
                 <div class="mgmt-right-stack" style="display: grid; grid-template-rows: 2fr 1fr; gap: 15px; overflow: hidden; min-height: 0;">
 
@@ -276,41 +283,10 @@ window.MgmtComponents = {
 
                     <div class="mgmt-settings-pane" style="display: flex; flex-direction: column; gap: 12px; overflow-y: auto; min-height: 0; padding-right: 4px;">
                         ${this.buildAutoXIPanel()}
-                        ${this.buildPendingSubsPanel()}
+                        ${pendingSubs}
                         ${this.buildFormationSelector()}
                         ${this.buildTacticPanel()}
-                        ${this.buildPrimaryAction()}
-                    </div>
-                </div>
-            </div>
-        </div>`;
-    },
-
-    // Tactic layout — embedded in the Clubhouse right pane. Differs from
-    // Match Management by: squad depth list, next-match chip, preset slots,
-    // no primary action (clubhouse menu handles navigation).
-    buildTacticLayout() {
-        return `
-        <div class="mgmt-panel mgmt-panel-tactic" data-scope="tactic" style="display: flex; flex-direction: column; height: 100%; overflow: hidden;">
-
-            <div class="mobile-player-detail"></div>
-
-            ${this.buildNextMatchChip()}
-
-            <div class="mgmt-main-grid" style="display: grid; grid-template-columns: 1fr 2fr; gap: 15px; flex: 1; overflow: hidden; min-height: 0;">
-
-                ${this.buildSquadDepth()}
-
-                <div class="mgmt-right-stack" style="display: grid; grid-template-rows: 2fr 1fr; gap: 15px; overflow: hidden; min-height: 0;">
-
-                    ${this.buildFormationPitch()}
-
-                    <div class="mgmt-settings-pane" style="display: flex; flex-direction: column; gap: 12px; overflow-y: auto; min-height: 0; padding-right: 4px;">
-                        ${this.buildAutoXIPanel()}
-                        ${this.buildFormationSelector()}
-                        ${this.buildTacticPanel()}
-                        ${this.buildAutoSubPanel()}
-                        ${this.buildPresetSlots()}
+                        ${tail}
                     </div>
                 </div>
             </div>
@@ -318,24 +294,17 @@ window.MgmtComponents = {
     },
 
     // ─── Mounters ─────────────────────────────────────────────────────────
+    // Both mounters share the same logic; they only differ in the mode
+    // passed to buildMgmtLayout. Kept as named entry points for readability
+    // at call sites, but the underlying shell is now single-sourced.
+    mountMatchMgmt(host) { return this._mountWithMode(host, 'match'); },
+    mountTactic(host)    { return this._mountWithMode(host, 'tactic'); },
 
-    // Inject the Match Management layout into `host`. Returns the panel root.
-    mountMatchMgmt(host) {
+    _mountWithMode(host, mode) {
         if (!host) return null;
         let panel = host.querySelector('.mgmt-panel');
         if (!panel) {
-            host.innerHTML = this.buildMatchMgmtLayout();
-            panel = host.querySelector('.mgmt-panel');
-        }
-        return panel;
-    },
-
-    // Inject the Tactic layout into `host`. Returns the panel root.
-    mountTactic(host) {
-        if (!host) return null;
-        let panel = host.querySelector('.mgmt-panel');
-        if (!panel) {
-            host.innerHTML = this.buildTacticLayout();
+            host.innerHTML = this.buildMgmtLayout(mode);
             panel = host.querySelector('.mgmt-panel');
         }
         return panel;

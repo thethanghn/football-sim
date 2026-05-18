@@ -198,7 +198,10 @@
 
                     if (playerName) {
                         // Bigger, more legible name pill — 14px text + wider pill.
-                        const shortName = playerName.split(' ').pop();
+                        // Caller passes the already-formatted short name (see
+                        // FootballSimulator#_shortName — full name for
+                        // last_first cultures, surname for first_last).
+                        const shortName = playerName;
                         const approxW = shortName.length * 7.6 + 8;
                         const nameBg = this.scene.add.rectangle(0, radius + 14, approxW, 20, 0x000000, 0.70)
                             .setStrokeStyle(0.4, 0xffffff, 0.20)
@@ -1124,6 +1127,28 @@
                 if (typeof p.moraleScore !== 'number') {
                     p.moraleScore = Team.moraleScore(p.morale);
                 }
+                // Name display format — older saves don't have it; look up
+                // by nationality from SEA_NATIONS, default to 'first_last'.
+                if (typeof p.nameFormat !== 'string') {
+                    const n = (typeof SEA_NATIONS !== 'undefined')
+                        ? SEA_NATIONS.find(nat => nat.name === p.nationality) : null;
+                    p.nameFormat = n?.format || 'first_last';
+                }
+                // Back-fill middle name on legacy last_first players whose
+                // saved name has only 2 words (older Vietnam data had no
+                // `middle` pool — players were generated as "Last First"
+                // instead of "Last Middle First").
+                if (p.nameFormat === 'last_first' && typeof p.name === 'string'
+                    && typeof SEA_NATIONS !== 'undefined') {
+                    const parts = p.name.trim().split(/\s+/);
+                    if (parts.length === 2) {
+                        const nat = SEA_NATIONS.find(n => n.name === p.nationality);
+                        if (nat?.middle?.length) {
+                            const m = nat.middle[Math.floor(Math.random() * nat.middle.length)];
+                            p.name = `${parts[0]} ${m} ${parts[1]}`;
+                        }
+                    }
+                }
                 return p;
             }
 
@@ -1266,6 +1291,7 @@
                     isOnField: false,
                     avatar: AvatarGenerator.generateAvatar(idx, jerseyColor),
                     instructions: Team.defaultInstructions(position),
+                    nameFormat: nation.format || 'first_last',   // 'last_first' (Vietnamese etc.) → display uses full name
                     morale: moraleTier,              // tier string ('top' … 'terrible') used by all UI
                     moraleScore: Team.moraleScore(moraleTier), // 0-100 numeric, the source of truth that personality.applyEvent mutates
                     // Personality drives morale changes from in-game events
@@ -1965,6 +1991,11 @@
                 if (savedTeam && Array.isArray(savedTeam.players) && savedTeam.players.length) {
                     console.log('Restoring saved player team:', savedTeam.clubName);
                     this.playerTeam = new Team('You', null, savedTeam);
+                    // Persist any migration-time mutations (back-filled
+                    // moraleScore, nameFormat, injected middle names, …)
+                    // so they stick instead of re-running with a different
+                    // random seed on the next reload.
+                    try { GameStorage.savePlayerTeam(this.playerTeam.serialize()); } catch (e) {}
                 } else {
                     this.playerTeam = new Team('You');
                 }
@@ -2764,6 +2795,8 @@
                 setText('chClubSub',    subLine);
                 setText('chBannerName', clubName);
                 setText('chBannerSub',  subLine);
+                this._wireDebugToggleTap('chClubSub');
+                this._wireDebugToggleTap('chBannerSub');
 
                 // Stadium illustration (built once per render to reflect kit colour)
                 this._renderStadiumSVG(this.playerTeam?.jerseyColor || '#FFD700');
@@ -2816,10 +2849,7 @@
                         this._navigateTo('📋 Tactics & XI', () => this._openTacticsView('tactics'));
                         break;
                     case 'play':
-                        this._navigateTo('⚽ Next Match', () => {
-                            this._setClubhouseView('next-match');
-                            this._renderNextMatchView();
-                        });
+                        this._dispatchNextEvent();
                         break;
                     case 'history':
                         this._showHistoryModal();
@@ -3380,6 +3410,522 @@
             _totalRounds() {
                 const fixtures = (typeof GameStorage !== 'undefined') ? GameStorage.loadFixtures() : null;
                 return Array.isArray(fixtures) ? fixtures.length : 0;
+            }
+
+            // ─── Next Event queue + dispatcher ─────────────────────────────
+            // The "Next Event" menu button drains a queue of social-event +
+            // match-marker items. On empty, the queue is refilled with 2–4
+            // SocialEvents.pickWeek items followed by a single match marker —
+            // so a typical "week" plays out as a handful of news headlines and
+            // then the fixture. The queue is in-memory only (no persistence
+            // across reloads); a fresh load just re-seeds the week.
+            _ensureEventQueue() {
+                if (!this.eventQueue) this.eventQueue = [];
+                if (this.eventQueue.length === 0) {
+                    const n = 2 + Math.floor(Math.random() * 3);       // 2..4
+                    const events = (typeof SocialEvents !== 'undefined' && this.playerTeam)
+                        ? SocialEvents.pickWeek(this.playerTeam, n)
+                        : [];
+                    events.forEach(e => this.eventQueue.push({ type: 'social', event: e }));
+                    this.eventQueue.push({ type: 'match' });
+                }
+            }
+
+            _dispatchNextEvent() {
+                this._ensureEventQueue();
+                const next = this.eventQueue.shift();
+                if (!next) return;
+                if (next.type === 'social') {
+                    this._navigateTo('📰 Bulletin · ' + next.event.icon, () => {
+                        this._setClubhouseView('social-event');
+                        this._renderSocialEventView(next.event);
+                    });
+                } else {
+                    this._navigateTo('⚽ Next Match', () => {
+                        this._setClubhouseView('next-match');
+                        this._renderNextMatchView();
+                    });
+                }
+            }
+
+            // Whether the debug overlay should be shown — toggles between the
+            // narrative (production) and forensic (debug) view of a social
+            // event. Enable with `?debug=1` on the URL, by tapping the
+            // header city/sub-line three times, or via
+            //   localStorage.fsim_debug = '1'
+            // Off → player names are replaced with vague phrases and the
+            // morale-impact panel is hidden.
+            _isDebug() {
+                try {
+                    if (/[?&]debug=1\b/.test(window.location.search)) return true;
+                    return window.localStorage?.getItem('fsim_debug') === '1';
+                } catch (e) { return false; }
+            }
+
+            // Easter-egg debug toggle: 3 quick taps on the header sub-line
+            // (city · nation) flips localStorage.fsim_debug. Idempotent —
+            // safe to call every render; the listener only binds once per
+            // element via the _debugTapWired marker.
+            _wireDebugToggleTap(elementId) {
+                const el = document.getElementById(elementId);
+                if (!el || el._debugTapWired) return;
+                el._debugTapWired = true;
+                el.style.cursor = 'pointer';
+                el.title = 'Tap 3× to toggle debug';
+                let taps = 0;
+                let lastTap = 0;
+                el.addEventListener('click', () => {
+                    const now = Date.now();
+                    if (now - lastTap > 1500) taps = 0;
+                    lastTap = now;
+                    taps++;
+                    if (taps >= 3) {
+                        taps = 0;
+                        const enabled = this._isDebug();
+                        try {
+                            if (enabled) window.localStorage.removeItem('fsim_debug');
+                            else         window.localStorage.setItem('fsim_debug', '1');
+                        } catch (e) {}
+                        this._showDebugToast(!enabled);
+                    }
+                });
+            }
+
+            // Minimal toast confirming the new debug state. Auto-removes after
+            // ~2 seconds. No CSS dependency — inlined so it works regardless
+            // of which screen is currently active.
+            _showDebugToast(isOn) {
+                const prev = document.getElementById('_fsimDebugToast');
+                if (prev) prev.remove();
+                const toast = document.createElement('div');
+                toast.id = '_fsimDebugToast';
+                toast.textContent = isOn ? '🐛 Debug mode ON' : 'Debug mode OFF';
+                toast.style.cssText = [
+                    'position:fixed', 'top:60px', 'left:50%', 'transform:translateX(-50%)',
+                    `background:${isOn ? 'rgba(255,215,0,0.95)' : 'rgba(20,20,20,0.95)'}`,
+                    `color:${isOn ? '#111' : '#EEF3EE'}`,
+                    'padding:10px 20px', 'border-radius:6px',
+                    'font:600 13px -apple-system,sans-serif', 'letter-spacing:0.5px',
+                    'box-shadow:0 8px 24px rgba(0,0,0,0.4)', 'z-index:99999',
+                    'opacity:0', 'transition:opacity 0.2s',
+                ].join(';');
+                document.body.appendChild(toast);
+                requestAnimationFrame(() => { toast.style.opacity = '1'; });
+                setTimeout(() => {
+                    toast.style.opacity = '0';
+                    setTimeout(() => toast.remove(), 250);
+                }, 1800);
+            }
+
+            // Apply the morale effect of a social event and render the news
+            // panel. Player-scoped events affect their named target; team-scoped
+            // events fire across the whole squad. In production mode names are
+            // anonymised ("a key squad member") and morale deltas hidden — the
+            // manager learns by observing form. Debug mode shows everything.
+            _renderSocialEventView(socialEvent, opts = {}) {
+                if (!socialEvent) return;
+                const readOnly = !!opts.readOnly;
+                const view   = document.querySelector('.ch-view-social-event');
+                const header = document.getElementById('chSocialEventTitle');
+                const icon   = document.getElementById('chSocialEventIcon');
+                const chip   = document.getElementById('chSocialEventCategoryChip');
+                const histBtn = document.getElementById('chBulletinHistoryBtn');
+                const body   = document.getElementById('chSocialEventBody');
+                if (view && socialEvent.category) {
+                    view.style.backgroundImage = `url('resources/event-bg/${socialEvent.category}.jpg')`;
+                }
+                if (header) header.textContent = readOnly ? 'Bulletin · Archived' : 'Bulletin';
+                if (icon)   icon.textContent   = socialEvent.icon || '📰';
+                if (chip)   chip.textContent   = socialEvent.category.toUpperCase();
+                if (histBtn && !histBtn._wired) {
+                    histBtn._wired = true;
+                    histBtn.addEventListener('click', () => this._showBulletinHistory());
+                }
+                if (!body)  return;
+
+                const debug = this._isDebug();
+
+                // Apply morale effects only on the first render of a fresh bulletin —
+                // re-opens from history are read-only.
+                const affected = readOnly ? [] : this._applyBulletinEffects(socialEvent);
+                if (!readOnly) {
+                    // Append now so we know the bulletin's index for Prev/Next.
+                    this._appendBulletinHistory(socialEvent);
+                }
+
+                // Resolve the bulletin's position in history. For fresh renders,
+                // it's the last entry (just appended above). For read-only
+                // re-opens, the caller passes the explicit index.
+                const hist = this._loadBulletinHistory();
+                let bIdx = (typeof opts.bulletinIdx === 'number') ? opts.bulletinIdx
+                         : (readOnly ? null : hist.length - 1);
+                const canPrev = bIdx != null && bIdx > 0;
+                // Next is always enabled: steps within history, or — when on
+                // the latest entry — triggers the queue's Next Event.
+                const canNext = true;
+
+                // Headline/body keep the player name as resolved by SocialEvents,
+                // but wrap the name in a clickable link to the player detail
+                // view. Morale numbers remain debug-only.
+                const wrapPlayerLink = (text) => {
+                    const p = socialEvent.player;
+                    if (!p || !p.name || p.id == null) return text;
+                    const re = new RegExp(p.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g');
+                    return text.replace(re, `<a class="se-player-link" data-player-id="${p.id}" href="#">${p.name}</a>`);
+                };
+                const headline = wrapPlayerLink(socialEvent.headline);
+                const bodyText = wrapPlayerLink(socialEvent.body);
+
+                // Debug panel — full delta breakdown so the system is auditable.
+                let debugPanel = '';
+                if (debug) {
+                    const shown = affected
+                        .slice()
+                        .sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta))
+                        .slice(0, socialEvent.scope === 'team' ? 5 : 1)
+                        .filter(a => a.delta !== 0);
+                    const row = ({ player, delta }) => {
+                        const sign = delta > 0 ? '+' : '';
+                        const col  = delta > 0 ? '#34D399' : delta < 0 ? '#F87171' : 'var(--c-text-2)';
+                        return `<div class="se-affected-row">
+                            <div class="se-name">${player.name}</div>
+                            <div class="se-arch">${player.personality?.archetype || ''}</div>
+                            <div class="se-delta" style="color:${col};">${sign}${Math.round(delta)}</div>
+                        </div>`;
+                    };
+                    const teamSummary = (socialEvent.scope === 'team' && affected.length)
+                        ? `<div class="se-summary">Squad reaction across ${affected.length} players · ${affected.filter(a => a.delta > 0).length} positive · ${affected.filter(a => a.delta < 0).length} negative.</div>`
+                        : '';
+                    debugPanel = shown.length
+                        ? `<div class="se-affected">
+                            <div style="font-size:11px;letter-spacing:2px;text-transform:uppercase;color:var(--c-gold);font-weight:800;margin-bottom:6px;">Debug · Squad impact</div>
+                            ${shown.map(row).join('')}
+                            ${teamSummary}
+                          </div>`
+                        : '';
+                }
+
+                const navHTML = `
+                    <div class="se-nav">
+                        <button class="se-nav-btn" data-step="-1" ${canPrev ? '' : 'disabled'}>‹ Previous</button>
+                        <button class="se-nav-btn" data-step="+1" ${canNext ? '' : 'disabled'}>Next ›</button>
+                    </div>`;
+
+                // Skip-to-next-match button — only on live bulletins, not
+                // archived re-opens. Hidden once the queue is on the match
+                // marker (nothing left to skip past).
+                const skipHTML = (!readOnly)
+                    ? `<div class="se-skip-row">
+                          <button class="se-skip-btn" id="seSkipBtn">⏭️ Skip to next match</button>
+                       </div>`
+                    : '';
+
+                body.innerHTML = `
+                    <article class="social-event-card">
+                        <div class="se-kicker">${socialEvent.category}</div>
+                        <h2 class="se-headline">${headline}</h2>
+                        <div class="se-byline">${this._socialEventByline(socialEvent)}</div>
+                        <p class="se-body">${bodyText}</p>
+                        ${debugPanel}
+                        ${navHTML}
+                    </article>
+                    ${skipHTML}`;
+
+                // Wire skip button (only present on live bulletins).
+                const skipBtn = document.getElementById('seSkipBtn');
+                if (skipBtn) skipBtn.addEventListener('click', () => this._skipToNextMatch());
+
+                // Wire the Previous / Next history-step buttons. Previous
+                // steps to the older bulletin; Next steps to the newer one
+                // OR — if already on the latest — triggers Next Event.
+                body.querySelectorAll('.se-nav-btn').forEach(btn => {
+                    btn.addEventListener('click', () => {
+                        if (btn.disabled) return;
+                        const step = parseInt(btn.dataset.step, 10);
+                        if (step < 0) {
+                            if (bIdx != null && bIdx > 0) this._reopenBulletin(bIdx - 1);
+                            return;
+                        }
+                        // Forward: step in history if a newer entry exists,
+                        // else drain the live event queue.
+                        const histNow = this._loadBulletinHistory();
+                        if (bIdx != null && bIdx < histNow.length - 1) {
+                            this._reopenBulletin(bIdx + 1);
+                        } else {
+                            this._dispatchNextEvent();
+                        }
+                    });
+                });
+
+                // Wire player-name links to navigate to Squad → player detail.
+                body.querySelectorAll('.se-player-link').forEach(a => {
+                    a.addEventListener('click', (e) => {
+                        e.preventDefault();
+                        const pid = parseInt(a.dataset.playerId, 10);
+                        const player = (this.playerTeam?.players || []).find(p => p.id === pid);
+                        if (!player) return;
+                        this._navigateTo('👥 Squad', () => {
+                            this._setClubhouseView('squad');
+                            this._renderClubhouseSquad();
+                            this._showSquadDetail?.(player);
+                        });
+                    });
+                });
+
+                // (Bulletin history append happens earlier so the Prev/Next
+                // buttons can resolve the new entry's index before render.)
+            }
+
+            // Apply a bulletin's morale effects to its scoped player(s) and
+            // persist the team. Returns the list of { player, delta } so the
+            // caller can surface deltas in the debug panel. Used by both the
+            // normal render and the Skip-to-Next-Match flash-through.
+            _applyBulletinEffects(event) {
+                const affected = [];
+                if (!event) return affected;
+                const record = (p) => {
+                    if (!p) return;
+                    const before = p.moraleScore;
+                    this._applyPersonality(p, event.eventType);
+                    affected.push({ player: p, delta: (p.moraleScore || 0) - (before || 0) });
+                };
+                if (event.scope === 'player')      record(event.player);
+                else if (event.scope === 'team')   (this.playerTeam?.players || []).forEach(record);
+                if (typeof GameStorage !== 'undefined' && this.playerTeam) {
+                    try { GameStorage.savePlayerTeam(this.playerTeam.serialize()); } catch (e) {}
+                }
+                return affected;
+            }
+
+            // Skip-to-Next-Match: drain the queued social events one by one,
+            // flashing each headline briefly on a full-screen overlay, then
+            // land on the Next Match preview. Each skipped bulletin still
+            // applies its morale effect + logs into history — the user just
+            // doesn't read each story in full.
+            _skipToNextMatch() {
+                this._ensureEventQueue();
+                if (!this.eventQueue.length) return;
+
+                // Pull all leading social events; the next match marker (if
+                // any) stays in the queue so the user lands on it at the end.
+                const socials = [];
+                while (this.eventQueue.length && this.eventQueue[0].type === 'social') {
+                    socials.push(this.eventQueue.shift().event);
+                }
+
+                const overlay  = document.getElementById('bsOverlay');
+                const iconEl   = document.getElementById('bsIcon');
+                const catEl    = document.getElementById('bsCategory');
+                const headEl   = document.getElementById('bsHeadline');
+                const fillEl   = document.getElementById('bsProgressFill');
+                const statusEl = document.getElementById('bsStatus');
+
+                const finish = () => {
+                    overlay?.classList.remove('active');
+                    overlay?.setAttribute('aria-hidden', 'true');
+                    // Now consume the match marker (if there is one) and land on the preview.
+                    const next = this.eventQueue.shift();
+                    if (next && next.type === 'match') {
+                        this._navigateTo('⚽ Next Match', () => {
+                            this._setClubhouseView('next-match');
+                            this._renderNextMatchView();
+                        });
+                    }
+                };
+
+                if (!socials.length) { finish(); return; }
+
+                overlay?.classList.add('active');
+                overlay?.setAttribute('aria-hidden', 'false');
+                if (statusEl) statusEl.textContent = `Advancing to next match · ${socials.length} bulletin${socials.length === 1 ? '' : 's'}`;
+
+                const PER_EVENT = 550;   // ms each bulletin flashes
+                let idx = 0;
+                const showNext = () => {
+                    if (idx >= socials.length) {
+                        setTimeout(finish, 250);
+                        return;
+                    }
+                    const ev = socials[idx];
+                    this._applyBulletinEffects(ev);
+                    this._appendBulletinHistory(ev);
+
+                    if (iconEl) iconEl.textContent  = ev.icon || '📰';
+                    if (catEl)  catEl.textContent   = (ev.category || '').toUpperCase();
+                    if (headEl) headEl.textContent  = ev.headline;
+                    if (fillEl) fillEl.style.width  = `${((idx + 1) / socials.length) * 100}%`;
+
+                    idx++;
+                    setTimeout(showNext, PER_EVENT);
+                };
+                showNext();
+            }
+
+            // ── Bulletin history (persistent, last 50) ─────────────────────
+            _loadBulletinHistory() {
+                try {
+                    const raw = window.localStorage?.getItem('fsim:1:bulletins');
+                    return raw ? JSON.parse(raw) : [];
+                } catch (e) { return []; }
+            }
+            _saveBulletinHistory(arr) {
+                try {
+                    window.localStorage?.setItem('fsim:1:bulletins', JSON.stringify(arr.slice(-50)));
+                } catch (e) {}
+            }
+            _appendBulletinHistory(socialEvent) {
+                const hist = this._loadBulletinHistory();
+                hist.push({
+                    id:        socialEvent.id,
+                    category:  socialEvent.category,
+                    icon:      socialEvent.icon,
+                    headline:  socialEvent.headline,
+                    body:      socialEvent.body,
+                    scope:     socialEvent.scope,
+                    playerId:   socialEvent.player?.id ?? null,
+                    playerName: socialEvent.player?.name || null,
+                    when:      Date.now(),
+                    gameDate:  (typeof GameStorage !== 'undefined') ? GameStorage.loadCurrentDate?.() : null,
+                });
+                this._saveBulletinHistory(hist);
+            }
+
+            // Re-open a saved bulletin in read-only mode. Reconstructs a
+            // SocialEvent-shaped object and re-renders the Bulletin view
+            // without re-applying morale or duplicating the history entry.
+            _reopenBulletin(idx) {
+                const hist = this._loadBulletinHistory();
+                const b = hist[idx];
+                if (!b) return;
+                const player = (b.playerId != null)
+                    ? (this.playerTeam?.players || []).find(p => p.id === b.playerId)
+                    : (b.playerName
+                        ? (this.playerTeam?.players || []).find(p => p.name === b.playerName)
+                        : null);
+                const ev = {
+                    id: b.id,
+                    category: b.category,
+                    icon: b.icon,
+                    scope: b.scope,
+                    player,
+                    headline: b.headline,
+                    body: b.body,
+                };
+                this._navigateTo('📰 Bulletin · ' + (b.icon || ''), () => {
+                    this._setClubhouseView('social-event');
+                    this._renderSocialEventView(ev, { readOnly: true, bulletinIdx: idx });
+                });
+            }
+
+            // Navigate to the bulletin-history clubhouse view (right pane).
+            // Uses the standard _navigateTo + _setClubhouseView pattern so
+            // Back / Forward nav respects it. The view sits "on top of" the
+            // Bulletin view in the same right-pane slot.
+            _showBulletinHistory() {
+                this._navigateTo('📜 Bulletin History', () => {
+                    this._setClubhouseView('bulletin-history');
+                    this._renderBulletinHistoryView();
+                });
+            }
+
+            _renderBulletinHistoryView() {
+                const history = this._loadBulletinHistory();
+                const body  = document.getElementById('chBulletinHistoryBody');
+                const count = document.getElementById('chBulletinHistoryCount');
+                const back  = document.getElementById('chBulletinHistoryBackBtn');
+                if (count) count.textContent = history.length ? String(history.length) : '';
+                if (back && !back._wired) {
+                    back._wired = true;
+                    back.addEventListener('click', () => this._navBack?.());
+                }
+                if (!body) return;
+                if (!history.length) {
+                    body.innerHTML = `<div class="bh-empty">No bulletins yet — they'll log here as you click <b>Next Event</b>.</div>`;
+                    return;
+                }
+                const fmt = (b, realIdx) => {
+                    let dateStr = '';
+                    if (b.gameDate) {
+                        try { dateStr = this._formatDate(b.gameDate); } catch (e) {}
+                    }
+                    if (!dateStr && b.when) {
+                        try { dateStr = new Date(b.when).toLocaleDateString(); } catch (e) {}
+                    }
+                    const shortBody = (b.body || '').length > 140
+                        ? b.body.slice(0, 137) + '…' : (b.body || '');
+                    // Wrap the player name in the headline + body with a link
+                    // so clicking it navigates to the Squad → player detail.
+                    const wrapName = (text) => {
+                        if (!b.playerName) return text;
+                        const re = new RegExp(b.playerName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g');
+                        return text.replace(re, `<a class="se-player-link" data-player-id="${b.playerId ?? ''}" data-player-name="${b.playerName}" href="#">${b.playerName}</a>`);
+                    };
+                    return `<div class="bh-row" role="button" tabindex="0" data-bulletin-idx="${realIdx}">
+                        <span class="bh-icon">${b.icon || '📰'}</span>
+                        <span class="se-head-chip" style="margin:0;">${(b.category || '').toUpperCase()}</span>
+                        <div>
+                            <div class="bh-headline">${wrapName(b.headline)}</div>
+                            <div class="bh-body">${wrapName(shortBody)}</div>
+                        </div>
+                        <span class="bh-date">${dateStr}</span>
+                    </div>`;
+                };
+                body.innerHTML = history
+                    .map((b, i) => ({ b, i }))
+                    .reverse()
+                    .map(({ b, i }) => fmt(b, i))
+                    .join('');
+
+                // Player-name links: open the squad detail. Stop bubbling so
+                // the row's re-open handler doesn't also fire.
+                body.querySelectorAll('.se-player-link').forEach(a => {
+                    a.addEventListener('click', (e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const pid = parseInt(a.dataset.playerId, 10);
+                        const pname = a.dataset.playerName;
+                        let player = null;
+                        if (Number.isFinite(pid)) {
+                            player = (this.playerTeam?.players || []).find(p => p.id === pid);
+                        }
+                        if (!player && pname) {
+                            player = (this.playerTeam?.players || []).find(p => p.name === pname);
+                        }
+                        if (!player) return;
+                        this._navigateTo('👥 Squad', () => {
+                            this._setClubhouseView('squad');
+                            this._renderClubhouseSquad();
+                            this._showSquadDetail?.(player);
+                        });
+                    });
+                });
+
+                // Row click → re-open that bulletin in read-only mode.
+                body.querySelectorAll('.bh-row').forEach(row => {
+                    const open = () => {
+                        const idx = parseInt(row.dataset.bulletinIdx, 10);
+                        if (Number.isFinite(idx)) this._reopenBulletin(idx);
+                    };
+                    row.addEventListener('click', open);
+                    row.addEventListener('keydown', (e) => {
+                        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); }
+                    });
+                });
+            }
+
+            // Newspaper byline tailored to the event category — small flavour
+            // detail so the cards don't all read identically.
+            _socialEventByline(ev) {
+                const date = (typeof GameStorage !== 'undefined')
+                    ? GameStorage.loadCurrentDate?.() : null;
+                const dateStr = date ? this._formatDate(date) : '';
+                const source = ({
+                    board:    'Boardroom Briefing',
+                    fans:     'Supporters\' Bulletin',
+                    media:    'Sports Desk',
+                    personal: 'Off the Pitch',
+                })[ev.category] || 'Football News';
+                return `${source}${dateStr ? ' · ' + dateStr : ''}`;
             }
 
             // Fast-forward overlay: animates the in-game date from current to
@@ -4715,6 +5261,28 @@
                 return secs.length ? `${primary}/${secs.join('/')}` : primary;
             }
 
+            // Short display name for the FORMATION-VIEW player card (large
+            // chip with avatar). For `last_first` cultures (Vietnamese:
+            // family · middle · given) the FULL name is shown — picking
+            // just the last token would leave the given name alone, which
+            // is rarely distinctive in those cultures. All other cultures
+            // get the last surname token (e.g. "John Robert Smith" → "Smith").
+            _shortName(player) {
+                if (!player?.name) return '';
+                if (player.nameFormat === 'last_first') return player.name;
+                return player.name.trim().split(/\s+/).pop();
+            }
+
+            // Compact name for the LIVE-MATCH Phaser pitch (tiny chip under
+            // each player circle). Always the last token: for Vietnamese
+            // (last_first) this is the GIVEN name ("Nguyễn Văn An" → "An"),
+            // for first_last cultures the family name ("John Smith" → "Smith").
+            // Tight on space — the full Vietnamese name doesn't fit here.
+            _pitchName(player) {
+                if (!player?.name) return '';
+                return player.name.trim().split(/\s+/).pop();
+            }
+
             // Plain-text version of the position list — used wherever HTML
             // markup would leak as visible text (e.g. title="" tooltips).
             _positionDisplayPlain(player) {
@@ -4758,10 +5326,11 @@
             }
 
             // Render the personality block for the player detail overlay.
-            // Returns '' when the player has no personality (e.g. very old saves
-            // or scripts loaded out of order). Recent events are shown as
-            // signed-delta chips so the user can read what moved morale lately.
+            // Hidden in production — archetype + per-event morale deltas are
+            // underlying game-logic the manager shouldn't see. Toggle with the
+            // 3-tap-city debug switch (or `localStorage.fsim_debug='1'`).
             _personalityPanelHTML(player) {
+                if (!this._isDebug()) return '';
                 const pers = player?.personality;
                 if (!pers) return '';
                 const icons = {
@@ -4780,6 +5349,7 @@
                 }).join('');
                 return `
                     <div class="player-detail-personality" style="margin-top:6px;font-size:0.85em;color:var(--c-text-2);line-height:1.45;">
+                        <span style="font-size:10px;letter-spacing:1.5px;text-transform:uppercase;color:var(--c-gold);font-weight:700;">Debug · </span>
                         <span style="font-weight:700;letter-spacing:0.4px;color:var(--c-text-1);">${pers.archetype || 'Balanced'}</span>
                         <span style="opacity:0.8;"> · ${pers.personalityDescription || ''}</span>
                         ${chips ? `<div style="margin-top:3px;">${chips}</div>` : ''}
@@ -4868,23 +5438,25 @@
 
                 content.innerHTML = `
                     <div class="player-detail-header">
-                        <div style="flex-shrink: 0; margin-right: 15px;">
-                            ${avatar}
+                        <div style="display:flex;flex-direction:column;align-items:center;gap:10px;margin-right:18px;">
+                            <div class="player-detail-avatar">${avatar}</div>
+                            <div style="display:flex;align-items:center;justify-content:center;gap:10px;line-height:1;">
+                                <span style="font-size:32px;font-weight:900;color:${ovrColor};line-height:1;letter-spacing:-0.5px;">${ovr}</span>
+                                <span title="${this._moraleLabel(player.morale)} form" style="display:inline-flex;align-items:center;line-height:0;">${this._moraleArrowSVG(player.morale, 30)}</span>
+                            </div>
                         </div>
                         <div class="player-detail-info">
                             <div class="player-detail-name">${player.flag ? player.flag + ' ' : ''}${player.name}</div>
-                            <div class="player-detail-position">${player.nationality ? player.nationality + ' · ' : ''}${this._positionDisplay(player)} <span style="font-size:1.1em;font-weight:bold;color:${ovrColor};">${ovr}</span></div>
+                            <div class="player-detail-position">
+                                <span style="color:var(--c-text-2);font-weight:700;">#${player.number}</span>
+                                · ${this._positionDisplay(player)}
+                            </div>
                             <div class="player-detail-bio">Age ${player.age ?? '?'} · ${player.height ?? '?'} cm · ${this._footDisplay(player.foot)}${
                                 this._isOutOfPosition(player)
                                     ? ` · <span style="color:#FF9500;">⚠ playing ${player.position}</span>`
                                     : ''
                             }</div>
-                            <div class="player-detail-form">
-                                Form: ${this._moraleArrowSVG(player.morale, 20)}
-                                <span style="color:${this._moraleColor(player.morale)}; font-weight: 700; letter-spacing: 0.4px;">${this._moraleLabel(player.morale)}</span>
-                            </div>
                             ${personalityHTML}
-                            <div class="player-detail-number">#${player.number}</div>
                         </div>
                     </div>
                     <div class="radar-chart-container">
@@ -5308,7 +5880,7 @@
                         if (idx < playerPositions.length) {
                             const pos = playerPositions[idx];
                             const kit = this._jerseyFor(player, this.playerTeam.jerseyColor);
-                            this.pitchRenderer.renderPlayer(idx, pos.x, pos.y, player.number, kit, player.name);
+                            this.pitchRenderer.renderPlayer(idx, pos.x, pos.y, player.number, kit, this._pitchName(player));
                         }
                     });
                     console.log('Player team rendered');
@@ -5318,7 +5890,7 @@
                         if (idx < cpuPositions.length) {
                             const pos = cpuPositions[idx];
                             const kit = this._jerseyFor(player, this.cpuTeam.jerseyColor);
-                            this.pitchRenderer.renderPlayer(idx + 100, pos.x, pos.y, player.number, kit, player.name);
+                            this.pitchRenderer.renderPlayer(idx + 100, pos.x, pos.y, player.number, kit, this._pitchName(player));
                         }
                     });
                     console.log('CPU team rendered');
@@ -6143,7 +6715,7 @@
                             this._emitMatchEvent('freekick', { team: attTeam, x: foulX, y: foulY });
                         }
 
-                        if (Math.random() < 0.20) this.cardEvent(team); // possible booking
+                        if (Math.random() < 0.20) this.cardEvent(team, defender); // card the actual fouler
                     } else {
                         this.addEvent(`🛡️ <b class="ev-name">${defender.name}</b> misses the tackle!`, 'tackle', team);
                     }
@@ -6369,11 +6941,16 @@
                 this._emitMatchEvent('throwin', { team, sideY, throwX });
             }
 
-            cardEvent(team) {
+            cardEvent(team, specificPlayer = null) {
                 const teamObj = team === 'player' ? this.playerTeam : this.cpuTeam;
                 if (teamObj.onField.length === 0) return;
 
-                const player = teamObj.getRandomPlayer(true);
+                // Prefer the player who actually committed the foul; fall back
+                // to a random on-field teammate when no specific player was
+                // supplied (e.g. flavor cards in the build-up battle).
+                const player = (specificPlayer && teamObj.onField.find(p => p.id === specificPlayer.id))
+                    ? specificPlayer
+                    : teamObj.getRandomPlayer(true);
                 if (this.rules.isSentOff(player)) return;
 
                 const requestedType = Math.random() < 0.15 ? 'red' : 'yellow';
@@ -7438,7 +8015,7 @@
                     ${slotPositions.map(s => {
                         if (!s) return '';
                         const { p, defX, defY, cx, cy } = s;
-                        const lastName  = p.name.trim().split(/\s+/).pop();
+                        const lastName  = this._shortName(p);
                         const ovr       = this.calculateOverall(p);
                         const sel       = this.selectedPlayerOut?.id === p.id;
                         const avatarSVG = AvatarGenerator.createSVG(p.avatar, 34, this._jerseyFor(p, this.playerTeam.jerseyColor));
@@ -7451,18 +8028,31 @@
                         const moraleCol = this._moraleColor(p.morale);
                         const moraleGl  = this._moraleGlyph(p.morale);
                         const moraleLb  = this._moraleLabel(p.morale);
-                        // Show "Natural/Sec1/Sec2". When the player is playing a slot they have
-                        // no competence for, tint orange + asterisk as a warning.
-                        const competence = this._positionDisplay(p);
-                        const oop = this._isOutOfPosition(p);
-                        const posHtml = oop
-                            ? `<span title="playing ${p.position} — not in their natural/secondary list" style="color:#FF9500;">${competence}*</span>`
-                            : competence;
+                        // Show the SLOT position (what the formation expects of them)
+                        // prominently, with their natural position in dimmed parens if
+                        // different. Out-of-position slots get an orange warning.
+                        const slotPos    = p.position;
+                        const naturalPos = p.naturalPosition || p.position;
+                        const oop        = this._isOutOfPosition(p);
+                        const slotColor  = oop ? '#FF9500' : '#FFD700';
+                        const natSuffix  = (slotPos !== naturalPos)
+                            ? `<span style="opacity:0.6;font-weight:400;"> (${naturalPos})</span>`
+                            : '';
+                        const posHtml    = `<b style="color:${slotColor};letter-spacing:0.5px;" title="${oop ? `playing ${slotPos} — out of natural/secondary list` : `slot ${slotPos}`}">${slotPos}${oop ? '*' : ''}</b>${natSuffix}`;
+                        // Yellow-card indicator: only relevant during a live
+                        // match (this.rules tracks bookings per-match). Sent-off
+                        // players are removed from onField so we don't render
+                        // a red-only badge here.
+                        const yc = (this.rules?.yellowCount?.(p)) || 0;
+                        const cardBadge = yc > 0
+                            ? `<span class="fm-card-badge" title="On a booking — one more and they walk"></span>`
+                            : '';
                         return `<button class="fm-player-slot${sel ? ' selected' : ''}${oop ? ' out-of-position' : ''}"
                                 style="left:${cx}%;top:${cy}%;transform:translate(-50%,-50%);"
                                 draggable="true"
                                 data-player-id="${p.id}"
                                 data-default-x="${defX}" data-default-y="${defY}">
+                            ${cardBadge}
                             <span class="fm-morale-arrow" title="${moraleLb} form" style="background:${moraleCol};">${this._moraleArrowSVG(p.morale, 14)}</span>
                             <span class="fm-player-ovr-badge" title="Overall ${ovr}" style="background:${ovrColor};">${ovr}</span>
                             <div class="fm-player-avatar">${avatarSVG}</div>
@@ -8063,13 +8653,21 @@
                     el.classList.remove('selected');
                 });
 
-                if (this.selectedPlayerOut) {
-                    document.querySelector(`[data-player-id="${this.selectedPlayerOut.id}"]`)?.classList.add('selected');
-                }
+                // Both the Match Management screen and the Clubhouse Tactic
+                // view render their own .player-item / .fm-player-slot trees
+                // with overlapping data-player-id values. Use querySelectorAll
+                // and a class-scoped selector so every matching instance gets
+                // the highlight (only one tree is visible at a time anyway,
+                // and .ch-squad-row uses its own .selected semantic — we
+                // explicitly exclude it).
+                const markSelected = (id) => {
+                    document
+                        .querySelectorAll(`.player-item[data-player-id="${id}"], .fm-player-slot[data-player-id="${id}"]`)
+                        .forEach(el => el.classList.add('selected'));
+                };
 
-                if (this.selectedPlayerIn) {
-                    document.querySelector(`[data-player-id="${this.selectedPlayerIn.id}"]`)?.classList.add('selected');
-                }
+                if (this.selectedPlayerOut) markSelected(this.selectedPlayerOut.id);
+                if (this.selectedPlayerIn)  markSelected(this.selectedPlayerIn.id);
 
                 // Info bar + Confirm button were removed — selection is purely visual now
                 // (auto-confirm swaps as soon as both ends are picked).
@@ -8498,6 +9096,7 @@
                 const savedTeam = (typeof GameStorage !== 'undefined') ? GameStorage.loadPlayerTeam() : null;
                 if (savedTeam && Array.isArray(savedTeam.players) && savedTeam.players.length) {
                     this.playerTeam = new Team('You', null, savedTeam);
+                    try { GameStorage.savePlayerTeam(this.playerTeam.serialize()); } catch (e) {}
                 } else {
                     this.playerTeam = new Team('You');
                 }
