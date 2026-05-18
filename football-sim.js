@@ -1109,6 +1109,15 @@
                 if (typeof p.stamina === 'number' && p.stamina < 50) {
                     p.stamina = Math.max(p.stamina, p.naturalFitness - 5);
                 }
+                // Personality system: back-fill on legacy saves, rehydrate the
+                // class instance from its serialized POJO form on every load.
+                if (typeof PlayerPersonality !== 'undefined') {
+                    if (!p.personality) {
+                        p.personality = new PlayerPersonality(p.id, {});
+                    } else if (!(p.personality instanceof PlayerPersonality)) {
+                        p.personality = PlayerPersonality.deserialize(p.personality);
+                    }
+                }
                 return p;
             }
 
@@ -1251,6 +1260,12 @@
                     avatar: AvatarGenerator.generateAvatar(idx, jerseyColor),
                     instructions: Team.defaultInstructions(position),
                     morale: Team.randomMorale(),
+                    // Personality drives morale changes from in-game events
+                    // (goals, benching, criticism, etc.) and seeds the
+                    // archetype shown in the player detail screen.
+                    personality: (typeof PlayerPersonality !== 'undefined')
+                        ? new PlayerPersonality(idx, {})
+                        : null,
                     // CM 03/04-style match-day Condition (0–100, rolling). Drains
                     // each tick during a match (scaled by `stamina` rating);
                     // recovers each in-game day (scaled by `naturalFitness`).
