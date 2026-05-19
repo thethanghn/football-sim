@@ -1102,6 +1102,17 @@
         .fm-player-meta {
             display: block; font-size: 7px; color: rgba(255,255,255,0.58); line-height: 1.2;
         }
+        /* All-positions reveal line — shown when the slot is expanded (single
+           click). Sits between the name and the position meta. Format A/B/C
+           with the natural position first, secondaries after. */
+        .fm-player-allpos {
+            display: block;
+            font-size: 6.5px;
+            color: rgba(255,215,0,0.8);
+            line-height: 1.15;
+            letter-spacing: 0.3px;
+            margin-top: 1px;
+        }
         .fm-player-slot.selected .fm-player-meta { color: rgba(255,215,0,0.75); }
         /* Bold primary (natural) position — visually anchors which slot the
            player was trained for. Sits inside .fm-player-meta but also re-used
@@ -1193,6 +1204,21 @@
             z-index: 2;
             overflow: visible;
             filter: drop-shadow(0 1px 1.5px rgba(0,0,0,0.55));
+        }
+
+        /* Debug-mode-only overlay: dotted rectangles + position labels showing
+           the canonical area for each position on the pitch. Sits BELOW the
+           player cards (z-index 1 vs slot's z-index 2-3) so the cards remain
+           the focus; the dashed yellow rect just gives the dev a quick visual
+           check of role coverage. */
+        .fm-debug-areas-overlay {
+            position: absolute;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            pointer-events: none;
+            z-index: 1;
+            overflow: visible;
         }
 
         /* Drag-and-drop visual states */
@@ -3743,7 +3769,7 @@
          the [data-screen] placeholders below. football-sim.js's bootstrap
          waits for the 'screensReady' event before calling getElementById on
          injected nodes. -->
-    <script src="screens/screen-loader.js?v=56"></script>
+    <script src="screens/screen-loader.js?v=72"></script>
 </head>
 <body>
     <!-- Top floating menu bar (always visible) -->
@@ -4143,28 +4169,28 @@
     <!-- SVG.js — programmatic SVG drawing / manipulation. Exposes global `SVG`. -->
     <script src="https://cdn.jsdelivr.net/npm/@svgdotjs/svg.js@3.2.4/dist/svg.min.js"></script>
 
-    <script src="audio.js?v=56"></script>
-    <script src="dramatic.js?v=56"></script>
+    <script src="audio.js?v=72"></script>
+    <script src="dramatic.js?v=72"></script>
     <!-- DramaticScenes — namespace + helpers must load before any individual scene file -->
-    <script src="dramatic-scenes/_helpers.js?v=56"></script>
-    <script src="dramatic-scenes/goal.js?v=56"></script>
-    <script src="dramatic-scenes/freekick.js?v=56"></script>
-    <script src="dramatic-scenes/kickoff.js?v=56"></script>
-    <script src="dramatic-scenes/corner.js?v=56"></script>
-    <script src="dramatic-scenes/redCard.js?v=56"></script>
-    <script src="dramatic-scenes/disallowed.js?v=56"></script>
-    <script src="dramatic-scenes/penalty.js?v=56"></script>
-    <script src="dramatic-scenes/injury.js?v=56"></script>
-    <script src="random.js?v=56"></script>
-    <script src="storage.js?v=56"></script>
-    <script src="screens/onboarding-data.js?v=56"></script>
-    <script src="league-generator.js?v=56"></script>
-    <script src="mgmt-components.js?v=56"></script>
-    <script src="game-flow.js?v=56"></script>
-    <script src="zone-strength.js?v=56"></script>
-    <script src="personality-system.js?v=56"></script>
-    <script src="social-events.js?v=56"></script>
-    <script src="football-sim.js?v=56"></script>
-    <script src="phaser-badge.js?v=56"></script>
+    <script src="dramatic-scenes/_helpers.js?v=72"></script>
+    <script src="dramatic-scenes/goal.js?v=72"></script>
+    <script src="dramatic-scenes/freekick.js?v=72"></script>
+    <script src="dramatic-scenes/kickoff.js?v=72"></script>
+    <script src="dramatic-scenes/corner.js?v=72"></script>
+    <script src="dramatic-scenes/redCard.js?v=72"></script>
+    <script src="dramatic-scenes/disallowed.js?v=72"></script>
+    <script src="dramatic-scenes/penalty.js?v=72"></script>
+    <script src="dramatic-scenes/injury.js?v=72"></script>
+    <script src="random.js?v=72"></script>
+    <script src="storage.js?v=72"></script>
+    <script src="screens/onboarding-data.js?v=72"></script>
+    <script src="league-generator.js?v=72"></script>
+    <script src="mgmt-components.js?v=72"></script>
+    <script src="game-flow.js?v=72"></script>
+    <script src="zone-strength.js?v=72"></script>
+    <script src="personality-system.js?v=72"></script>
+    <script src="social-events.js?v=72"></script>
+    <script src="football-sim.js?v=72"></script>
+    <script src="phaser-badge.js?v=72"></script>
 </body>
 </html>

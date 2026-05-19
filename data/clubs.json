@@ -1,0 +1,6262 @@
+{
+  "source": "Compiled from public football references — top-flight clubs of major footballing nations, plus the strongest clubs of mid- and lower-tier nations.",
+  "lastUpdated": "2026-05-19",
+  "schema": {
+    "code": "Short slug (uppercase, unique)",
+    "name": "Full club name",
+    "nickname": "Optional common nickname",
+    "country": "ISO 3-letter country code (matches fifa-rankings.json)",
+    "cityCode": "Slug from cities.json",
+    "stadium": "Home stadium name",
+    "capacity": "Approximate seated capacity",
+    "founded": "Year founded (where well-known)",
+    "reputation": "1-5 reputation tier (see below)",
+    "homePrimary": "Home kit primary colour (hex)",
+    "homeSecondary": "Home kit trim / secondary colour (hex)",
+    "awayPrimary": "Away kit primary colour (hex)",
+    "awaySecondary": "Away kit trim / secondary colour (hex)",
+    "seeds": {
+      "description": "Six-tier squad-section seeding for player attribute generation",
+      "defence": "amateur | semipro | professional | national | elite | worldclass",
+      "midfield": "amateur | semipro | professional | national | elite | worldclass",
+      "attack": "amateur | semipro | professional | national | elite | worldclass",
+      "levels": [
+        "amateur",
+        "semipro",
+        "professional",
+        "national",
+        "elite",
+        "worldclass"
+      ]
+    }
+  },
+  "reputationTiers": {
+    "1": "Lower-division or regional club",
+    "2": "Stable top-flight, no continental honours",
+    "3": "National champion / top-flight elite of a major league",
+    "4": "Continental contender — regular European / continental knockouts",
+    "5": "World elite — global brand, perennial UCL contender (Real Madrid, Barça, Bayern, Man City, …)"
+  },
+  "clubs": [
+    {
+      "code": "REAL",
+      "name": "Real Madrid CF",
+      "nickname": "Los Blancos",
+      "country": "ESP",
+      "cityCode": "MAD",
+      "stadium": "Santiago Bernabéu",
+      "capacity": 81044,
+      "founded": 1902,
+      "reputation": 5,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#FEBE10",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FFC72C",
+      "seeds": {
+        "defence": "worldclass",
+        "midfield": "worldclass",
+        "attack": "worldclass"
+      }
+    },
+    {
+      "code": "BARC",
+      "name": "FC Barcelona",
+      "nickname": "Barça",
+      "country": "ESP",
+      "cityCode": "BCN",
+      "stadium": "Spotify Camp Nou",
+      "capacity": 99354,
+      "founded": 1899,
+      "reputation": 5,
+      "homePrimary": "#A50044",
+      "homeSecondary": "#004D98",
+      "awayPrimary": "#F4DD2C",
+      "awaySecondary": "#A50044",
+      "seeds": {
+        "defence": "national",
+        "midfield": "worldclass",
+        "attack": "worldclass"
+      }
+    },
+    {
+      "code": "ATM",
+      "name": "Atlético Madrid",
+      "nickname": "Atléti",
+      "country": "ESP",
+      "cityCode": "MAD",
+      "stadium": "Metropolitano",
+      "capacity": 70460,
+      "founded": 1903,
+      "reputation": 4,
+      "homePrimary": "#CB3524",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#1B1A4A",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "worldclass",
+        "midfield": "elite",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "SEV",
+      "name": "Sevilla FC",
+      "nickname": "Los Nervionenses",
+      "country": "ESP",
+      "cityCode": "SEV",
+      "stadium": "Ramón Sánchez-Pizjuán",
+      "capacity": 43883,
+      "founded": 1890,
+      "reputation": 3,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#D9202F",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "VAL",
+      "name": "Valencia CF",
+      "nickname": "Los Che",
+      "country": "ESP",
+      "cityCode": "VAL",
+      "stadium": "Mestalla",
+      "capacity": 48600,
+      "founded": 1919,
+      "reputation": 3,
+      "homePrimary": "#FF7F00",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FF7F00",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "VIL",
+      "name": "Villarreal CF",
+      "nickname": "El Submarino Amarillo",
+      "country": "ESP",
+      "cityCode": "VIL",
+      "stadium": "Estadio de la Cerámica",
+      "capacity": 23500,
+      "founded": 1923,
+      "reputation": 3,
+      "homePrimary": "#FFE667",
+      "homeSecondary": "#005AB5",
+      "awayPrimary": "#005AB5",
+      "awaySecondary": "#FFE667",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "BETIS",
+      "name": "Real Betis",
+      "nickname": "Verdiblancos",
+      "country": "ESP",
+      "cityCode": "SEV",
+      "stadium": "Estadio Benito Villamarín",
+      "capacity": 60721,
+      "founded": 1907,
+      "reputation": 3,
+      "homePrimary": "#0BB363",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#0BB363",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "BILBAO",
+      "name": "Athletic Club",
+      "nickname": "Los Leones",
+      "country": "ESP",
+      "cityCode": "BIL",
+      "stadium": "San Mamés",
+      "capacity": 53289,
+      "founded": 1898,
+      "reputation": 3,
+      "homePrimary": "#EE2523",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#EE2523",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "SOCIED",
+      "name": "Real Sociedad",
+      "nickname": "La Real",
+      "country": "ESP",
+      "cityCode": "SSE",
+      "stadium": "Reale Arena",
+      "capacity": 39500,
+      "founded": 1909,
+      "reputation": 3,
+      "homePrimary": "#143C8B",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#143C8B",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "GIRONA",
+      "name": "Girona FC",
+      "nickname": "Blanquivermells",
+      "country": "ESP",
+      "cityCode": "GIR",
+      "stadium": "Montilivi",
+      "capacity": 13500,
+      "founded": 1930,
+      "reputation": 2,
+      "homePrimary": "#CD2027",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#CD2027",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "OSAS",
+      "name": "CA Osasuna",
+      "nickname": "Los Rojillos",
+      "country": "ESP",
+      "cityCode": "PAM",
+      "stadium": "El Sadar",
+      "capacity": 23576,
+      "founded": 1920,
+      "reputation": 2,
+      "homePrimary": "#0A346F",
+      "homeSecondary": "#D91A21",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#0A346F",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "CELTA",
+      "name": "Celta Vigo",
+      "nickname": "Os Celestes",
+      "country": "ESP",
+      "cityCode": "VIG",
+      "stadium": "Balaídos",
+      "capacity": 29000,
+      "founded": 1923,
+      "reputation": 2,
+      "homePrimary": "#8AB8E6",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#8AB8E6",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "GETAFE",
+      "name": "Getafe CF",
+      "nickname": "Los Azulones",
+      "country": "ESP",
+      "cityCode": "GET",
+      "stadium": "Coliseum",
+      "capacity": 17393,
+      "founded": 1983,
+      "reputation": 2,
+      "homePrimary": "#005096",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005096",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "RAYO",
+      "name": "Rayo Vallecano",
+      "nickname": "Los Franjirrojos",
+      "country": "ESP",
+      "cityCode": "VAN",
+      "stadium": "Estadio de Vallecas",
+      "capacity": 14708,
+      "founded": 1924,
+      "reputation": 2,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#D2232A",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#D2232A",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "MAL",
+      "name": "Mallorca",
+      "nickname": "Los Bermellones",
+      "country": "ESP",
+      "cityCode": "VAL",
+      "stadium": "Son Moix",
+      "capacity": 23142,
+      "founded": 1916,
+      "reputation": 2,
+      "homePrimary": "#9E0B0F",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#FFE600",
+      "awaySecondary": "#9E0B0F",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "MANU",
+      "name": "Manchester United",
+      "nickname": "Red Devils",
+      "country": "ENG",
+      "cityCode": "MAN",
+      "stadium": "Old Trafford",
+      "capacity": 74310,
+      "founded": 1878,
+      "reputation": 5,
+      "homePrimary": "#DA291C",
+      "homeSecondary": "#FBE122",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FBE122",
+      "seeds": {
+        "defence": "national",
+        "midfield": "elite",
+        "attack": "worldclass"
+      }
+    },
+    {
+      "code": "MCFC",
+      "name": "Manchester City",
+      "nickname": "Citizens",
+      "country": "ENG",
+      "cityCode": "MAN",
+      "stadium": "Etihad Stadium",
+      "capacity": 53400,
+      "founded": 1880,
+      "reputation": 5,
+      "homePrimary": "#6CABDD",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#6CABDD",
+      "seeds": {
+        "defence": "worldclass",
+        "midfield": "worldclass",
+        "attack": "worldclass"
+      }
+    },
+    {
+      "code": "LFC",
+      "name": "Liverpool FC",
+      "nickname": "The Reds",
+      "country": "ENG",
+      "cityCode": "LIV",
+      "stadium": "Anfield",
+      "capacity": 61276,
+      "founded": 1892,
+      "reputation": 5,
+      "homePrimary": "#C8102E",
+      "homeSecondary": "#F6EB61",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#C8102E",
+      "seeds": {
+        "defence": "worldclass",
+        "midfield": "worldclass",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "CFC",
+      "name": "Chelsea FC",
+      "nickname": "The Blues",
+      "country": "ENG",
+      "cityCode": "LON",
+      "stadium": "Stamford Bridge",
+      "capacity": 40341,
+      "founded": 1905,
+      "reputation": 5,
+      "homePrimary": "#034694",
+      "homeSecondary": "#DBA111",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#034694",
+      "seeds": {
+        "defence": "elite",
+        "midfield": "elite",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "AFC",
+      "name": "Arsenal FC",
+      "nickname": "The Gunners",
+      "country": "ENG",
+      "cityCode": "LON",
+      "stadium": "Emirates Stadium",
+      "capacity": 60704,
+      "founded": 1886,
+      "reputation": 5,
+      "homePrimary": "#EF0107",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FBE122",
+      "awaySecondary": "#001489",
+      "seeds": {
+        "defence": "elite",
+        "midfield": "worldclass",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "THFC",
+      "name": "Tottenham Hotspur",
+      "nickname": "Spurs",
+      "country": "ENG",
+      "cityCode": "LON",
+      "stadium": "Tottenham Hotspur Stadium",
+      "capacity": 62850,
+      "founded": 1882,
+      "reputation": 4,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#132257",
+      "awayPrimary": "#132257",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "NUFC",
+      "name": "Newcastle United",
+      "nickname": "The Magpies",
+      "country": "ENG",
+      "cityCode": "NEW",
+      "stadium": "St James' Park",
+      "capacity": 52305,
+      "founded": 1892,
+      "reputation": 4,
+      "homePrimary": "#241F20",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#241F20",
+      "seeds": {
+        "defence": "worldclass",
+        "midfield": "elite",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "AVFC",
+      "name": "Aston Villa",
+      "nickname": "The Villans",
+      "country": "ENG",
+      "cityCode": "BIR",
+      "stadium": "Villa Park",
+      "capacity": 42682,
+      "founded": 1874,
+      "reputation": 3,
+      "homePrimary": "#670E36",
+      "homeSecondary": "#95BFE5",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#670E36",
+      "seeds": {
+        "defence": "elite",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "EVE",
+      "name": "Everton FC",
+      "nickname": "The Toffees",
+      "country": "ENG",
+      "cityCode": "LIV",
+      "stadium": "Goodison Park",
+      "capacity": 39572,
+      "founded": 1878,
+      "reputation": 3,
+      "homePrimary": "#003399",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#003399",
+      "seeds": {
+        "defence": "elite",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "WHU",
+      "name": "West Ham United",
+      "nickname": "The Hammers",
+      "country": "ENG",
+      "cityCode": "LON",
+      "stadium": "London Stadium",
+      "capacity": 62500,
+      "founded": 1895,
+      "reputation": 3,
+      "homePrimary": "#7A263A",
+      "homeSecondary": "#1BB1E7",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#7A263A",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "LEEDS",
+      "name": "Leeds United",
+      "nickname": "The Whites",
+      "country": "ENG",
+      "cityCode": "LEE",
+      "stadium": "Elland Road",
+      "capacity": 37892,
+      "founded": 1919,
+      "reputation": 3,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#1D428A",
+      "awayPrimary": "#1D428A",
+      "awaySecondary": "#FFE600",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "NFC",
+      "name": "Nottingham Forest",
+      "nickname": "Forest",
+      "country": "ENG",
+      "cityCode": "NOT",
+      "stadium": "City Ground",
+      "capacity": 30445,
+      "founded": 1865,
+      "reputation": 3,
+      "homePrimary": "#DD0000",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#DD0000",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "BHA",
+      "name": "Brighton & Hove Albion",
+      "nickname": "Seagulls",
+      "country": "ENG",
+      "cityCode": "BRI",
+      "stadium": "Amex Stadium",
+      "capacity": 31876,
+      "founded": 1901,
+      "reputation": 3,
+      "homePrimary": "#0057B8",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#0057B8",
+      "seeds": {
+        "defence": "elite",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "WOLVES",
+      "name": "Wolverhampton Wanderers",
+      "nickname": "Wolves",
+      "country": "ENG",
+      "cityCode": "WLV",
+      "stadium": "Molineux",
+      "capacity": 31750,
+      "founded": 1877,
+      "reputation": 3,
+      "homePrimary": "#FDB913",
+      "homeSecondary": "#231F20",
+      "awayPrimary": "#231F20",
+      "awaySecondary": "#FDB913",
+      "seeds": {
+        "defence": "elite",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "CRYSTL",
+      "name": "Crystal Palace",
+      "nickname": "Eagles",
+      "country": "ENG",
+      "cityCode": "LON",
+      "stadium": "Selhurst Park",
+      "capacity": 25486,
+      "founded": 1905,
+      "reputation": 3,
+      "homePrimary": "#1B458F",
+      "homeSecondary": "#C4122E",
+      "awayPrimary": "#C4122E",
+      "awaySecondary": "#1B458F",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "FUL",
+      "name": "Fulham FC",
+      "nickname": "The Cottagers",
+      "country": "ENG",
+      "cityCode": "LON",
+      "stadium": "Craven Cottage",
+      "capacity": 29589,
+      "founded": 1879,
+      "reputation": 2,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "BRENT",
+      "name": "Brentford FC",
+      "nickname": "The Bees",
+      "country": "ENG",
+      "cityCode": "LON",
+      "stadium": "Gtech Community Stadium",
+      "capacity": 17250,
+      "founded": 1889,
+      "reputation": 2,
+      "homePrimary": "#E30613",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#E30613",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "BMTH",
+      "name": "AFC Bournemouth",
+      "nickname": "The Cherries",
+      "country": "ENG",
+      "cityCode": "BMT",
+      "stadium": "Vitality Stadium",
+      "capacity": 11364,
+      "founded": 1899,
+      "reputation": 2,
+      "homePrimary": "#DA291C",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#DA291C",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "LCFC",
+      "name": "Leicester City",
+      "nickname": "The Foxes",
+      "country": "ENG",
+      "cityCode": "LEI",
+      "stadium": "King Power Stadium",
+      "capacity": 32261,
+      "founded": 1884,
+      "reputation": 3,
+      "homePrimary": "#003090",
+      "homeSecondary": "#FDBE11",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#003090",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "SOU",
+      "name": "Southampton FC",
+      "nickname": "The Saints",
+      "country": "ENG",
+      "cityCode": "SOU",
+      "stadium": "St Mary's Stadium",
+      "capacity": 32384,
+      "founded": 1885,
+      "reputation": 2,
+      "homePrimary": "#D71920",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#D71920",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "IPS",
+      "name": "Ipswich Town",
+      "nickname": "Tractor Boys",
+      "country": "ENG",
+      "cityCode": "IPS",
+      "stadium": "Portman Road",
+      "capacity": 29673,
+      "founded": 1878,
+      "reputation": 2,
+      "homePrimary": "#0050B5",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#0050B5",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "SHU",
+      "name": "Sheffield United",
+      "nickname": "The Blades",
+      "country": "ENG",
+      "cityCode": "SHE",
+      "stadium": "Bramall Lane",
+      "capacity": 32050,
+      "founded": 1889,
+      "reputation": 2,
+      "homePrimary": "#E72729",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#E72729",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "COV",
+      "name": "Coventry City",
+      "nickname": "Sky Blues",
+      "country": "ENG",
+      "cityCode": "COV",
+      "stadium": "Coventry Building Society Arena",
+      "capacity": 32609,
+      "founded": 1883,
+      "reputation": 2,
+      "homePrimary": "#5AB1E5",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#5AB1E5",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "DCFC",
+      "name": "Derby County",
+      "nickname": "The Rams",
+      "country": "ENG",
+      "cityCode": "DER",
+      "stadium": "Pride Park",
+      "capacity": 33597,
+      "founded": 1884,
+      "reputation": 2,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "BCFC",
+      "name": "Bristol City",
+      "nickname": "Robins",
+      "country": "ENG",
+      "cityCode": "BRI2",
+      "stadium": "Ashton Gate",
+      "capacity": 27000,
+      "founded": 1894,
+      "reputation": 2,
+      "homePrimary": "#D71920",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#D71920",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "CARDIFF",
+      "name": "Cardiff City",
+      "nickname": "Bluebirds",
+      "country": "WAL",
+      "cityCode": "CAR",
+      "stadium": "Cardiff City Stadium",
+      "capacity": 33280,
+      "founded": 1899,
+      "reputation": 2,
+      "homePrimary": "#0070B5",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#0070B5",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "SWANSEA",
+      "name": "Swansea City",
+      "nickname": "The Swans",
+      "country": "WAL",
+      "cityCode": "SWA",
+      "stadium": "Swansea.com Stadium",
+      "capacity": 21088,
+      "founded": 1912,
+      "reputation": 2,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "CELTIC",
+      "name": "Celtic FC",
+      "nickname": "The Bhoys",
+      "country": "SCO",
+      "cityCode": "GLA",
+      "stadium": "Celtic Park",
+      "capacity": 60411,
+      "founded": 1887,
+      "reputation": 4,
+      "homePrimary": "#018749",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#018749",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "RANGERS",
+      "name": "Rangers FC",
+      "nickname": "The Gers",
+      "country": "SCO",
+      "cityCode": "GLA",
+      "stadium": "Ibrox Stadium",
+      "capacity": 50817,
+      "founded": 1872,
+      "reputation": 4,
+      "homePrimary": "#0F1F4D",
+      "homeSecondary": "#C8102E",
+      "awayPrimary": "#C8102E",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "HEARTS",
+      "name": "Heart of Midlothian",
+      "nickname": "Jambos",
+      "country": "SCO",
+      "cityCode": "EDI",
+      "stadium": "Tynecastle Park",
+      "capacity": 19852,
+      "founded": 1874,
+      "reputation": 2,
+      "homePrimary": "#7A1E1E",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#7A1E1E",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "HIBS",
+      "name": "Hibernian FC",
+      "nickname": "Hibs",
+      "country": "SCO",
+      "cityCode": "EDI",
+      "stadium": "Easter Road",
+      "capacity": 20421,
+      "founded": 1875,
+      "reputation": 2,
+      "homePrimary": "#005F1F",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005F1F",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "ABERDN",
+      "name": "Aberdeen FC",
+      "nickname": "The Dons",
+      "country": "SCO",
+      "cityCode": "ABE",
+      "stadium": "Pittodrie Stadium",
+      "capacity": 20961,
+      "founded": 1903,
+      "reputation": 3,
+      "homePrimary": "#E03A3E",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#E03A3E",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "BAYERN",
+      "name": "FC Bayern München",
+      "nickname": "FCB",
+      "country": "GER",
+      "cityCode": "MUN",
+      "stadium": "Allianz Arena",
+      "capacity": 75000,
+      "founded": 1900,
+      "reputation": 5,
+      "homePrimary": "#DC052D",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#DC052D",
+      "seeds": {
+        "defence": "worldclass",
+        "midfield": "worldclass",
+        "attack": "worldclass"
+      }
+    },
+    {
+      "code": "BVB",
+      "name": "Borussia Dortmund",
+      "nickname": "Die Schwarzgelben",
+      "country": "GER",
+      "cityCode": "DOR",
+      "stadium": "Signal Iduna Park",
+      "capacity": 81365,
+      "founded": 1909,
+      "reputation": 4,
+      "homePrimary": "#FDE100",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FDE100",
+      "seeds": {
+        "defence": "elite",
+        "midfield": "elite",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "BAYER",
+      "name": "Bayer Leverkusen",
+      "nickname": "Die Werkself",
+      "country": "GER",
+      "cityCode": "LEV",
+      "stadium": "BayArena",
+      "capacity": 30210,
+      "founded": 1904,
+      "reputation": 4,
+      "homePrimary": "#E32219",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "elite",
+        "midfield": "elite",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "RBL",
+      "name": "RB Leipzig",
+      "nickname": "Die Roten Bullen",
+      "country": "GER",
+      "cityCode": "LEZ",
+      "stadium": "Red Bull Arena",
+      "capacity": 47069,
+      "founded": 2009,
+      "reputation": 4,
+      "homePrimary": "#DD0741",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#DD0741",
+      "seeds": {
+        "defence": "elite",
+        "midfield": "elite",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "SGE",
+      "name": "Eintracht Frankfurt",
+      "nickname": "Die Adler",
+      "country": "GER",
+      "cityCode": "FRA",
+      "stadium": "Deutsche Bank Park",
+      "capacity": 58000,
+      "founded": 1899,
+      "reputation": 3,
+      "homePrimary": "#000000",
+      "homeSecondary": "#E1000F",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#000000",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "VFB",
+      "name": "VfB Stuttgart",
+      "nickname": "Die Roten",
+      "country": "GER",
+      "cityCode": "STU",
+      "stadium": "MHPArena",
+      "capacity": 60449,
+      "founded": 1893,
+      "reputation": 3,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#E32219",
+      "awayPrimary": "#E32219",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "S04",
+      "name": "FC Schalke 04",
+      "nickname": "Die Knappen",
+      "country": "GER",
+      "cityCode": "GEL",
+      "stadium": "Veltins-Arena",
+      "capacity": 62271,
+      "founded": 1904,
+      "reputation": 3,
+      "homePrimary": "#0044A6",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#0044A6",
+      "seeds": {
+        "defence": "elite",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "BMG",
+      "name": "Borussia Mönchengladbach",
+      "nickname": "Die Fohlen",
+      "country": "GER",
+      "cityCode": "MGL",
+      "stadium": "Borussia-Park",
+      "capacity": 54042,
+      "founded": 1900,
+      "reputation": 3,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "WERDER",
+      "name": "SV Werder Bremen",
+      "nickname": "Die Werderaner",
+      "country": "GER",
+      "cityCode": "BRE",
+      "stadium": "Weserstadion",
+      "capacity": 42100,
+      "founded": 1899,
+      "reputation": 3,
+      "homePrimary": "#1D9053",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#1D9053",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "HSV",
+      "name": "Hamburger SV",
+      "nickname": "Die Rothosen",
+      "country": "GER",
+      "cityCode": "HAM",
+      "stadium": "Volksparkstadion",
+      "capacity": 57000,
+      "founded": 1887,
+      "reputation": 3,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#003087",
+      "awayPrimary": "#003087",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "FCK",
+      "name": "1. FC Köln",
+      "nickname": "Die Geißböcke",
+      "country": "GER",
+      "cityCode": "COL",
+      "stadium": "RheinEnergieStadion",
+      "capacity": 50000,
+      "founded": 1948,
+      "reputation": 3,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#ED1C24",
+      "awayPrimary": "#ED1C24",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "VFL",
+      "name": "VfL Wolfsburg",
+      "nickname": "Die Wölfe",
+      "country": "GER",
+      "cityCode": "WOL",
+      "stadium": "Volkswagen Arena",
+      "capacity": 30000,
+      "founded": 1945,
+      "reputation": 3,
+      "homePrimary": "#65B32E",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#65B32E",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "FCA",
+      "name": "FC Augsburg",
+      "nickname": "Die Fuggerstädter",
+      "country": "GER",
+      "cityCode": "AUG",
+      "stadium": "WWK Arena",
+      "capacity": 30660,
+      "founded": 1907,
+      "reputation": 2,
+      "homePrimary": "#BA3733",
+      "homeSecondary": "#02613E",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#BA3733",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "SCF",
+      "name": "SC Freiburg",
+      "nickname": "Breisgau-Brasilianer",
+      "country": "GER",
+      "cityCode": "FRB",
+      "stadium": "Europa-Park Stadion",
+      "capacity": 34700,
+      "founded": 1904,
+      "reputation": 3,
+      "homePrimary": "#000000",
+      "homeSecondary": "#E2001A",
+      "awayPrimary": "#E2001A",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "TSG",
+      "name": "TSG Hoffenheim",
+      "nickname": "Die Kraichgauer",
+      "country": "GER",
+      "cityCode": "HOF",
+      "stadium": "PreZero Arena",
+      "capacity": 30150,
+      "founded": 1899,
+      "reputation": 2,
+      "homePrimary": "#1C63B7",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#1C63B7",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "M05",
+      "name": "1. FSV Mainz 05",
+      "nickname": "Die Nullfünfer",
+      "country": "GER",
+      "cityCode": "MAI",
+      "stadium": "MEWA Arena",
+      "capacity": 33305,
+      "founded": 1905,
+      "reputation": 2,
+      "homePrimary": "#C8102E",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#C8102E",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "FCNUR",
+      "name": "1. FC Nürnberg",
+      "nickname": "Der Club",
+      "country": "GER",
+      "cityCode": "NUR",
+      "stadium": "Max-Morlock-Stadion",
+      "capacity": 50000,
+      "founded": 1900,
+      "reputation": 2,
+      "homePrimary": "#AD1F2D",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#AD1F2D",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "JUVE",
+      "name": "Juventus FC",
+      "nickname": "La Vecchia Signora",
+      "country": "ITA",
+      "cityCode": "TUR",
+      "stadium": "Allianz Stadium",
+      "capacity": 41507,
+      "founded": 1897,
+      "reputation": 5,
+      "homePrimary": "#000000",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FF92D7",
+      "awaySecondary": "#000000",
+      "seeds": {
+        "defence": "worldclass",
+        "midfield": "elite",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "INTER",
+      "name": "Inter Milan",
+      "nickname": "Nerazzurri",
+      "country": "ITA",
+      "cityCode": "MIL",
+      "stadium": "San Siro",
+      "capacity": 75923,
+      "founded": 1908,
+      "reputation": 5,
+      "homePrimary": "#0E1A5C",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#0E1A5C",
+      "seeds": {
+        "defence": "worldclass",
+        "midfield": "worldclass",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "MILAN",
+      "name": "AC Milan",
+      "nickname": "Rossoneri",
+      "country": "ITA",
+      "cityCode": "MIL",
+      "stadium": "San Siro",
+      "capacity": 75923,
+      "founded": 1899,
+      "reputation": 5,
+      "homePrimary": "#DC1C2D",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#DC1C2D",
+      "seeds": {
+        "defence": "elite",
+        "midfield": "national",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "NAPOLI",
+      "name": "SSC Napoli",
+      "nickname": "Partenopei",
+      "country": "ITA",
+      "cityCode": "NAP",
+      "stadium": "Diego Armando Maradona",
+      "capacity": 54726,
+      "founded": 1926,
+      "reputation": 4,
+      "homePrimary": "#0067B1",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#0067B1",
+      "seeds": {
+        "defence": "national",
+        "midfield": "elite",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "ROMA",
+      "name": "AS Roma",
+      "nickname": "Giallorossi",
+      "country": "ITA",
+      "cityCode": "ROM",
+      "stadium": "Stadio Olimpico",
+      "capacity": 70634,
+      "founded": 1927,
+      "reputation": 4,
+      "homePrimary": "#8B0000",
+      "homeSecondary": "#FFB81C",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#8B0000",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "LAZIO",
+      "name": "SS Lazio",
+      "nickname": "Biancocelesti",
+      "country": "ITA",
+      "cityCode": "ROM",
+      "stadium": "Stadio Olimpico",
+      "capacity": 70634,
+      "founded": 1900,
+      "reputation": 4,
+      "homePrimary": "#87CEEB",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#87CEEB",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "FIO",
+      "name": "ACF Fiorentina",
+      "nickname": "Viola",
+      "country": "ITA",
+      "cityCode": "FLO",
+      "stadium": "Artemio Franchi",
+      "capacity": 43147,
+      "founded": 1926,
+      "reputation": 3,
+      "homePrimary": "#542C8E",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#542C8E",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "ATAL",
+      "name": "Atalanta BC",
+      "nickname": "La Dea",
+      "country": "ITA",
+      "cityCode": "BGM",
+      "stadium": "Gewiss Stadium",
+      "capacity": 21300,
+      "founded": 1907,
+      "reputation": 4,
+      "homePrimary": "#1E2A50",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#1E2A50",
+      "seeds": {
+        "defence": "elite",
+        "midfield": "national",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "BOLOG",
+      "name": "Bologna FC",
+      "nickname": "Rossoblù",
+      "country": "ITA",
+      "cityCode": "BOL",
+      "stadium": "Stadio Renato Dall'Ara",
+      "capacity": 36462,
+      "founded": 1909,
+      "reputation": 3,
+      "homePrimary": "#7E1F26",
+      "homeSecondary": "#0F2C54",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#7E1F26",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "TORINO",
+      "name": "Torino FC",
+      "nickname": "Granata",
+      "country": "ITA",
+      "cityCode": "TUR",
+      "stadium": "Stadio Olimpico Grande Torino",
+      "capacity": 28177,
+      "founded": 1906,
+      "reputation": 3,
+      "homePrimary": "#7E1F26",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#7E1F26",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "GENOA",
+      "name": "Genoa CFC",
+      "nickname": "Il Grifone",
+      "country": "ITA",
+      "cityCode": "GEN",
+      "stadium": "Luigi Ferraris",
+      "capacity": 36685,
+      "founded": 1893,
+      "reputation": 3,
+      "homePrimary": "#C8102E",
+      "homeSecondary": "#001E62",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#001E62",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "SAMP",
+      "name": "UC Sampdoria",
+      "nickname": "Blucerchiati",
+      "country": "ITA",
+      "cityCode": "GEN",
+      "stadium": "Luigi Ferraris",
+      "capacity": 36685,
+      "founded": 1946,
+      "reputation": 3,
+      "homePrimary": "#1B458F",
+      "homeSecondary": "#E2001A",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#1B458F",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "UDIN",
+      "name": "Udinese Calcio",
+      "nickname": "Le Zebrette",
+      "country": "ITA",
+      "cityCode": "UDI",
+      "stadium": "Bluenergy Stadium",
+      "capacity": 25132,
+      "founded": 1896,
+      "reputation": 3,
+      "homePrimary": "#000000",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#000000",
+      "seeds": {
+        "defence": "elite",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "HELLAS",
+      "name": "Hellas Verona",
+      "nickname": "Gialloblù",
+      "country": "ITA",
+      "cityCode": "VER",
+      "stadium": "Marcantonio Bentegodi",
+      "capacity": 39211,
+      "founded": 1903,
+      "reputation": 2,
+      "homePrimary": "#FFEC00",
+      "homeSecondary": "#003594",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#003594",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "PARMA",
+      "name": "Parma Calcio 1913",
+      "nickname": "Crociati",
+      "country": "ITA",
+      "cityCode": "PRM",
+      "stadium": "Ennio Tardini",
+      "capacity": 22885,
+      "founded": 1913,
+      "reputation": 3,
+      "homePrimary": "#FFEE00",
+      "homeSecondary": "#000080",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#000080",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "LECCE",
+      "name": "US Lecce",
+      "nickname": "Giallorossi",
+      "country": "ITA",
+      "cityCode": "LEC",
+      "stadium": "Via del Mare",
+      "capacity": 31533,
+      "founded": 1908,
+      "reputation": 2,
+      "homePrimary": "#FFEC00",
+      "homeSecondary": "#E30613",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#E30613",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "CAGLI",
+      "name": "Cagliari Calcio",
+      "nickname": "Rossoblù",
+      "country": "ITA",
+      "cityCode": "CAG",
+      "stadium": "Unipol Domus",
+      "capacity": 16416,
+      "founded": 1920,
+      "reputation": 2,
+      "homePrimary": "#C8102E",
+      "homeSecondary": "#0033A0",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#C8102E",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "EMPOLI",
+      "name": "Empoli FC",
+      "nickname": "Azzurri",
+      "country": "ITA",
+      "cityCode": "EMP",
+      "stadium": "Carlo Castellani",
+      "capacity": 16284,
+      "founded": 1920,
+      "reputation": 2,
+      "homePrimary": "#005CAF",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005CAF",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "PALER",
+      "name": "Palermo FC",
+      "nickname": "Rosanero",
+      "country": "ITA",
+      "cityCode": "PAL",
+      "stadium": "Renzo Barbera",
+      "capacity": 36365,
+      "founded": 1900,
+      "reputation": 2,
+      "homePrimary": "#FF8DC5",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#FF8DC5",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "VENEZ",
+      "name": "Venezia FC",
+      "nickname": "Arancioneroverdi",
+      "country": "ITA",
+      "cityCode": "VEN",
+      "stadium": "Pier Luigi Penzo",
+      "capacity": 11150,
+      "founded": 1907,
+      "reputation": 2,
+      "homePrimary": "#000000",
+      "homeSecondary": "#F58220",
+      "awayPrimary": "#F58220",
+      "awaySecondary": "#000000",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "MONZA",
+      "name": "AC Monza",
+      "nickname": "Biancorossi",
+      "country": "ITA",
+      "cityCode": "MNZ",
+      "stadium": "U-Power Stadium",
+      "capacity": 18568,
+      "founded": 1912,
+      "reputation": 2,
+      "homePrimary": "#E30613",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#E30613",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "PSG",
+      "name": "Paris Saint-Germain",
+      "nickname": "Les Parisiens",
+      "country": "FRA",
+      "cityCode": "PAR",
+      "stadium": "Parc des Princes",
+      "capacity": 47929,
+      "founded": 1970,
+      "reputation": 5,
+      "homePrimary": "#004170",
+      "homeSecondary": "#DA291C",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#004170",
+      "seeds": {
+        "defence": "national",
+        "midfield": "elite",
+        "attack": "worldclass"
+      }
+    },
+    {
+      "code": "OM",
+      "name": "Olympique de Marseille",
+      "nickname": "Les Phocéens",
+      "country": "FRA",
+      "cityCode": "MAR",
+      "stadium": "Stade Vélodrome",
+      "capacity": 67394,
+      "founded": 1899,
+      "reputation": 4,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#005EB8",
+      "awayPrimary": "#005EB8",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "elite",
+        "midfield": "elite",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "OL",
+      "name": "Olympique Lyonnais",
+      "nickname": "Les Gones",
+      "country": "FRA",
+      "cityCode": "LYO",
+      "stadium": "Groupama Stadium",
+      "capacity": 59186,
+      "founded": 1950,
+      "reputation": 4,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#003DA5",
+      "awayPrimary": "#003DA5",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "elite",
+        "midfield": "elite",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "LOSC",
+      "name": "LOSC Lille",
+      "nickname": "Les Dogues",
+      "country": "FRA",
+      "cityCode": "LIL",
+      "stadium": "Stade Pierre-Mauroy",
+      "capacity": 50186,
+      "founded": 1944,
+      "reputation": 3,
+      "homePrimary": "#E30613",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#E30613",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "OGCN",
+      "name": "OGC Nice",
+      "nickname": "Le Gym",
+      "country": "FRA",
+      "cityCode": "NIC",
+      "stadium": "Allianz Riviera",
+      "capacity": 35624,
+      "founded": 1904,
+      "reputation": 3,
+      "homePrimary": "#000000",
+      "homeSecondary": "#E30613",
+      "awayPrimary": "#E30613",
+      "awaySecondary": "#000000",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "MONACO",
+      "name": "AS Monaco",
+      "nickname": "Les Monégasques",
+      "country": "FRA",
+      "cityCode": "MON",
+      "stadium": "Stade Louis II",
+      "capacity": 18523,
+      "founded": 1924,
+      "reputation": 4,
+      "homePrimary": "#E30613",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#E30613",
+      "seeds": {
+        "defence": "elite",
+        "midfield": "elite",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "FCGB",
+      "name": "FC Girondins de Bordeaux",
+      "nickname": "Les Marine et Blanc",
+      "country": "FRA",
+      "cityCode": "BOR",
+      "stadium": "Matmut Atlantique",
+      "capacity": 42115,
+      "founded": 1881,
+      "reputation": 3,
+      "homePrimary": "#1F235F",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#1F235F",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "FCN",
+      "name": "FC Nantes",
+      "nickname": "Les Canaris",
+      "country": "FRA",
+      "cityCode": "NAN",
+      "stadium": "Stade de la Beaujoire",
+      "capacity": 35322,
+      "founded": 1943,
+      "reputation": 3,
+      "homePrimary": "#FFE600",
+      "homeSecondary": "#177E45",
+      "awayPrimary": "#177E45",
+      "awaySecondary": "#FFE600",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "ASSE",
+      "name": "AS Saint-Étienne",
+      "nickname": "Les Verts",
+      "country": "FRA",
+      "cityCode": "STE",
+      "stadium": "Stade Geoffroy-Guichard",
+      "capacity": 41965,
+      "founded": 1933,
+      "reputation": 3,
+      "homePrimary": "#0F8B41",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#0F8B41",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "TFC",
+      "name": "Toulouse FC",
+      "nickname": "Le Téfécé",
+      "country": "FRA",
+      "cityCode": "TOU",
+      "stadium": "Stadium de Toulouse",
+      "capacity": 33150,
+      "founded": 1937,
+      "reputation": 2,
+      "homePrimary": "#5D2F8C",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#5D2F8C",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "SRFC",
+      "name": "Stade Rennais FC",
+      "nickname": "Les Rouge et Noir",
+      "country": "FRA",
+      "cityCode": "REN",
+      "stadium": "Roazhon Park",
+      "capacity": 29778,
+      "founded": 1901,
+      "reputation": 3,
+      "homePrimary": "#E30613",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#E30613",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "RCSA",
+      "name": "RC Strasbourg",
+      "nickname": "Le Racing",
+      "country": "FRA",
+      "cityCode": "STR",
+      "stadium": "Stade de la Meinau",
+      "capacity": 26109,
+      "founded": 1906,
+      "reputation": 2,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "STADER",
+      "name": "Stade de Reims",
+      "nickname": "Les Rouge et Blanc",
+      "country": "FRA",
+      "cityCode": "REI",
+      "stadium": "Stade Auguste-Delaune",
+      "capacity": 21684,
+      "founded": 1931,
+      "reputation": 2,
+      "homePrimary": "#E30613",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#E30613",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "MHSC",
+      "name": "Montpellier HSC",
+      "nickname": "La Paillade",
+      "country": "FRA",
+      "cityCode": "MTP",
+      "stadium": "Stade de la Mosson",
+      "capacity": 32900,
+      "founded": 1974,
+      "reputation": 2,
+      "homePrimary": "#FF8C00",
+      "homeSecondary": "#003DA5",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#FF8C00",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "RCLENS",
+      "name": "RC Lens",
+      "nickname": "Sang et Or",
+      "country": "FRA",
+      "cityCode": "LEN",
+      "stadium": "Stade Bollaert-Delelis",
+      "capacity": 38223,
+      "founded": 1906,
+      "reputation": 3,
+      "homePrimary": "#FFE600",
+      "homeSecondary": "#E30613",
+      "awayPrimary": "#E30613",
+      "awaySecondary": "#FFE600",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "BREST",
+      "name": "Stade Brestois 29",
+      "nickname": "Les Pirates",
+      "country": "FRA",
+      "cityCode": "BRE2",
+      "stadium": "Stade Francis-Le Blé",
+      "capacity": 15931,
+      "founded": 1950,
+      "reputation": 2,
+      "homePrimary": "#E30613",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#E30613",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "AUXFC",
+      "name": "AJ Auxerre",
+      "nickname": "L'AJA",
+      "country": "FRA",
+      "cityCode": "AJX",
+      "stadium": "Stade de l'Abbé-Deschamps",
+      "capacity": 18541,
+      "founded": 1905,
+      "reputation": 2,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#0033A0",
+      "awayPrimary": "#0033A0",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "BENF",
+      "name": "SL Benfica",
+      "nickname": "As Águias",
+      "country": "POR",
+      "cityCode": "LIS",
+      "stadium": "Estádio da Luz",
+      "capacity": 64642,
+      "founded": 1904,
+      "reputation": 4,
+      "homePrimary": "#E30613",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#E30613",
+      "seeds": {
+        "defence": "elite",
+        "midfield": "elite",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "PORTO",
+      "name": "FC Porto",
+      "nickname": "Dragões",
+      "country": "POR",
+      "cityCode": "PRT",
+      "stadium": "Estádio do Dragão",
+      "capacity": 50033,
+      "founded": 1893,
+      "reputation": 4,
+      "homePrimary": "#003BA6",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#003BA6",
+      "seeds": {
+        "defence": "elite",
+        "midfield": "elite",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "SPOR",
+      "name": "Sporting CP",
+      "nickname": "Os Leões",
+      "country": "POR",
+      "cityCode": "LIS",
+      "stadium": "Estádio José Alvalade",
+      "capacity": 50095,
+      "founded": 1906,
+      "reputation": 4,
+      "homePrimary": "#137A4B",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#137A4B",
+      "seeds": {
+        "defence": "elite",
+        "midfield": "national",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "BRAGA",
+      "name": "SC Braga",
+      "nickname": "Arsenalistas",
+      "country": "POR",
+      "cityCode": "BRA2",
+      "stadium": "Estádio Municipal de Braga",
+      "capacity": 30286,
+      "founded": 1921,
+      "reputation": 3,
+      "homePrimary": "#E30613",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#E30613",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "VITSC",
+      "name": "Vitória SC",
+      "nickname": "Vitorianos",
+      "country": "POR",
+      "cityCode": "GUI",
+      "stadium": "Estádio D. Afonso Henriques",
+      "capacity": 30000,
+      "founded": 1922,
+      "reputation": 2,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "BOAV",
+      "name": "Boavista FC",
+      "nickname": "Os Axadrezados",
+      "country": "POR",
+      "cityCode": "PRT",
+      "stadium": "Estádio do Bessa",
+      "capacity": 28263,
+      "founded": 1903,
+      "reputation": 2,
+      "homePrimary": "#000000",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#000000",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "AJAX",
+      "name": "AFC Ajax",
+      "nickname": "De Godenzonen",
+      "country": "NED",
+      "cityCode": "AMS",
+      "stadium": "Johan Cruyff Arena",
+      "capacity": 56500,
+      "founded": 1900,
+      "reputation": 4,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#D2122E",
+      "awayPrimary": "#D2122E",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "elite",
+        "midfield": "elite",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "PSV",
+      "name": "PSV Eindhoven",
+      "nickname": "Boeren",
+      "country": "NED",
+      "cityCode": "EIN",
+      "stadium": "Philips Stadion",
+      "capacity": 36500,
+      "founded": 1913,
+      "reputation": 4,
+      "homePrimary": "#ED1F1A",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#ED1F1A",
+      "seeds": {
+        "defence": "elite",
+        "midfield": "elite",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "FEY",
+      "name": "Feyenoord",
+      "nickname": "De Stadionclub",
+      "country": "NED",
+      "cityCode": "ROT",
+      "stadium": "De Kuip",
+      "capacity": 47500,
+      "founded": 1908,
+      "reputation": 4,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "elite",
+        "midfield": "elite",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "AZALK",
+      "name": "AZ Alkmaar",
+      "nickname": "AZ",
+      "country": "NED",
+      "cityCode": "ALK",
+      "stadium": "AFAS Stadion",
+      "capacity": 19478,
+      "founded": 1967,
+      "reputation": 3,
+      "homePrimary": "#E30613",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#E30613",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "FCUTR",
+      "name": "FC Utrecht",
+      "nickname": "Domstedelingen",
+      "country": "NED",
+      "cityCode": "UTR",
+      "stadium": "Stadion Galgenwaard",
+      "capacity": 23750,
+      "founded": 1970,
+      "reputation": 2,
+      "homePrimary": "#E30613",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#E30613",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "VITESS",
+      "name": "Vitesse",
+      "nickname": "Geel-Zwarten",
+      "country": "NED",
+      "cityCode": "ARN",
+      "stadium": "GelreDome",
+      "capacity": 21248,
+      "founded": 1892,
+      "reputation": 2,
+      "homePrimary": "#FFE600",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FFE600",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "TWENTE",
+      "name": "FC Twente",
+      "nickname": "De Tukkers",
+      "country": "NED",
+      "cityCode": "ENS",
+      "stadium": "De Grolsch Veste",
+      "capacity": 30205,
+      "founded": 1965,
+      "reputation": 2,
+      "homePrimary": "#E30613",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#E30613",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "AND",
+      "name": "RSC Anderlecht",
+      "nickname": "Mauves",
+      "country": "BEL",
+      "cityCode": "BRU",
+      "stadium": "Lotto Park",
+      "capacity": 21500,
+      "founded": 1908,
+      "reputation": 3,
+      "homePrimary": "#7B3F8E",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#7B3F8E",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "CLUBB",
+      "name": "Club Brugge",
+      "nickname": "Blauw-Zwart",
+      "country": "BEL",
+      "cityCode": "BRU2",
+      "stadium": "Jan Breydel Stadium",
+      "capacity": 29062,
+      "founded": 1891,
+      "reputation": 4,
+      "homePrimary": "#0F0F8C",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#0F0F8C",
+      "seeds": {
+        "defence": "elite",
+        "midfield": "elite",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "GENK",
+      "name": "KRC Genk",
+      "nickname": "De Smurfen",
+      "country": "BEL",
+      "cityCode": "GEN2",
+      "stadium": "Cegeka Arena",
+      "capacity": 24604,
+      "founded": 1988,
+      "reputation": 3,
+      "homePrimary": "#0099CC",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#0099CC",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "GENT",
+      "name": "KAA Gent",
+      "nickname": "De Buffalo's",
+      "country": "BEL",
+      "cityCode": "GHE",
+      "stadium": "Ghelamco Arena",
+      "capacity": 20000,
+      "founded": 1900,
+      "reputation": 3,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "STANDR",
+      "name": "Standard Liège",
+      "nickname": "Les Rouches",
+      "country": "BEL",
+      "cityCode": "LIE",
+      "stadium": "Stade Maurice Dufrasne",
+      "capacity": 27670,
+      "founded": 1898,
+      "reputation": 3,
+      "homePrimary": "#E30613",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#E30613",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "ROYAL",
+      "name": "Royal Antwerp FC",
+      "nickname": "Great Old",
+      "country": "BEL",
+      "cityCode": "ANT",
+      "stadium": "Bosuilstadion",
+      "capacity": 16649,
+      "founded": 1880,
+      "reputation": 3,
+      "homePrimary": "#E30613",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#E30613",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "GS",
+      "name": "Galatasaray",
+      "nickname": "Cim Bom",
+      "country": "TUR",
+      "cityCode": "IST",
+      "stadium": "RAMS Park",
+      "capacity": 52280,
+      "founded": 1905,
+      "reputation": 4,
+      "homePrimary": "#FFB81C",
+      "homeSecondary": "#A32638",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "elite",
+        "midfield": "elite",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "FB",
+      "name": "Fenerbahçe",
+      "nickname": "Sarı Kanaryalar",
+      "country": "TUR",
+      "cityCode": "IST",
+      "stadium": "Şükrü Saracoğlu",
+      "capacity": 50509,
+      "founded": 1907,
+      "reputation": 4,
+      "homePrimary": "#FFED00",
+      "homeSecondary": "#003DA5",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#003DA5",
+      "seeds": {
+        "defence": "elite",
+        "midfield": "elite",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "BJK",
+      "name": "Beşiktaş",
+      "nickname": "Kara Kartal",
+      "country": "TUR",
+      "cityCode": "IST",
+      "stadium": "Tüpraş Stadyumu",
+      "capacity": 42590,
+      "founded": 1903,
+      "reputation": 4,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "elite",
+        "midfield": "elite",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "TS",
+      "name": "Trabzonspor",
+      "nickname": "Bordo Mavililer",
+      "country": "TUR",
+      "cityCode": "TRA",
+      "stadium": "Şenol Güneş Spor Kompleksi",
+      "capacity": 40782,
+      "founded": 1967,
+      "reputation": 3,
+      "homePrimary": "#7B0F1A",
+      "homeSecondary": "#3FB7E5",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#7B0F1A",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "BS",
+      "name": "Başakşehir FK",
+      "nickname": "Turuncu-Lacivertli",
+      "country": "TUR",
+      "cityCode": "IST",
+      "stadium": "Başakşehir Fatih Terim",
+      "capacity": 17319,
+      "founded": 1990,
+      "reputation": 3,
+      "homePrimary": "#FF8200",
+      "homeSecondary": "#003DA5",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#003DA5",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "OLY",
+      "name": "Olympiacos",
+      "nickname": "Thrylos",
+      "country": "GRE",
+      "cityCode": "ATH",
+      "stadium": "Karaiskakis",
+      "capacity": 33334,
+      "founded": 1925,
+      "reputation": 3,
+      "homePrimary": "#E30613",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#E30613",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "PANATH",
+      "name": "Panathinaikos",
+      "nickname": "Trifylli",
+      "country": "GRE",
+      "cityCode": "ATH",
+      "stadium": "Apostolos Nikolaidis",
+      "capacity": 16500,
+      "founded": 1908,
+      "reputation": 3,
+      "homePrimary": "#177E45",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#177E45",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "AEK",
+      "name": "AEK Athens",
+      "nickname": "Dikéfalos",
+      "country": "GRE",
+      "cityCode": "ATH",
+      "stadium": "OPAP Arena",
+      "capacity": 32500,
+      "founded": 1924,
+      "reputation": 3,
+      "homePrimary": "#FEDF00",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FEDF00",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "PAOK",
+      "name": "PAOK",
+      "nickname": "Aetós",
+      "country": "GRE",
+      "cityCode": "THE",
+      "stadium": "Toumba Stadium",
+      "capacity": 28701,
+      "founded": 1926,
+      "reputation": 3,
+      "homePrimary": "#000000",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#000000",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "DZGRB",
+      "name": "GNK Dinamo Zagreb",
+      "nickname": "Modri",
+      "country": "CRO",
+      "cityCode": "ZAG",
+      "stadium": "Stadion Maksimir",
+      "capacity": 35423,
+      "founded": 1945,
+      "reputation": 3,
+      "homePrimary": "#1F4FBE",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#1F4FBE",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "HAJDUK",
+      "name": "HNK Hajduk Split",
+      "nickname": "Bili",
+      "country": "CRO",
+      "cityCode": "SPL",
+      "stadium": "Stadion Poljud",
+      "capacity": 34448,
+      "founded": 1911,
+      "reputation": 3,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#0033A0",
+      "awayPrimary": "#0033A0",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "REDST",
+      "name": "Red Star Belgrade",
+      "nickname": "Crvena Zvezda",
+      "country": "SRB",
+      "cityCode": "BEL2",
+      "stadium": "Rajko Mitić Stadium",
+      "capacity": 51328,
+      "founded": 1945,
+      "reputation": 3,
+      "homePrimary": "#E30613",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#E30613",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "PART",
+      "name": "Partizan",
+      "nickname": "Crno-beli",
+      "country": "SRB",
+      "cityCode": "BEL2",
+      "stadium": "Partizan Stadium",
+      "capacity": 29775,
+      "founded": 1945,
+      "reputation": 3,
+      "homePrimary": "#000000",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#000000",
+      "seeds": {
+        "defence": "national",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "SLBR",
+      "name": "FC Slovan Bratislava",
+      "nickname": "Belasí",
+      "country": "SVK",
+      "cityCode": "BRA3",
+      "stadium": "Tehelné pole",
+      "capacity": 22500,
+      "founded": 1919,
+      "reputation": 2,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "SPRAGUE",
+      "name": "AC Sparta Prague",
+      "nickname": "Sparťani",
+      "country": "CZE",
+      "cityCode": "PRA",
+      "stadium": "Letná Stadium",
+      "capacity": 18944,
+      "founded": 1893,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFE600",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "SLAVIA",
+      "name": "SK Slavia Prague",
+      "nickname": "Sešívaní",
+      "country": "CZE",
+      "cityCode": "PRA",
+      "stadium": "Eden Arena",
+      "capacity": 21000,
+      "founded": 1892,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "VIKTPL",
+      "name": "FC Viktoria Plzeň",
+      "nickname": "Viktorka",
+      "country": "CZE",
+      "cityCode": "PRA",
+      "stadium": "Doosan Arena",
+      "capacity": 11722,
+      "founded": 1911,
+      "reputation": 2,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#E30613",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "FERENC",
+      "name": "Ferencváros",
+      "nickname": "Zöld Sasok",
+      "country": "HUN",
+      "cityCode": "BUD",
+      "stadium": "Groupama Aréna",
+      "capacity": 23700,
+      "founded": 1899,
+      "reputation": 3,
+      "homePrimary": "#177E45",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#177E45",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "FCSB",
+      "name": "FCSB",
+      "nickname": "Roș-albaștrii",
+      "country": "ROU",
+      "cityCode": "BUC",
+      "stadium": "Arena Națională",
+      "capacity": 55611,
+      "founded": 1947,
+      "reputation": 3,
+      "homePrimary": "#E30613",
+      "homeSecondary": "#003DA5",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#003DA5",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "CFRCL",
+      "name": "CFR Cluj",
+      "nickname": "Feroviarii",
+      "country": "ROU",
+      "cityCode": "BUC",
+      "stadium": "Dr. Constantin Rădulescu",
+      "capacity": 23500,
+      "founded": 1907,
+      "reputation": 2,
+      "homePrimary": "#7B0F1A",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#7B0F1A",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "LUDOG",
+      "name": "PFC Ludogorets",
+      "nickname": "Orlite",
+      "country": "BUL",
+      "cityCode": "SOF",
+      "stadium": "Huvepharma Arena",
+      "capacity": 12000,
+      "founded": 2001,
+      "reputation": 2,
+      "homePrimary": "#177E45",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#177E45",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "LEVSKI",
+      "name": "PFC Levski Sofia",
+      "nickname": "Sinite",
+      "country": "BUL",
+      "cityCode": "SOF",
+      "stadium": "Georgi Asparuhov Stadium",
+      "capacity": 24000,
+      "founded": 1914,
+      "reputation": 2,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "CSKAS",
+      "name": "PFC CSKA Sofia",
+      "nickname": "Armeytsite",
+      "country": "BUL",
+      "cityCode": "SOF",
+      "stadium": "Bulgarian Army Stadium",
+      "capacity": 18000,
+      "founded": 1948,
+      "reputation": 2,
+      "homePrimary": "#E30613",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#E30613",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "DYKIE",
+      "name": "FC Dynamo Kyiv",
+      "nickname": "Dynamiki",
+      "country": "UKR",
+      "cityCode": "KIE",
+      "stadium": "NSC Olimpiyskiy",
+      "capacity": 70050,
+      "founded": 1927,
+      "reputation": 3,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#005EB8",
+      "awayPrimary": "#005EB8",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "SHAKHT",
+      "name": "Shakhtar Donetsk",
+      "nickname": "Hirnyky",
+      "country": "UKR",
+      "cityCode": "DON",
+      "stadium": "Donbass Arena",
+      "capacity": 52187,
+      "founded": 1936,
+      "reputation": 4,
+      "homePrimary": "#FF8200",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FF8200",
+      "seeds": {
+        "defence": "elite",
+        "midfield": "elite",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "ZENIT",
+      "name": "FC Zenit Saint Petersburg",
+      "nickname": "Sine-belo-golubye",
+      "country": "RUS",
+      "cityCode": "SPB",
+      "stadium": "Gazprom Arena",
+      "capacity": 67800,
+      "founded": 1925,
+      "reputation": 3,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "national",
+        "midfield": "elite",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "CSKAM",
+      "name": "PFC CSKA Moscow",
+      "nickname": "Koni",
+      "country": "RUS",
+      "cityCode": "MOS2",
+      "stadium": "VEB Arena",
+      "capacity": 30000,
+      "founded": 1911,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#003DA5",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#003DA5",
+      "seeds": {
+        "defence": "national",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "SPARTM",
+      "name": "FC Spartak Moscow",
+      "nickname": "Krasno-belye",
+      "country": "RUS",
+      "cityCode": "MOS2",
+      "stadium": "Otkrytie Arena",
+      "capacity": 45360,
+      "founded": 1922,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "DYNMOS",
+      "name": "FC Dynamo Moscow",
+      "nickname": "Bel-Golubye",
+      "country": "RUS",
+      "cityCode": "MOS2",
+      "stadium": "VTB Arena",
+      "capacity": 26319,
+      "founded": 1923,
+      "reputation": 3,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "LOKO",
+      "name": "FC Lokomotiv Moscow",
+      "nickname": "Krasno-zelyonye",
+      "country": "RUS",
+      "cityCode": "MOS2",
+      "stadium": "RZD Arena",
+      "capacity": 27320,
+      "founded": 1922,
+      "reputation": 3,
+      "homePrimary": "#177E45",
+      "homeSecondary": "#E30613",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#177E45",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "KRASN",
+      "name": "FC Krasnodar",
+      "nickname": "Byki",
+      "country": "RUS",
+      "cityCode": "KRA2",
+      "stadium": "Krasnodar Stadium",
+      "capacity": 34291,
+      "founded": 2008,
+      "reputation": 3,
+      "homePrimary": "#000000",
+      "homeSecondary": "#FFE600",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#000000",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "LEGIA",
+      "name": "Legia Warsaw",
+      "nickname": "Wojskowi",
+      "country": "POL",
+      "cityCode": "WAR",
+      "stadium": "Stadion Wojska Polskiego",
+      "capacity": 31103,
+      "founded": 1916,
+      "reputation": 3,
+      "homePrimary": "#177E45",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "LECHIA",
+      "name": "Lechia Gdańsk",
+      "nickname": "Biało-zieloni",
+      "country": "POL",
+      "cityCode": "GDA",
+      "stadium": "Polsat Plus Arena",
+      "capacity": 41620,
+      "founded": 1945,
+      "reputation": 2,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#177E45",
+      "awayPrimary": "#177E45",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "LECHP",
+      "name": "Lech Poznań",
+      "nickname": "Kolejorz",
+      "country": "POL",
+      "cityCode": "POZ",
+      "stadium": "Enea Stadion",
+      "capacity": 42837,
+      "founded": 1922,
+      "reputation": 3,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "WISLA",
+      "name": "Wisła Kraków",
+      "nickname": "Biała Gwiazda",
+      "country": "POL",
+      "cityCode": "KRA",
+      "stadium": "Stadion Henryka Reymana",
+      "capacity": 33268,
+      "founded": 1906,
+      "reputation": 2,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "REDB",
+      "name": "FC Red Bull Salzburg",
+      "nickname": "Die Bullen",
+      "country": "AUT",
+      "cityCode": "SAL2",
+      "stadium": "Red Bull Arena",
+      "capacity": 30188,
+      "founded": 1933,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "RAPVIE",
+      "name": "SK Rapid Wien",
+      "nickname": "Grün-Weiße",
+      "country": "AUT",
+      "cityCode": "VIE",
+      "stadium": "Allianz Stadion",
+      "capacity": 28000,
+      "founded": 1899,
+      "reputation": 3,
+      "homePrimary": "#177E45",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#177E45",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "YBERN",
+      "name": "BSC Young Boys",
+      "nickname": "YB",
+      "country": "SUI",
+      "cityCode": "BER2",
+      "stadium": "Stadion Wankdorf",
+      "capacity": 31783,
+      "founded": 1898,
+      "reputation": 3,
+      "homePrimary": "#FFE600",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FFE600",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "FCBSEL",
+      "name": "FC Basel",
+      "nickname": "Bebbi",
+      "country": "SUI",
+      "cityCode": "BAS",
+      "stadium": "St. Jakob-Park",
+      "capacity": 38512,
+      "founded": 1893,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#005EB8",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "FCZUR",
+      "name": "FC Zürich",
+      "nickname": "Stadtclub",
+      "country": "SUI",
+      "cityCode": "ZUR",
+      "stadium": "Letzigrund",
+      "capacity": 26500,
+      "founded": 1896,
+      "reputation": 2,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#005EB8",
+      "awayPrimary": "#005EB8",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "KOBEN",
+      "name": "FC København",
+      "nickname": "FCK",
+      "country": "DEN",
+      "cityCode": "COP",
+      "stadium": "Parken",
+      "capacity": 38065,
+      "founded": 1992,
+      "reputation": 3,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#005EB8",
+      "awayPrimary": "#005EB8",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "BRONDB",
+      "name": "Brøndby IF",
+      "nickname": "De Gule",
+      "country": "DEN",
+      "cityCode": "COP",
+      "stadium": "Brøndby Stadion",
+      "capacity": 29000,
+      "founded": 1964,
+      "reputation": 3,
+      "homePrimary": "#FFE600",
+      "homeSecondary": "#005EB8",
+      "awayPrimary": "#005EB8",
+      "awaySecondary": "#FFE600",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "MIDTJ",
+      "name": "FC Midtjylland",
+      "nickname": "Ulvene",
+      "country": "DEN",
+      "cityCode": "AAR",
+      "stadium": "MCH Arena",
+      "capacity": 11804,
+      "founded": 1999,
+      "reputation": 3,
+      "homePrimary": "#000000",
+      "homeSecondary": "#FFE600",
+      "awayPrimary": "#FFE600",
+      "awaySecondary": "#000000",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "ROSEN",
+      "name": "Rosenborg BK",
+      "nickname": "Troillongan",
+      "country": "NOR",
+      "cityCode": "OSL",
+      "stadium": "Lerkendal Stadion",
+      "capacity": 21405,
+      "founded": 1917,
+      "reputation": 3,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "BODOG",
+      "name": "FK Bodø/Glimt",
+      "nickname": "Glimt",
+      "country": "NOR",
+      "cityCode": "OSL",
+      "stadium": "Aspmyra Stadion",
+      "capacity": 8270,
+      "founded": 1916,
+      "reputation": 3,
+      "homePrimary": "#FFE600",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FFE600",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "MOLDE",
+      "name": "Molde FK",
+      "nickname": "De Hvite",
+      "country": "NOR",
+      "cityCode": "OSL",
+      "stadium": "Aker Stadion",
+      "capacity": 11167,
+      "founded": 1911,
+      "reputation": 3,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "MALMO",
+      "name": "Malmö FF",
+      "nickname": "Di Blåe",
+      "country": "SWE",
+      "cityCode": "MAL2",
+      "stadium": "Eleda Stadion",
+      "capacity": 24000,
+      "founded": 1910,
+      "reputation": 3,
+      "homePrimary": "#5BC2E7",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#5BC2E7",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "AIK",
+      "name": "AIK",
+      "nickname": "Gnaget",
+      "country": "SWE",
+      "cityCode": "STO2",
+      "stadium": "Strawberry Arena",
+      "capacity": 50653,
+      "founded": 1891,
+      "reputation": 3,
+      "homePrimary": "#000000",
+      "homeSecondary": "#FFE600",
+      "awayPrimary": "#FFE600",
+      "awaySecondary": "#000000",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "GOTHFC",
+      "name": "IFK Göteborg",
+      "nickname": "Blåvitt",
+      "country": "SWE",
+      "cityCode": "GOT",
+      "stadium": "Gamla Ullevi",
+      "capacity": 17800,
+      "founded": 1904,
+      "reputation": 2,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "HJK",
+      "name": "HJK Helsinki",
+      "nickname": "Klubi",
+      "country": "FIN",
+      "cityCode": "HEL",
+      "stadium": "Bolt Arena",
+      "capacity": 10770,
+      "founded": 1907,
+      "reputation": 2,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "DZAGE",
+      "name": "Dinamo Tbilisi",
+      "nickname": "Khalkhi",
+      "country": "GEO",
+      "cityCode": "BEL",
+      "stadium": "Boris Paichadze Dinamo Arena",
+      "capacity": 54549,
+      "founded": 1925,
+      "reputation": 2,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "MTAVIV",
+      "name": "Maccabi Tel Aviv",
+      "nickname": "Yellows",
+      "country": "ISR",
+      "cityCode": "TLV",
+      "stadium": "Bloomfield Stadium",
+      "capacity": 29400,
+      "founded": 1906,
+      "reputation": 3,
+      "homePrimary": "#FFE600",
+      "homeSecondary": "#005EB8",
+      "awayPrimary": "#005EB8",
+      "awaySecondary": "#FFE600",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "HTAVIV",
+      "name": "Hapoel Tel Aviv",
+      "nickname": "Reds",
+      "country": "ISR",
+      "cityCode": "TLV",
+      "stadium": "Bloomfield Stadium",
+      "capacity": 29400,
+      "founded": 1923,
+      "reputation": 2,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "FLAM",
+      "name": "Flamengo",
+      "nickname": "Mengão",
+      "country": "BRA",
+      "cityCode": "RIO",
+      "stadium": "Maracanã",
+      "capacity": 78838,
+      "founded": 1895,
+      "reputation": 4,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "national",
+        "midfield": "elite",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "PALM",
+      "name": "Palmeiras",
+      "nickname": "Verdão",
+      "country": "BRA",
+      "cityCode": "SAO",
+      "stadium": "Allianz Parque",
+      "capacity": 43713,
+      "founded": 1914,
+      "reputation": 4,
+      "homePrimary": "#177E45",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#177E45",
+      "seeds": {
+        "defence": "national",
+        "midfield": "elite",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "SAOPAU",
+      "name": "São Paulo FC",
+      "nickname": "Tricolor Paulista",
+      "country": "BRA",
+      "cityCode": "SAO",
+      "stadium": "Morumbi",
+      "capacity": 67428,
+      "founded": 1930,
+      "reputation": 4,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#A32638",
+      "awayPrimary": "#A32638",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "COR",
+      "name": "Corinthians",
+      "nickname": "Timão",
+      "country": "BRA",
+      "cityCode": "SAO",
+      "stadium": "Neo Química Arena",
+      "capacity": 49205,
+      "founded": 1910,
+      "reputation": 4,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "SANTOS",
+      "name": "Santos FC",
+      "nickname": "Peixe",
+      "country": "BRA",
+      "cityCode": "SAO",
+      "stadium": "Vila Belmiro",
+      "capacity": 16068,
+      "founded": 1912,
+      "reputation": 3,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "FLUM",
+      "name": "Fluminense",
+      "nickname": "Tricolor",
+      "country": "BRA",
+      "cityCode": "RIO",
+      "stadium": "Maracanã",
+      "capacity": 78838,
+      "founded": 1902,
+      "reputation": 3,
+      "homePrimary": "#7B0F1A",
+      "homeSecondary": "#177E45",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#7B0F1A",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "VASCO",
+      "name": "Vasco da Gama",
+      "nickname": "Cruzmaltino",
+      "country": "BRA",
+      "cityCode": "RIO",
+      "stadium": "São Januário",
+      "capacity": 24880,
+      "founded": 1898,
+      "reputation": 3,
+      "homePrimary": "#000000",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#000000",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "BOTAF",
+      "name": "Botafogo",
+      "nickname": "Fogão",
+      "country": "BRA",
+      "cityCode": "RIO",
+      "stadium": "Estádio Nilton Santos",
+      "capacity": 46931,
+      "founded": 1904,
+      "reputation": 3,
+      "homePrimary": "#000000",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#000000",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "GREMIO",
+      "name": "Grêmio",
+      "nickname": "Tricolor",
+      "country": "BRA",
+      "cityCode": "POA",
+      "stadium": "Arena do Grêmio",
+      "capacity": 55662,
+      "founded": 1903,
+      "reputation": 4,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "INTER2",
+      "name": "Internacional",
+      "nickname": "Colorado",
+      "country": "BRA",
+      "cityCode": "POA",
+      "stadium": "Beira-Rio",
+      "capacity": 50128,
+      "founded": 1909,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "ATLM",
+      "name": "Atlético Mineiro",
+      "nickname": "Galo",
+      "country": "BRA",
+      "cityCode": "BHE",
+      "stadium": "Arena MRV",
+      "capacity": 47465,
+      "founded": 1908,
+      "reputation": 4,
+      "homePrimary": "#000000",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#000000",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "CRUZ",
+      "name": "Cruzeiro",
+      "nickname": "Raposa",
+      "country": "BRA",
+      "cityCode": "BHE",
+      "stadium": "Mineirão",
+      "capacity": 61927,
+      "founded": 1921,
+      "reputation": 3,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "BAHIA",
+      "name": "EC Bahia",
+      "nickname": "Tricolor de Aço",
+      "country": "BRA",
+      "cityCode": "SAL3",
+      "stadium": "Arena Fonte Nova",
+      "capacity": 50025,
+      "founded": 1931,
+      "reputation": 3,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#A32638",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "CEARA",
+      "name": "Ceará SC",
+      "nickname": "Vovô",
+      "country": "BRA",
+      "cityCode": "FOR",
+      "stadium": "Arena Castelão",
+      "capacity": 63903,
+      "founded": 1914,
+      "reputation": 2,
+      "homePrimary": "#000000",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#000000",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "FORTAL",
+      "name": "Fortaleza EC",
+      "nickname": "Leão do Pici",
+      "country": "BRA",
+      "cityCode": "FOR",
+      "stadium": "Arena Castelão",
+      "capacity": 63903,
+      "founded": 1918,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#005EB8",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "ATPR",
+      "name": "Athletico Paranaense",
+      "nickname": "Furacão",
+      "country": "BRA",
+      "cityCode": "CUR",
+      "stadium": "Arena da Baixada",
+      "capacity": 42372,
+      "founded": 1924,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "CORIT",
+      "name": "Coritiba FC",
+      "nickname": "Coxa Branca",
+      "country": "BRA",
+      "cityCode": "CUR",
+      "stadium": "Couto Pereira",
+      "capacity": 40502,
+      "founded": 1909,
+      "reputation": 2,
+      "homePrimary": "#177E45",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#177E45",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "RIVER",
+      "name": "River Plate",
+      "nickname": "Los Millonarios",
+      "country": "ARG",
+      "cityCode": "BUE",
+      "stadium": "Monumental",
+      "capacity": 83214,
+      "founded": 1901,
+      "reputation": 4,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#A32638",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "national",
+        "midfield": "elite",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "BOCA",
+      "name": "Boca Juniors",
+      "nickname": "Xeneizes",
+      "country": "ARG",
+      "cityCode": "BUE",
+      "stadium": "La Bombonera",
+      "capacity": 54000,
+      "founded": 1905,
+      "reputation": 4,
+      "homePrimary": "#003DA5",
+      "homeSecondary": "#FFE600",
+      "awayPrimary": "#FFE600",
+      "awaySecondary": "#003DA5",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "INDEP",
+      "name": "Independiente",
+      "nickname": "El Rojo",
+      "country": "ARG",
+      "cityCode": "AVE",
+      "stadium": "Libertadores de América",
+      "capacity": 52364,
+      "founded": 1905,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "RACING",
+      "name": "Racing Club",
+      "nickname": "La Academia",
+      "country": "ARG",
+      "cityCode": "AVE",
+      "stadium": "Presidente Perón",
+      "capacity": 51389,
+      "founded": 1903,
+      "reputation": 3,
+      "homePrimary": "#5BC2E7",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#5BC2E7",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "SANLOR",
+      "name": "San Lorenzo",
+      "nickname": "Los Cuervos",
+      "country": "ARG",
+      "cityCode": "BUE",
+      "stadium": "Pedro Bidegain",
+      "capacity": 47964,
+      "founded": 1908,
+      "reputation": 3,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#A32638",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "VELEZ",
+      "name": "Vélez Sarsfield",
+      "nickname": "El Fortín",
+      "country": "ARG",
+      "cityCode": "BUE",
+      "stadium": "José Amalfitani",
+      "capacity": 49540,
+      "founded": 1910,
+      "reputation": 3,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#003DA5",
+      "awayPrimary": "#003DA5",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "NEWELL",
+      "name": "Newell's Old Boys",
+      "nickname": "La Lepra",
+      "country": "ARG",
+      "cityCode": "ROS",
+      "stadium": "Marcelo Bielsa",
+      "capacity": 39000,
+      "founded": 1903,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "ROSCEN",
+      "name": "Rosario Central",
+      "nickname": "Canalla",
+      "country": "ARG",
+      "cityCode": "ROS",
+      "stadium": "Gigante de Arroyito",
+      "capacity": 41657,
+      "founded": 1889,
+      "reputation": 3,
+      "homePrimary": "#FFE600",
+      "homeSecondary": "#005EB8",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "ESTLP",
+      "name": "Estudiantes de La Plata",
+      "nickname": "Pincharratas",
+      "country": "ARG",
+      "cityCode": "LPL",
+      "stadium": "Jorge Luis Hirschi",
+      "capacity": 30018,
+      "founded": 1905,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "PENAR",
+      "name": "CA Peñarol",
+      "nickname": "Carboneros",
+      "country": "URU",
+      "cityCode": "MTV",
+      "stadium": "Campeón del Siglo",
+      "capacity": 40000,
+      "founded": 1891,
+      "reputation": 3,
+      "homePrimary": "#FFE600",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FFE600",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "NACUR",
+      "name": "Club Nacional",
+      "nickname": "Bolsos",
+      "country": "URU",
+      "cityCode": "MTV",
+      "stadium": "Gran Parque Central",
+      "capacity": 34000,
+      "founded": 1899,
+      "reputation": 3,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#005EB8",
+      "awayPrimary": "#005EB8",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "MILLN",
+      "name": "Millonarios FC",
+      "nickname": "Embajadores",
+      "country": "COL",
+      "cityCode": "BOG",
+      "stadium": "El Campín",
+      "capacity": 36343,
+      "founded": 1946,
+      "reputation": 3,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "NACMED",
+      "name": "Atlético Nacional",
+      "nickname": "Verdolagas",
+      "country": "COL",
+      "cityCode": "MEDC",
+      "stadium": "Atanasio Girardot",
+      "capacity": 40043,
+      "founded": 1947,
+      "reputation": 3,
+      "homePrimary": "#177E45",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#177E45",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "AMERIC",
+      "name": "América de Cali",
+      "nickname": "Diablos Rojos",
+      "country": "COL",
+      "cityCode": "CAL",
+      "stadium": "Pascual Guerrero",
+      "capacity": 42000,
+      "founded": 1927,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "COLOC",
+      "name": "Colo-Colo",
+      "nickname": "Cacique",
+      "country": "CHI",
+      "cityCode": "STG",
+      "stadium": "Estadio Monumental",
+      "capacity": 47347,
+      "founded": 1925,
+      "reputation": 3,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "UNICHI",
+      "name": "Universidad de Chile",
+      "nickname": "La U",
+      "country": "CHI",
+      "cityCode": "STG",
+      "stadium": "Estadio Nacional",
+      "capacity": 48665,
+      "founded": 1927,
+      "reputation": 3,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#A32638",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "BARSEC",
+      "name": "Barcelona SC",
+      "nickname": "Toreros",
+      "country": "ECU",
+      "cityCode": "GYE",
+      "stadium": "Estadio Monumental",
+      "capacity": 59283,
+      "founded": 1925,
+      "reputation": 3,
+      "homePrimary": "#FFE600",
+      "homeSecondary": "#A32638",
+      "awayPrimary": "#A32638",
+      "awaySecondary": "#FFE600",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "LDQUI",
+      "name": "LDU Quito",
+      "nickname": "Albos",
+      "country": "ECU",
+      "cityCode": "QUI",
+      "stadium": "Rodrigo Paz Delgado",
+      "capacity": 41575,
+      "founded": 1930,
+      "reputation": 3,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#003DA5",
+      "awayPrimary": "#003DA5",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "OLPER",
+      "name": "Universitario",
+      "nickname": "Cremas",
+      "country": "PER",
+      "cityCode": "LMA",
+      "stadium": "Monumental de Ate",
+      "capacity": 80093,
+      "founded": 1924,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "ALIANL",
+      "name": "Alianza Lima",
+      "nickname": "Íntimos",
+      "country": "PER",
+      "cityCode": "LMA",
+      "stadium": "Alejandro Villanueva",
+      "capacity": 34950,
+      "founded": 1901,
+      "reputation": 3,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "OLIMP",
+      "name": "Club Olimpia",
+      "nickname": "Decano",
+      "country": "PAR",
+      "cityCode": "ASU",
+      "stadium": "Manuel Ferreira",
+      "capacity": 20000,
+      "founded": 1902,
+      "reputation": 3,
+      "homePrimary": "#000000",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#000000",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "CERPOR",
+      "name": "Cerro Porteño",
+      "nickname": "Ciclón",
+      "country": "PAR",
+      "cityCode": "ASU",
+      "stadium": "La Olla",
+      "capacity": 45000,
+      "founded": 1912,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#005EB8",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "LAFC",
+      "name": "Los Angeles FC",
+      "nickname": "LAFC",
+      "country": "USA",
+      "cityCode": "LAX",
+      "stadium": "BMO Stadium",
+      "capacity": 22000,
+      "founded": 2014,
+      "reputation": 3,
+      "homePrimary": "#000000",
+      "homeSecondary": "#C39E6D",
+      "awayPrimary": "#C39E6D",
+      "awaySecondary": "#000000",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "LAGAL",
+      "name": "LA Galaxy",
+      "nickname": "Galaxy",
+      "country": "USA",
+      "cityCode": "LAX",
+      "stadium": "Dignity Health Sports Park",
+      "capacity": 27000,
+      "founded": 1994,
+      "reputation": 3,
+      "homePrimary": "#003DA5",
+      "homeSecondary": "#FFE600",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#003DA5",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "INTMIA",
+      "name": "Inter Miami CF",
+      "nickname": "The Herons",
+      "country": "USA",
+      "cityCode": "MIA",
+      "stadium": "Chase Stadium",
+      "capacity": 21550,
+      "founded": 2018,
+      "reputation": 4,
+      "homePrimary": "#F7B5CD",
+      "homeSecondary": "#231F20",
+      "awayPrimary": "#231F20",
+      "awaySecondary": "#F7B5CD",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "national",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "SEATT",
+      "name": "Seattle Sounders FC",
+      "nickname": "Sounders",
+      "country": "USA",
+      "cityCode": "SEA",
+      "stadium": "Lumen Field",
+      "capacity": 37722,
+      "founded": 2007,
+      "reputation": 3,
+      "homePrimary": "#177E45",
+      "homeSecondary": "#005EB8",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#177E45",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "PORTLT",
+      "name": "Portland Timbers",
+      "nickname": "Timbers",
+      "country": "USA",
+      "cityCode": "POR2",
+      "stadium": "Providence Park",
+      "capacity": 25218,
+      "founded": 2009,
+      "reputation": 3,
+      "homePrimary": "#177E45",
+      "homeSecondary": "#FFE600",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#177E45",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "NYCFC",
+      "name": "New York City FC",
+      "nickname": "NYCFC",
+      "country": "USA",
+      "cityCode": "NYC",
+      "stadium": "Yankee Stadium",
+      "capacity": 28743,
+      "founded": 2013,
+      "reputation": 3,
+      "homePrimary": "#5BC2E7",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#5BC2E7",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "NYRB",
+      "name": "New York Red Bulls",
+      "nickname": "Red Bulls",
+      "country": "USA",
+      "cityCode": "NYC",
+      "stadium": "Red Bull Arena",
+      "capacity": 25000,
+      "founded": 1994,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#005EB8",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "ATLU",
+      "name": "Atlanta United FC",
+      "nickname": "Five Stripes",
+      "country": "USA",
+      "cityCode": "ATL",
+      "stadium": "Mercedes-Benz Stadium",
+      "capacity": 42500,
+      "founded": 2014,
+      "reputation": 3,
+      "homePrimary": "#80276C",
+      "homeSecondary": "#A6BBC8",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#80276C",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "PHIL",
+      "name": "Philadelphia Union",
+      "nickname": "Union",
+      "country": "USA",
+      "cityCode": "PHI2",
+      "stadium": "Subaru Park",
+      "capacity": 18500,
+      "founded": 2008,
+      "reputation": 3,
+      "homePrimary": "#003DA5",
+      "homeSecondary": "#FFE600",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#003DA5",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "DCU",
+      "name": "D.C. United",
+      "nickname": "Black-and-Red",
+      "country": "USA",
+      "cityCode": "WAS",
+      "stadium": "Audi Field",
+      "capacity": 20000,
+      "founded": 1995,
+      "reputation": 3,
+      "homePrimary": "#000000",
+      "homeSecondary": "#A32638",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#000000",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "COLR",
+      "name": "Colorado Rapids",
+      "nickname": "Rapids",
+      "country": "USA",
+      "cityCode": "DEN2",
+      "stadium": "Dick's Sporting Goods Park",
+      "capacity": 18061,
+      "founded": 1994,
+      "reputation": 2,
+      "homePrimary": "#5BC2E7",
+      "homeSecondary": "#A32638",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#5BC2E7",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "CHIFI",
+      "name": "Chicago Fire FC",
+      "nickname": "The Fire",
+      "country": "USA",
+      "cityCode": "CHI2",
+      "stadium": "Soldier Field",
+      "capacity": 61500,
+      "founded": 1997,
+      "reputation": 3,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#A32638",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "FCDAL",
+      "name": "FC Dallas",
+      "nickname": "Toros",
+      "country": "USA",
+      "cityCode": "DAL",
+      "stadium": "Toyota Stadium",
+      "capacity": 20500,
+      "founded": 1996,
+      "reputation": 2,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#005EB8",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "AMERIM",
+      "name": "Club América",
+      "nickname": "Águilas",
+      "country": "MEX",
+      "cityCode": "MEX",
+      "stadium": "Estadio Azteca",
+      "capacity": 87000,
+      "founded": 1916,
+      "reputation": 4,
+      "homePrimary": "#FFE600",
+      "homeSecondary": "#005EB8",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#FFE600",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "CHIVAS",
+      "name": "CD Guadalajara",
+      "nickname": "Chivas",
+      "country": "MEX",
+      "cityCode": "GDL",
+      "stadium": "Akron",
+      "capacity": 48071,
+      "founded": 1906,
+      "reputation": 4,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#005EB8",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "CRUZAZ",
+      "name": "Cruz Azul",
+      "nickname": "La Máquina",
+      "country": "MEX",
+      "cityCode": "MEX",
+      "stadium": "Estadio Ciudad de los Deportes",
+      "capacity": 33943,
+      "founded": 1927,
+      "reputation": 3,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#A32638",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "PUMAS",
+      "name": "Pumas UNAM",
+      "nickname": "Universitarios",
+      "country": "MEX",
+      "cityCode": "MEX",
+      "stadium": "Estadio Olímpico Universitario",
+      "capacity": 58493,
+      "founded": 1954,
+      "reputation": 3,
+      "homePrimary": "#FFE600",
+      "homeSecondary": "#005EB8",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#FFE600",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "TIGRES",
+      "name": "Tigres UANL",
+      "nickname": "Felinos",
+      "country": "MEX",
+      "cityCode": "MTY",
+      "stadium": "Estadio Universitario",
+      "capacity": 42000,
+      "founded": 1960,
+      "reputation": 4,
+      "homePrimary": "#FFE600",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FFE600",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "MTYMEX",
+      "name": "CF Monterrey",
+      "nickname": "Rayados",
+      "country": "MEX",
+      "cityCode": "MTY",
+      "stadium": "BBVA Stadium",
+      "capacity": 51348,
+      "founded": 1945,
+      "reputation": 4,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "PUEBLA",
+      "name": "Club Puebla",
+      "nickname": "Camoteros",
+      "country": "MEX",
+      "cityCode": "PUE",
+      "stadium": "Cuauhtémoc",
+      "capacity": 42648,
+      "founded": 1944,
+      "reputation": 2,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "TORFC",
+      "name": "Toronto FC",
+      "nickname": "The Reds",
+      "country": "CAN",
+      "cityCode": "TOR",
+      "stadium": "BMO Field",
+      "capacity": 30000,
+      "founded": 2005,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#231F20",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "VANWFC",
+      "name": "Vancouver Whitecaps",
+      "nickname": "Caps",
+      "country": "CAN",
+      "cityCode": "VAN2",
+      "stadium": "BC Place",
+      "capacity": 22120,
+      "founded": 2009,
+      "reputation": 3,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "CFMTL",
+      "name": "CF Montréal",
+      "nickname": "Le Club",
+      "country": "CAN",
+      "cityCode": "MTL",
+      "stadium": "Saputo Stadium",
+      "capacity": 19619,
+      "founded": 2010,
+      "reputation": 2,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "URAWA",
+      "name": "Urawa Red Diamonds",
+      "nickname": "Reds",
+      "country": "JPN",
+      "cityCode": "URA",
+      "stadium": "Saitama Stadium 2002",
+      "capacity": 63700,
+      "founded": 1950,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "KASHI",
+      "name": "Kashima Antlers",
+      "nickname": "Antlers",
+      "country": "JPN",
+      "cityCode": "KAS",
+      "stadium": "Kashima Soccer Stadium",
+      "capacity": 40728,
+      "founded": 1947,
+      "reputation": 3,
+      "homePrimary": "#FF8200",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#FF8200",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "YOKMA",
+      "name": "Yokohama F. Marinos",
+      "nickname": "F. Marinos",
+      "country": "JPN",
+      "cityCode": "YOK",
+      "stadium": "Nissan Stadium",
+      "capacity": 72327,
+      "founded": 1972,
+      "reputation": 3,
+      "homePrimary": "#003DA5",
+      "homeSecondary": "#A32638",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#003DA5",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "GAMBA",
+      "name": "Gamba Osaka",
+      "nickname": "Gamba",
+      "country": "JPN",
+      "cityCode": "GAM",
+      "stadium": "Panasonic Stadium Suita",
+      "capacity": 40000,
+      "founded": 1980,
+      "reputation": 3,
+      "homePrimary": "#003DA5",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#003DA5",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "CEREZ",
+      "name": "Cerezo Osaka",
+      "nickname": "Cerezo",
+      "country": "JPN",
+      "cityCode": "OSA",
+      "stadium": "Yodoko Sakura Stadium",
+      "capacity": 24481,
+      "founded": 1957,
+      "reputation": 3,
+      "homePrimary": "#FF8DC5",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FF8DC5",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "FCTKY",
+      "name": "FC Tokyo",
+      "nickname": "Aoaka",
+      "country": "JPN",
+      "cityCode": "TOK",
+      "stadium": "Ajinomoto Stadium",
+      "capacity": 49970,
+      "founded": 1935,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#003DA5",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "FRONT",
+      "name": "Kawasaki Frontale",
+      "nickname": "Frontale",
+      "country": "JPN",
+      "cityCode": "KAW",
+      "stadium": "Todoroki Stadium",
+      "capacity": 26827,
+      "founded": 1955,
+      "reputation": 3,
+      "homePrimary": "#003DA5",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#003DA5",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "NAGRG",
+      "name": "Nagoya Grampus",
+      "nickname": "Grampus",
+      "country": "JPN",
+      "cityCode": "NAG",
+      "stadium": "Toyota Stadium",
+      "capacity": 45000,
+      "founded": 1939,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "VVKOBE",
+      "name": "Vissel Kobe",
+      "nickname": "Vissel",
+      "country": "JPN",
+      "cityCode": "KOB",
+      "stadium": "Noevir Stadium Kobe",
+      "capacity": 29694,
+      "founded": 1966,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "SANFR",
+      "name": "Sanfrecce Hiroshima",
+      "nickname": "Sanfrecce",
+      "country": "JPN",
+      "cityCode": "HIR",
+      "stadium": "Edion Peace Wing Hiroshima",
+      "capacity": 28520,
+      "founded": 1938,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#5BC2E7",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "FCSEL",
+      "name": "FC Seoul",
+      "nickname": "Royal Reds",
+      "country": "KOR",
+      "cityCode": "SEO",
+      "stadium": "Seoul World Cup Stadium",
+      "capacity": 66704,
+      "founded": 1983,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "JEONB",
+      "name": "Jeonbuk Hyundai Motors",
+      "nickname": "Hyundai Motors",
+      "country": "KOR",
+      "cityCode": "JEO",
+      "stadium": "Jeonju World Cup Stadium",
+      "capacity": 42477,
+      "founded": 1994,
+      "reputation": 3,
+      "homePrimary": "#177E45",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#177E45",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "ULSAN",
+      "name": "Ulsan HD FC",
+      "nickname": "Horangi",
+      "country": "KOR",
+      "cityCode": "ULS",
+      "stadium": "Ulsan Munsu Football Stadium",
+      "capacity": 43550,
+      "founded": 1983,
+      "reputation": 3,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "POHANG",
+      "name": "Pohang Steelers",
+      "nickname": "Steelers",
+      "country": "KOR",
+      "cityCode": "BUS",
+      "stadium": "Pohang Steel Yard",
+      "capacity": 17443,
+      "founded": 1973,
+      "reputation": 3,
+      "homePrimary": "#000000",
+      "homeSecondary": "#A32638",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#000000",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "SUWBLU",
+      "name": "Suwon Samsung Bluewings",
+      "nickname": "Bluewings",
+      "country": "KOR",
+      "cityCode": "SUW",
+      "stadium": "Suwon World Cup Stadium",
+      "capacity": 43959,
+      "founded": 1995,
+      "reputation": 3,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "BJGUO",
+      "name": "Beijing Guoan",
+      "nickname": "Yu Lin Jun",
+      "country": "CHN",
+      "cityCode": "BEI",
+      "stadium": "Workers' Stadium",
+      "capacity": 68000,
+      "founded": 1992,
+      "reputation": 3,
+      "homePrimary": "#177E45",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#177E45",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "national",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "SHGSIP",
+      "name": "Shanghai Port",
+      "nickname": "Port",
+      "country": "CHN",
+      "cityCode": "SHA",
+      "stadium": "Shanghai Stadium",
+      "capacity": 56842,
+      "founded": 2005,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "SHASHE",
+      "name": "Shanghai Shenhua",
+      "nickname": "Lan Mo",
+      "country": "CHN",
+      "cityCode": "SHA",
+      "stadium": "Hongkou Stadium",
+      "capacity": 33060,
+      "founded": 1993,
+      "reputation": 3,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "GZ",
+      "name": "Guangzhou FC",
+      "nickname": "Hua Nan Hu",
+      "country": "CHN",
+      "cityCode": "GUA",
+      "stadium": "Tianhe Stadium",
+      "capacity": 58500,
+      "founded": 1954,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFE600",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "SHANDG",
+      "name": "Shandong Taishan",
+      "nickname": "Lu Neng",
+      "country": "CHN",
+      "cityCode": "BEI",
+      "stadium": "Jinan Olympic Sports Center",
+      "capacity": 56808,
+      "founded": 1956,
+      "reputation": 3,
+      "homePrimary": "#FF8200",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#FF8200",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "PERSEP",
+      "name": "Persepolis FC",
+      "nickname": "Sorkhpooshan",
+      "country": "IRN",
+      "cityCode": "TEH",
+      "stadium": "Azadi Stadium",
+      "capacity": 78116,
+      "founded": 1963,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "ESTQL",
+      "name": "Esteghlal FC",
+      "nickname": "Taajdaaraan",
+      "country": "IRN",
+      "cityCode": "TEH",
+      "stadium": "Azadi Stadium",
+      "capacity": 78116,
+      "founded": 1945,
+      "reputation": 3,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "SEPRO",
+      "name": "Sepahan SC",
+      "nickname": "Talaaipooshan",
+      "country": "IRN",
+      "cityCode": "ISF",
+      "stadium": "Naghsh-e-Jahan Stadium",
+      "capacity": 75000,
+      "founded": 1953,
+      "reputation": 3,
+      "homePrimary": "#FFE600",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#FFE600",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "ALHILL",
+      "name": "Al-Hilal",
+      "nickname": "Al-Zaeem",
+      "country": "KSA",
+      "cityCode": "RIY",
+      "stadium": "Kingdom Arena",
+      "capacity": 27000,
+      "founded": 1957,
+      "reputation": 4,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "national",
+        "midfield": "elite",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "ALNASR",
+      "name": "Al-Nassr",
+      "nickname": "Al-Alami",
+      "country": "KSA",
+      "cityCode": "RIY",
+      "stadium": "Al-Awwal Park",
+      "capacity": 25000,
+      "founded": 1955,
+      "reputation": 4,
+      "homePrimary": "#FFE600",
+      "homeSecondary": "#005EB8",
+      "awayPrimary": "#005EB8",
+      "awaySecondary": "#FFE600",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "ALITTH",
+      "name": "Al-Ittihad",
+      "nickname": "Al-Ameed",
+      "country": "KSA",
+      "cityCode": "JED",
+      "stadium": "King Abdullah Sports City",
+      "capacity": 62345,
+      "founded": 1927,
+      "reputation": 4,
+      "homePrimary": "#FFE600",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#FFE600",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "elite"
+      }
+    },
+    {
+      "code": "ALAHL",
+      "name": "Al-Ahli (KSA)",
+      "nickname": "Al-Malaki",
+      "country": "KSA",
+      "cityCode": "JED",
+      "stadium": "King Abdullah Sports City",
+      "capacity": 62345,
+      "founded": 1937,
+      "reputation": 3,
+      "homePrimary": "#177E45",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#177E45",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "ALSHB",
+      "name": "Al-Shabab",
+      "nickname": "Al-Leeth",
+      "country": "KSA",
+      "cityCode": "RIY",
+      "stadium": "Al-Shabab Club Stadium",
+      "capacity": 15000,
+      "founded": 1947,
+      "reputation": 3,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "ALSAD",
+      "name": "Al-Sadd",
+      "nickname": "Al-Zaeem",
+      "country": "QAT",
+      "cityCode": "DOH",
+      "stadium": "Jassim bin Hamad",
+      "capacity": 18000,
+      "founded": 1969,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "ALDU",
+      "name": "Al-Duhail",
+      "nickname": "The Red Knights",
+      "country": "QAT",
+      "cityCode": "DOH",
+      "stadium": "Abdullah bin Khalifa",
+      "capacity": 12000,
+      "founded": 2009,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "ALAIN",
+      "name": "Al-Ain FC",
+      "nickname": "The Boss",
+      "country": "UAE",
+      "cityCode": "ABU",
+      "stadium": "Hazza bin Zayed",
+      "capacity": 25053,
+      "founded": 1968,
+      "reputation": 3,
+      "homePrimary": "#5B0F8C",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#5B0F8C",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "ALJZ",
+      "name": "Al-Jazira",
+      "nickname": "Pride of Abu Dhabi",
+      "country": "UAE",
+      "cityCode": "ABU",
+      "stadium": "Mohammed Bin Zayed",
+      "capacity": 42056,
+      "founded": 1974,
+      "reputation": 3,
+      "homePrimary": "#FF8200",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#FF8200",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "AHLY",
+      "name": "Al Ahly SC",
+      "nickname": "Red Devils",
+      "country": "EGY",
+      "cityCode": "CAI",
+      "stadium": "Cairo International Stadium",
+      "capacity": 75000,
+      "founded": 1907,
+      "reputation": 4,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "national",
+        "midfield": "elite",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "ZAMAL",
+      "name": "Zamalek SC",
+      "nickname": "White Knights",
+      "country": "EGY",
+      "cityCode": "CAI",
+      "stadium": "Cairo International Stadium",
+      "capacity": 75000,
+      "founded": 1911,
+      "reputation": 4,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#A32638",
+      "awayPrimary": "#A32638",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "WYDAD",
+      "name": "Wydad AC",
+      "nickname": "Les Rouges",
+      "country": "MAR",
+      "cityCode": "CAS",
+      "stadium": "Stade Mohammed V",
+      "capacity": 67000,
+      "founded": 1937,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "RAJA",
+      "name": "Raja CA",
+      "nickname": "Aigles Verts",
+      "country": "MAR",
+      "cityCode": "CAS",
+      "stadium": "Stade Mohammed V",
+      "capacity": 67000,
+      "founded": 1949,
+      "reputation": 3,
+      "homePrimary": "#177E45",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#177E45",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "ESPER",
+      "name": "Espérance Tunis",
+      "nickname": "Sang et Or",
+      "country": "TUN",
+      "cityCode": "TUN",
+      "stadium": "Hammadi Agrebi Stadium",
+      "capacity": 60000,
+      "founded": 1919,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFE600",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "national",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "AFRTUN",
+      "name": "Club Africain",
+      "nickname": "Aigles Rouges",
+      "country": "TUN",
+      "cityCode": "TUN",
+      "stadium": "Hammadi Agrebi Stadium",
+      "capacity": 60000,
+      "founded": 1920,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "USMA",
+      "name": "USM Alger",
+      "nickname": "Soustara",
+      "country": "ALG",
+      "cityCode": "ALG",
+      "stadium": "Stade Omar Hamadi",
+      "capacity": 15000,
+      "founded": 1937,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "MCAALG",
+      "name": "MC Alger",
+      "nickname": "Doyen",
+      "country": "ALG",
+      "cityCode": "ALG",
+      "stadium": "Stade du 5 Juillet 1962",
+      "capacity": 64000,
+      "founded": 1921,
+      "reputation": 3,
+      "homePrimary": "#177E45",
+      "homeSecondary": "#A32638",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#177E45",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "MAMELO",
+      "name": "Mamelodi Sundowns",
+      "nickname": "Brazilians",
+      "country": "RSA",
+      "cityCode": "PRE",
+      "stadium": "Loftus Versfeld",
+      "capacity": 51762,
+      "founded": 1970,
+      "reputation": 3,
+      "homePrimary": "#FFE600",
+      "homeSecondary": "#005EB8",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#FFE600",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "KAIZER",
+      "name": "Kaizer Chiefs",
+      "nickname": "Amakhosi",
+      "country": "RSA",
+      "cityCode": "JNB",
+      "stadium": "FNB Stadium",
+      "capacity": 94736,
+      "founded": 1970,
+      "reputation": 3,
+      "homePrimary": "#FFE600",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FFE600",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "ORLAND",
+      "name": "Orlando Pirates",
+      "nickname": "Buccaneers",
+      "country": "RSA",
+      "cityCode": "JNB",
+      "stadium": "Orlando Stadium",
+      "capacity": 40000,
+      "founded": 1937,
+      "reputation": 3,
+      "homePrimary": "#000000",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#000000",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "TPMAZ",
+      "name": "TP Mazembe",
+      "nickname": "Les Corbeaux",
+      "country": "COD",
+      "cityCode": "KIN",
+      "stadium": "Stade TP Mazembe",
+      "capacity": 35000,
+      "founded": 1939,
+      "reputation": 3,
+      "homePrimary": "#000000",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#000000",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "ESETIF",
+      "name": "ES Sétif",
+      "nickname": "Aigles Noirs",
+      "country": "ALG",
+      "cityCode": "ALG",
+      "stadium": "Stade 8 Mai 1945",
+      "capacity": 50000,
+      "founded": 1958,
+      "reputation": 3,
+      "homePrimary": "#000000",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#000000",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "HANTL",
+      "name": "Hà Nội FC",
+      "nickname": "Hà Nội FC",
+      "country": "VIE",
+      "cityCode": "HAN",
+      "stadium": "Hàng Đẫy",
+      "capacity": 22500,
+      "founded": 2006,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFE600",
+      "awayPrimary": "#FFE600",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "HAGL",
+      "name": "Hoàng Anh Gia Lai",
+      "nickname": "HAGL",
+      "country": "VIE",
+      "cityCode": "DNG",
+      "stadium": "Pleiku Stadium",
+      "capacity": 12000,
+      "founded": 2001,
+      "reputation": 3,
+      "homePrimary": "#FFFFFF",
+      "homeSecondary": "#003DA5",
+      "awayPrimary": "#003DA5",
+      "awaySecondary": "#FFFFFF",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "professional",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "VTL",
+      "name": "Viettel FC",
+      "nickname": "Soldiers",
+      "country": "VIE",
+      "cityCode": "HAN",
+      "stadium": "Hàng Đẫy",
+      "capacity": 22500,
+      "founded": 2009,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFE600",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "professional",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "BBINH",
+      "name": "Becamex Bình Dương",
+      "nickname": "Becamex",
+      "country": "VIE",
+      "cityCode": "HCM",
+      "stadium": "Gò Đậu Stadium",
+      "capacity": 18250,
+      "founded": 1976,
+      "reputation": 3,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "SLNGAI",
+      "name": "Sông Lam Nghệ An",
+      "nickname": "SLNA",
+      "country": "VIE",
+      "cityCode": "HUE",
+      "stadium": "Vinh Stadium",
+      "capacity": 18000,
+      "founded": 1979,
+      "reputation": 2,
+      "homePrimary": "#FFE600",
+      "homeSecondary": "#A32638",
+      "awayPrimary": "#A32638",
+      "awaySecondary": "#FFE600",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "NDFC",
+      "name": "Nam Định FC",
+      "nickname": "Nam Định",
+      "country": "VIE",
+      "cityCode": "HAN",
+      "stadium": "Thiên Trường Stadium",
+      "capacity": 30000,
+      "founded": 1965,
+      "reputation": 2,
+      "homePrimary": "#FFE600",
+      "homeSecondary": "#177E45",
+      "awayPrimary": "#177E45",
+      "awaySecondary": "#FFE600",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "BURIRM",
+      "name": "Buriram United",
+      "nickname": "Thunder Castle",
+      "country": "THA",
+      "cityCode": "BUR3",
+      "stadium": "Chang Arena",
+      "capacity": 32600,
+      "founded": 1970,
+      "reputation": 3,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FFE600",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "BGPATH",
+      "name": "BG Pathum United",
+      "nickname": "Rabbits",
+      "country": "THA",
+      "cityCode": "BNK",
+      "stadium": "BG Stadium",
+      "capacity": 15114,
+      "founded": 2006,
+      "reputation": 3,
+      "homePrimary": "#177E45",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#177E45",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "PORTTH",
+      "name": "Port FC",
+      "nickname": "Khlong Toei Army",
+      "country": "THA",
+      "cityCode": "BNK",
+      "stadium": "PAT Stadium",
+      "capacity": 8000,
+      "founded": 1967,
+      "reputation": 3,
+      "homePrimary": "#FF8200",
+      "homeSecondary": "#005EB8",
+      "awayPrimary": "#005EB8",
+      "awaySecondary": "#FF8200",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "MTUTD",
+      "name": "Muangthong United",
+      "nickname": "Kilen Tao",
+      "country": "THA",
+      "cityCode": "BNK",
+      "stadium": "SCG Stadium",
+      "capacity": 15000,
+      "founded": 1989,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "PERSIB",
+      "name": "Persib Bandung",
+      "nickname": "Maung Bandung",
+      "country": "INA",
+      "cityCode": "BAN2",
+      "stadium": "Gelora Bandung Lautan Api",
+      "capacity": 38000,
+      "founded": 1933,
+      "reputation": 3,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "semipro",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "PERSIJ",
+      "name": "Persija Jakarta",
+      "nickname": "Macan Kemayoran",
+      "country": "INA",
+      "cityCode": "JKT",
+      "stadium": "Jakarta International Stadium",
+      "capacity": 82000,
+      "founded": 1928,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FF8200",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "professional"
+      }
+    },
+    {
+      "code": "BALIU",
+      "name": "Bali United",
+      "nickname": "Serdadu Tridatu",
+      "country": "INA",
+      "cityCode": "JKT",
+      "stadium": "Kapten I Wayan Dipta",
+      "capacity": 25000,
+      "founded": 1989,
+      "reputation": 2,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "AREMA",
+      "name": "Arema FC",
+      "nickname": "Singo Edan",
+      "country": "INA",
+      "cityCode": "SUR2",
+      "stadium": "Kanjuruhan Stadium",
+      "capacity": 42000,
+      "founded": 1987,
+      "reputation": 2,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#A32638",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "PSMS",
+      "name": "PSM Makassar",
+      "nickname": "Pasukan Ramang",
+      "country": "INA",
+      "cityCode": "MAK",
+      "stadium": "Batakan Stadium",
+      "capacity": 40000,
+      "founded": 1915,
+      "reputation": 2,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "JDT",
+      "name": "Johor Darul Ta'zim",
+      "nickname": "Southern Tigers",
+      "country": "MAS",
+      "cityCode": "JBR",
+      "stadium": "Sultan Ibrahim Stadium",
+      "capacity": 40000,
+      "founded": 1972,
+      "reputation": 4,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FF8200",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "professional",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "SELANG",
+      "name": "Selangor FC",
+      "nickname": "Red Giants",
+      "country": "MAS",
+      "cityCode": "KLP",
+      "stadium": "Petaling Jaya Stadium",
+      "capacity": 25000,
+      "founded": 1936,
+      "reputation": 3,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFE600",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "KEDAH",
+      "name": "Kedah Darul Aman FC",
+      "nickname": "Red Eagles",
+      "country": "MAS",
+      "cityCode": "KLP",
+      "stadium": "Darul Aman Stadium",
+      "capacity": 32387,
+      "founded": 1924,
+      "reputation": 2,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#177E45",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "PENANG",
+      "name": "Penang FC",
+      "nickname": "Panthers",
+      "country": "MAS",
+      "cityCode": "PEN",
+      "stadium": "City Stadium",
+      "capacity": 40000,
+      "founded": 1921,
+      "reputation": 2,
+      "homePrimary": "#FFE600",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FFE600",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "KAYA",
+      "name": "Kaya FC-Iloilo",
+      "nickname": "Sapphire Carabaos",
+      "country": "PHI",
+      "cityCode": "MNL",
+      "stadium": "Iloilo Sports Complex",
+      "capacity": 7500,
+      "founded": 1996,
+      "reputation": 2,
+      "homePrimary": "#0033A0",
+      "homeSecondary": "#FFE600",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#0033A0",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "UPCEBU",
+      "name": "United City",
+      "nickname": "UCFC",
+      "country": "PHI",
+      "cityCode": "MNL",
+      "stadium": "PFF National Training Center",
+      "capacity": 2500,
+      "founded": 1979,
+      "reputation": 2,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "BGTAM",
+      "name": "Tampines Rovers",
+      "nickname": "Stags",
+      "country": "SGP",
+      "cityCode": "SIN",
+      "stadium": "Our Tampines Hub",
+      "capacity": 5000,
+      "founded": 1945,
+      "reputation": 2,
+      "homePrimary": "#FFE600",
+      "homeSecondary": "#000000",
+      "awayPrimary": "#000000",
+      "awaySecondary": "#FFE600",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "LIONS",
+      "name": "Lion City Sailors",
+      "nickname": "Sailors",
+      "country": "SGP",
+      "cityCode": "SIN",
+      "stadium": "Jalan Besar Stadium",
+      "capacity": 6000,
+      "founded": 2020,
+      "reputation": 2,
+      "homePrimary": "#005EB8",
+      "homeSecondary": "#FFE600",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#005EB8",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "professional",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "YBKL",
+      "name": "Yangon United",
+      "nickname": "Yangon",
+      "country": "MYA",
+      "cityCode": "YGN",
+      "stadium": "Thuwunna Stadium",
+      "capacity": 32000,
+      "founded": 2009,
+      "reputation": 2,
+      "homePrimary": "#A32638",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#A32638",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "BOEUNG",
+      "name": "Boeung Ket Angkor",
+      "nickname": "Cement",
+      "country": "CAM",
+      "cityCode": "PNH",
+      "stadium": "Old Olympic Stadium",
+      "capacity": 8000,
+      "founded": 2007,
+      "reputation": 2,
+      "homePrimary": "#000080",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#000080",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "ALSYDFC",
+      "name": "Sydney FC",
+      "nickname": "The Sky Blues",
+      "country": "AUS",
+      "cityCode": "SYD",
+      "stadium": "Allianz Stadium",
+      "capacity": 42500,
+      "founded": 2004,
+      "reputation": 3,
+      "homePrimary": "#5BC2E7",
+      "homeSecondary": "#003DA5",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#5BC2E7",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "MELVIC",
+      "name": "Melbourne Victory",
+      "nickname": "Big V",
+      "country": "AUS",
+      "cityCode": "MEL",
+      "stadium": "AAMI Park",
+      "capacity": 30050,
+      "founded": 2004,
+      "reputation": 3,
+      "homePrimary": "#003DA5",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#003DA5",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "MELCFC",
+      "name": "Melbourne City",
+      "nickname": "City",
+      "country": "AUS",
+      "cityCode": "MEL",
+      "stadium": "AAMI Park",
+      "capacity": 30050,
+      "founded": 2009,
+      "reputation": 3,
+      "homePrimary": "#5BC2E7",
+      "homeSecondary": "#003DA5",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#5BC2E7",
+      "seeds": {
+        "defence": "national",
+        "midfield": "national",
+        "attack": "national"
+      }
+    },
+    {
+      "code": "AKLFC",
+      "name": "Auckland FC",
+      "nickname": "The Black Knights",
+      "country": "NZL",
+      "cityCode": "AKL",
+      "stadium": "Go Media Stadium",
+      "capacity": 25000,
+      "founded": 2023,
+      "reputation": 2,
+      "homePrimary": "#000000",
+      "homeSecondary": "#FFE600",
+      "awayPrimary": "#FFE600",
+      "awaySecondary": "#000000",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    },
+    {
+      "code": "AUCKLD",
+      "name": "Auckland City FC",
+      "nickname": "The Navy Blues",
+      "country": "NZL",
+      "cityCode": "AKL",
+      "stadium": "Kiwitea Street",
+      "capacity": 3500,
+      "founded": 2004,
+      "reputation": 2,
+      "homePrimary": "#003DA5",
+      "homeSecondary": "#FFFFFF",
+      "awayPrimary": "#FFFFFF",
+      "awaySecondary": "#003DA5",
+      "seeds": {
+        "defence": "semipro",
+        "midfield": "semipro",
+        "attack": "semipro"
+      }
+    }
+  ]
+}

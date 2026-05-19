@@ -251,6 +251,19 @@
                 return null;
             }
 
+            // Remove a player's visual completely. Used when subs / formation
+            // changes shuffle who occupies a slot — the old container is
+            // destroyed and the caller (re-)calls renderPlayer to draw the
+            // new occupant with their number, name, and kit colour.
+            destroyPlayer(playerId) {
+                const v = this.playerVisuals[playerId];
+                if (!v) return;
+                this._enqueue(() => {
+                    try { if (v.element && v.element.destroy) v.element.destroy(); } catch (e) {}
+                });
+                delete this.playerVisuals[playerId];
+            }
+
             // Live-update a player's rating badge (called from updateStats every
             // few ticks). Pass rating = 0 to hide the badge.
             updateRating(playerId, rating) {
@@ -903,13 +916,20 @@
             // forwards L→R). When a player is placed in a slot, their `position` is set to the
             // slot's expected position — `naturalPosition` is preserved. ZoneStrength.positionMult
             // then applies the out-of-position penalty automatically.
+            // Slot 0 = GK, then defenders L→R, then mids L→R, then forwards L→R.
+            // The middle slot of each row corresponds to the central/advanced
+            // coord in the matching layout in renderFormationPitch — so the
+            // position label here matches the slot's visual role on the pitch.
+            // CAM ↔ CM ordering for 352/451/532 was swapped vs. an earlier
+            // pass so the advanced central slot is genuinely a CAM, not a CM
+            // pushed forward by chance.
             static SLOT_POSITIONS = {
                 '442': ['GK', 'LB', 'CB', 'CB', 'RB', 'LM', 'CM', 'CM', 'RM', 'ST', 'ST'],
                 '433': ['GK', 'LB', 'CB', 'CB', 'RB', 'CDM', 'CM', 'CM', 'LW', 'ST', 'RW'],
-                '451': ['GK', 'LB', 'CB', 'CB', 'RB', 'LM', 'CDM', 'CM', 'CAM', 'RM', 'ST'],
-                '532': ['GK', 'LWB', 'CB', 'CB', 'CB', 'RWB', 'CDM', 'CM', 'CAM', 'ST', 'ST'],
+                '451': ['GK', 'LB', 'CB', 'CB', 'RB', 'LM', 'CDM', 'CAM', 'CM', 'RM', 'ST'],
+                '532': ['GK', 'LWB', 'CB', 'CB', 'CB', 'RWB', 'CDM', 'CAM', 'CM', 'ST', 'ST'],
                 '541': ['GK', 'LWB', 'CB', 'CB', 'CB', 'RWB', 'LM', 'CM', 'CM', 'RM', 'ST'],
-                '352': ['GK', 'CB', 'CB', 'CB', 'LWB', 'CDM', 'CM', 'CAM', 'RWB', 'ST', 'ST'],
+                '352': ['GK', 'CB', 'CB', 'CB', 'LWB', 'CDM', 'CAM', 'CM', 'RWB', 'ST', 'ST'],
                 '343': ['GK', 'CB', 'CB', 'CB', 'LM', 'CDM', 'CM', 'RM', 'LW', 'ST', 'RW'],
             };
 
@@ -1282,7 +1302,7 @@
                 // Roll height first so generateAttributes can bias `heading` by
                 // it (tall players head better — see Team.generateAttributes).
                 const height = Team.randomHeight(position);
-                const attributes = Team.generateAttributes(position, idx, opts.qualityShift || 0, { height });
+                const attributes = Team.generateAttributes(position, idx, opts.qualityShift || 0, { height, isGenius: !!opts.isGenius });
                 const moraleTier = Team.randomMorale();
 
                 return {
@@ -1346,6 +1366,85 @@
                 return Math.max(-18, Math.min(25, s));
             }
 
+            // ─── Seed-based quality model ────────────────────────────────
+            // Six-level competency scale shared with data/clubs.json. Each
+            // level maps to a median quality shift (centre of the gaussian
+            // sample) and a standard deviation. `elite` sits between
+            // national and worldclass — continental contenders, top of
+            // mid-tier leagues. Each seed's median sits just BELOW the
+            // tier-name's threshold so the seed name represents the squad's
+            // top end: the starters reach the seed's tier, the depth sits
+            // below it.
+            static SEED_QUALITY = {
+                amateur:      { median: -28, std: 4 },
+                semipro:      { median: -16, std: 4 },
+                professional: { median:  -4, std: 5 },
+                national:     { median:   4, std: 5 },
+                elite:        { median:   8, std: 4 },
+                worldclass:   { median:  12, std: 4 },
+            };
+
+            // Boundaries used by UI/analysis code to translate a quality
+            // shift back into a named tier.
+            static TIER_THRESHOLDS = [
+                { tier: 'worldclass',   min:  18 },
+                { tier: 'elite',        min:  10 },
+                { tier: 'national',     min:   3 },
+                { tier: 'professional', min: -10 },
+                { tier: 'semipro',      min: -22 },
+                { tier: 'amateur',      min: -99 },
+            ];
+            static tierFor(shift) {
+                for (const t of Team.TIER_THRESHOLDS) if (shift >= t.min) return t.tier;
+                return 'amateur';
+            }
+
+            // FIFA Men's World Ranking → default seed level for a country
+            // whose clubs aren't individually tracked in data/clubs.json.
+            // The bands intentionally overlap with the typical reputation
+            // tiers so the average player from a top-30 nation feels close
+            // to "elite" tier, mid-tier nations feel "professional", etc.
+            static fifaRankToSeed(rank) {
+                if (rank == null)  return 'professional';
+                if (rank <=   8)   return 'worldclass';   // FRA, ESP, ARG, ENG (very top)
+                if (rank <=  20)   return 'elite';        // GER, BEL, NED, POR, MAR
+                if (rank <=  45)   return 'national';     // USA, JPN, NGA, AUS…
+                if (rank <=  90)   return 'professional'; // SAU, KOR, NOR, EGY…
+                if (rank <= 140)   return 'semipro';      // THA, VIE, MAS…
+                return 'semipro';
+            }
+
+            // SEA nation FIFA-ranking lookup (current rank window). Used so
+            // SEA clubs in the game pick up correctly-tiered seeds without
+            // touching the data/fifa-rankings.json file at runtime.
+            static FIFA_RANKS_SEA = {
+                'VN': 108, 'TH': 96,  'ID': 122, 'MY': 121, 'PH': 136,
+                'SG': 148, 'MM': 162, 'KH': 180, 'LA': 188, 'BN': 191,
+                'TL': 195,
+            };
+
+            // Map a position to which seed bucket should drive its quality.
+            // GKs are scored with the defence seed (a back-line spine moves
+            // together). Wing-backs lean defensive; CAM is on the midfield/
+            // attack boundary but treated as midfield.
+            static positionSeedKey(position) {
+                if (['GK','CB','LB','RB','CDM','LWB','RWB'].includes(position)) return 'defence';
+                if (['CM','CAM','LM','RM'].includes(position))                  return 'midfield';
+                return 'attack';      // LW, RW, ST, CF
+            }
+
+            // Resolve the {defence, midfield, attack} seed map for a club.
+            // - explicit `clubSeeds` from clubs.json wins
+            // - else derive from FIFA rank of the nation
+            static seedsForClub(nationCode, clubSeeds) {
+                if (clubSeeds && clubSeeds.defence && clubSeeds.midfield && clubSeeds.attack) {
+                    return clubSeeds;
+                }
+                const rank = Team.FIFA_RANKS_SEA[nationCode] || null;
+                const base = Team.fifaRankToSeed(rank);
+                return { defence: base, midfield: base, attack: base };
+            }
+
             // Builds a full 20–25-player roster. First 2 are always GKs (so the
             // squad has a starter + backup); the rest are randomised outfield
             // positions. If `opts.isYouTeam` is true, slot 6 is overwritten with
@@ -1378,19 +1477,26 @@
             static createRoster(jerseyColor, opts = {}) {
                 const count = opts.count != null ? opts.count : (20 + Math.floor(Math.random() * 6));
                 const home  = opts.homeNation || null;
-                // If the chosen home nation doesn't have name lists yet, fall
-                // back to the random global mix so we never produce nameless players.
                 const homeUsable = home && Array.isArray(home.first) && Array.isArray(home.last);
                 const foreignRatio = Team._foreignRatioFromBudget(opts.budget);
-                const clubQuality  = Team._clubQualityFromBudget(opts.budget);
 
-                // Per-player rank-based quality drop: starters (low idx) get the
-                // biggest positive shift, reserves at the tail get the largest
-                // negative shift. The two ends are roughly [+14 .. −22] before
-                // adding the club shift + ±5 jitter.
+                // ── Seed-based quality model ────────────────────────────
+                // Each position pulls its quality from one of three seeds
+                // (defence / midfield / attack). Seeds come from:
+                //   1. opts.clubSeeds if the caller supplied them (clubs.json)
+                //   2. else fifaRankToSeed(country FIFA rank) → uniform
+                // Gaussian sampling around the seed median gives the
+                // "further from median = harder chance" curve naturally —
+                // ~68% within 1 std, ~95% within 2.
+                const clubSeeds = Team.seedsForClub(home?.code, opts.clubSeeds);
+
+                // Per-player rank-based offset: starters (low idx) play above
+                // the seed median, reserves play below it. Range +12 → −16 so
+                // the top-of-roster player at a semipro club still feels like
+                // a clear standout, and the 25th man is a long way down.
                 const rankShift = (i) => {
-                    const t = count <= 1 ? 0 : i / (count - 1);   // 0 → top, 1 → bottom
-                    return Math.round(14 - 36 * t);                // 14 → −22
+                    const t = count <= 1 ? 0 : i / (count - 1);
+                    return Math.round(12 - 28 * t);             // 12 → −16
                 };
 
                 const players = [];
@@ -1398,13 +1504,21 @@
                 const DEPTH = Team.POSITION_DEPTH;
                 for (let i = 0; i < count; i++) {
                     const useHome = homeUsable && (Math.random() >= foreignRatio);
-                    const nation  = useHome ? home : null;         // null → pickNation() globally
-                    const jitter  = Random.gaussianInt(0, 5, -8, 8);
-                    const shift   = Math.max(-28, Math.min(28, clubQuality + rankShift(i) + jitter));
-                    // First 20 slots follow the blueprint so every position
-                    // in any supported formation is covered; extras (squad
-                    // depth) are sampled from DEPTH_POOL.
+                    const nation  = useHome ? home : null;
                     const position = BP[i] || DEPTH[Math.floor(Math.random() * DEPTH.length)];
+                    const seedKey   = Team.positionSeedKey(position);
+                    const seedLevel = clubSeeds[seedKey] || 'professional';
+                    const sq        = Team.SEED_QUALITY[seedLevel] || Team.SEED_QUALITY.professional;
+                    // Centre = seed median + per-rank offset. Gaussian sample
+                    // with ±3σ clamp so genuine outliers (the academy gem at
+                    // a semipro club, or the burnt-out veteran at a worldclass
+                    // one) remain possible but rare.
+                    const centre = sq.median + rankShift(i);
+                    const shift = Random.gaussianInt(
+                        centre, sq.std,
+                        Math.max(-30, centre - sq.std * 3),
+                        Math.min( 28, centre + sq.std * 3)
+                    );
                     players.push(Team.createPlayer(i, jerseyColor, { nation, qualityShift: shift, position }));
                 }
 
@@ -1431,6 +1545,7 @@
                         shooting: 92, speed: 89, offensive: 91, defensive: 45,
                         influence: 95, luck: 85,
                         overall: 93,
+                        isGenius: true,           // talisman is the game's flagship wonderkid
                         morale: 'top',   // talisman is always up for it
                         age: 25, height: 178, foot: 'right',
                         naturalPosition: 'ST',
@@ -1548,6 +1663,103 @@
                 return { name: pick.name, kind: pick.kind, days };
             }
 
+            // Generate the world's wonderkids — 2-5 per career start, placed
+            // at giant clubs by reputation weight, with one slot reserved
+            // for a non-elite host so wonderkids can also emerge from a
+            // small club (the Salzburg/Monaco effect). Nationality is
+            // biased 50/50 between (Argentina, Brazil, Portugal, Spain) and
+            // the rest of the world to mirror real-world talent factories.
+            static GENIUS_BONUS_NATIONS = ['Argentina', 'Brazil', 'Portugal', 'Spain'];
+
+            static generateWorldGeniuses(league, opts = {}) {
+                if (!Array.isArray(league) || !league.length) return [];
+                const n = opts.count != null
+                    ? Math.max(1, opts.count)
+                    : (2 + Math.floor(Math.random() * 4));   // 2..5
+
+                // Eligible hosts. Elite pool prefers reputation 4-5 (rep 5
+                // weighted 3×, rep 4 weighted 1×). Non-elite pool reserves
+                // a single rep 2-3 slot so wonderkids can also pop up at a
+                // smaller side.
+                const pickFromPool = (pool, weightFn) => {
+                    if (!pool.length) return null;
+                    const weights = pool.map(weightFn);
+                    const total = weights.reduce((s, w) => s + w, 0);
+                    let r = Math.random() * total;
+                    for (let i = 0; i < pool.length; i++) {
+                        r -= weights[i]; if (r <= 0) return pool[i];
+                    }
+                    return pool[pool.length - 1];
+                };
+                const eliteHosts    = league.filter(c => c.reputation >= 4 && Array.isArray(c.players));
+                const nonEliteHosts = league.filter(c => (c.reputation === 2 || c.reputation === 3) && Array.isArray(c.players));
+
+                // If the league entries lack `reputation` (SEA league at career
+                // start is just-generated and doesn't carry data/clubs.json
+                // reputation), fall back to "any club that has players".
+                const fallback = league.filter(c => Array.isArray(c.players) && c.players.length);
+
+                const bonusNations = (typeof NATIONS !== 'undefined')
+                    ? NATIONS.filter(nn => Team.GENIUS_BONUS_NATIONS.includes(nn.name))
+                    : [];
+
+                const created = [];
+                for (let i = 0; i < n; i++) {
+                    let pool, weightFn;
+                    const isLastSlot = (i === n - 1) && nonEliteHosts.length;
+                    if (isLastSlot) {
+                        pool = nonEliteHosts;
+                        weightFn = c => 1;
+                    } else if (eliteHosts.length) {
+                        pool = eliteHosts;
+                        weightFn = c => c.reputation === 5 ? 3 : 1;
+                    } else {
+                        pool = fallback;
+                        weightFn = c => 1;
+                    }
+                    if (!pool || !pool.length) continue;
+                    const host = pickFromPool(pool, weightFn);
+                    if (!host) continue;
+
+                    // Nationality — 50% bonus nations, 50% host club's home
+                    // nation (or global random as a final fallback).
+                    let geniusNation = null;
+                    if (bonusNations.length && Math.random() < 0.50) {
+                        geniusNation = bonusNations[Math.floor(Math.random() * bonusNations.length)];
+                    } else {
+                        geniusNation = host.homeNation
+                            || (typeof pickNation === 'function' ? pickNation() : null);
+                    }
+
+                    // Position — bias toward attacking + creative positions
+                    // (where prodigies most stereotypically emerge).
+                    const POOL = ['CAM','ST','CF','LW','RW','CM','CAM','ST'];
+                    const position = POOL[Math.floor(Math.random() * POOL.length)];
+
+                    // Genius shift produces overall 90-97 after computeOverall.
+                    const shift = Random.gaussianInt(22, 3, 18, 28);
+                    const id = (host.players.length > 0)
+                        ? Math.max(...host.players.map(p => p.id || 0)) + 1
+                        : 0;
+                    const genius = Team.createPlayer(id, host.jerseyColor || '#FFD700', {
+                        nation:        geniusNation,
+                        qualityShift:  shift,
+                        position,
+                        isGenius:      true,
+                    });
+                    genius.isGenius = true;
+                    // Wonderkid age — 16-19. They join the club young and
+                    // appear high-overall immediately.
+                    genius.age = Random.gaussianInt(17, 1, 16, 19);
+                    host.players.push(genius);
+                    created.push({ club: host.clubName, player: genius.name, overall: genius.overall, nationality: genius.nationality, age: genius.age });
+                }
+                if (created.length) {
+                    try { console.log('[geniuses]', created); } catch (e) {}
+                }
+                return created;
+            }
+
             // CPU clubs scout the free-agent pool every match-day cycle.
             // Returns true if `club` is likely to bid for `player` this round:
             //   - quality band fits (rich clubs ignore journeymen; small
@@ -1650,6 +1862,30 @@
                 // Run AFTER the height adjustment so the adjusted heading flows
                 // into the overall (CB / ST weight heading heavily).
                 attrs.overall = Math.round(Team.computeOverall(position, attrs));
+
+                // Non-genius overall cap. Only generated wonderkids
+                // (opts.isGenius) are allowed to break 89; everyone else is
+                // brought down by subtracting the excess from each
+                // attribute uniformly. Linear weighted-sum means each
+                // attribute -k brings overall -k roughly, so one pass
+                // settles to the cap value.
+                if (!opts.isGenius && attrs.overall > 89) {
+                    const excess = attrs.overall - 89;
+                    const ATTR_KEYS = [
+                        'pace','stamina','strength',
+                        'finishing','composure','offTheBall',
+                        'vision','creativity','passing','dribbling','crossing','heading',
+                        'tackling','marking','positioning',
+                        'reflexes','handling',
+                        'determination','anticipation',
+                    ];
+                    for (const k of ATTR_KEYS) {
+                        if (typeof attrs[k] === 'number') {
+                            attrs[k] = Math.max(1, attrs[k] - excess);
+                        }
+                    }
+                    attrs.overall = Math.min(89, Math.round(Team.computeOverall(position, attrs)));
+                }
 
                 // Backward-compatible aliases used by display and legacy logic
                 attrs.shooting  = attrs.finishing;
@@ -2856,6 +3092,13 @@
                                 if (!c.isUserClub) LeagueGenerator.ensureRoster(c, nation);
                             });
                         }
+                        // After every club has its base squad, sprinkle 2-5
+                        // wonderkids across the world's giant clubs (with one
+                        // slot reserved for a non-elite host so geniuses can
+                        // also emerge from smaller sides).
+                        if (typeof Team !== 'undefined' && Team.generateWorldGeniuses) {
+                            Team.generateWorldGeniuses(league);
+                        }
                         GameStorage.saveLeague(league);
                     }
                     // Generate the round-robin fixture list + assign calendar
@@ -2949,6 +3192,12 @@
                 }
                 const club = mgr.clubName ? `<span class="tmm-sep">·</span><span class="tmm-club">${mgr.clubName}</span>` : '';
                 slot.innerHTML = `<span class="tmm-mgr">${mgr.name}</span>${club}`;
+                // Easter-egg debug toggle on the top-bar club name — tap 3×
+                // to flip localStorage.fsim_debug. Wiring is idempotent (the
+                // helper guards with _debugTapWired), so it's safe to call
+                // every render. The outer #topMenuManager element survives
+                // innerHTML rewrites, so the listener persists.
+                this._wireDebugToggleTap('topMenuManager');
             }
 
             // Renders the in-game date into the top bar. Hidden if no career is
@@ -6710,9 +6959,15 @@
                     const mins = s.minutesPlayed || 0;
                     if (!mins) return;     // didn't feature — nothing to add
 
-                    // Legacy top-level counters
+                    // Legacy top-level counters. The detail-card "career"
+                    // line reads `player.appearances / goals / assists`
+                    // directly (not from `player.career.*`), so bump the
+                    // appearance counter here too — otherwise it stays at
+                    // the createPlayer-initialised 0 forever and the Squad
+                    // view shows "0 apps" for a player who clearly played.
                     const g = s.goalsScored  || 0;
                     const a = s.assistsGiven || 0;
+                    p.appearances = (p.appearances || 0) + 1;
                     if (g) p.goals   = (p.goals   || 0) + g;
                     if (a) p.assists = (p.assists || 0) + a;
 
@@ -7398,6 +7653,19 @@
 
                     this.playerFormation = formation;
 
+                    // Any customPos drags were relative to the OLD formation
+                    // layout — they don't translate to the new shape. Clear
+                    // them so every slot snaps back to its new home coord.
+                    // Mid-match path also clears these (see _applyPlayer-
+                    // FormationChange), but pre-match needs the explicit
+                    // reset because setupSquad below preserves player fields.
+                    ['onField','bench','players'].forEach(k => {
+                        this.playerTeam?.[k]?.forEach(p => { if (p.customPos) delete p.customPos; });
+                    });
+                    // Drop any "expanded all-positions" UI state too — the
+                    // previously-clicked slot might be a different player now.
+                    this._expandedSlotId = null;
+
                     const startBtn = document.getElementById('startBtn');
                     if (startBtn) startBtn.disabled = false;
 
@@ -7630,6 +7898,11 @@
                     if (this.matchFlow) this.matchFlow.stop();
                     this.matchFlow = new MatchFlow(this.pitchRenderer, this.animationEngine);
                     this.matchFlow.init(playerPositions, cpuPositions);
+                    // Push the current speed multiplier so animations are
+                    // already in sync from the very first tick.
+                    if (this.matchFlow.setSpeed) {
+                        this.matchFlow.setSpeed({ slow: 3, normal: 2, fast: 1 }[this.matchSpeed] || 1);
+                    }
                     this._refreshMatchFlowPlayerInfo();
                     this.matchFlow.start();
                     console.log('MatchFlow started');
@@ -7843,6 +8116,12 @@
                 });
                 if (typeof GameStorage !== 'undefined') {
                     GameStorage.saveSettings({ speed });
+                }
+                // Keep the animation engine's speed multiplier in lockstep
+                // with the event-tick cadence ('fast'→1, 'normal'→2, 'slow'→3).
+                if (this.matchFlow && this.matchFlow.setSpeed) {
+                    const mult = { slow: 3, normal: 2, fast: 1 }[speed] || 1;
+                    this.matchFlow.setSpeed(mult);
                 }
             }
 
@@ -9798,11 +10077,55 @@
                 // management screen DOM subtree, so they'd persist over the match screen
                 // unless we explicitly close them here.
                 this._hideAllPlayerPopovers?.();
+                // Sync the live pitch with whatever changed during management:
+                // subs, formation, customPos drags, kit overrides. Done BEFORE
+                // showing the match screen so the user never sees stale visuals.
+                this._refreshPitchAfterManagement();
                 // Keep the match-screen pause button in sync — clicking Close always
                 // resumes the match, so the label should read "Pause", not stale "Resume".
                 const pauseBtn = document.getElementById('pauseBtn');
                 if (pauseBtn) pauseBtn.textContent = 'Pause';
                 this.switchScreen('matchScreen');
+            }
+
+            // Replace every player visual on the pitch with the current
+            // playerTeam.onField / cpuTeam.onField roster. Preserves each
+            // visual's last known pitch coordinate so the swap doesn't
+            // teleport players back to their home position.
+            _refreshPitchAfterManagement() {
+                if (!this.matchFlow || !this.pitchRenderer || !this.playerTeam || !this.cpuTeam) return;
+
+                const refresh = (player, slotId, teamColor) => {
+                    if (!player) return;
+                    const v = this.pitchRenderer.playerVisuals[slotId];
+                    // Preserve the visual's last on-pitch position so subs
+                    // don't snap everyone back to home coords.
+                    const x = (v && typeof v.pitchX === 'number') ? v.pitchX : 50;
+                    const y = (v && typeof v.pitchY === 'number') ? v.pitchY : 50;
+                    const kit = this._jerseyFor(player, teamColor);
+                    this.pitchRenderer.destroyPlayer(slotId);
+                    this.pitchRenderer.renderPlayer(slotId, x, y, player.number, kit, this._pitchName(player));
+                };
+                this.playerTeam.onField.forEach((p, i) => refresh(p, i,       this.playerTeam.jerseyColor));
+                this.cpuTeam.onField.forEach   ((p, i) => refresh(p, 100 + i, this.cpuTeam.jerseyColor));
+
+                // Rebind matchFlow's id→player map AND its home positions so
+                // any newly-introduced player's instructions + drift target
+                // are read by the live engine.
+                this._refreshMatchFlowPlayerInfo();
+                try {
+                    const formPlayer = [1, ...this.playerFormation.split('').map(Number)];
+                    const formCpu    = [1, ...this.cpuFormation.split('').map(Number)];
+                    const playerHome = this.pitchRenderer.calculatePositions(formPlayer, 1);
+                    const cpuHome    = this.pitchRenderer.calculatePositions(formCpu, 2);
+                    this.playerTeam.onField.forEach((player, idx) => {
+                        if (player.customPos && idx < playerHome.length) {
+                            playerHome[idx] = { x: 100 - player.customPos.y, y: player.customPos.x };
+                        }
+                    });
+                    playerHome.forEach((p, i) => this.matchFlow._home.set(i,       { x: p.x, y: p.y }));
+                    cpuHome.forEach   ((p, i) => this.matchFlow._home.set(100 + i, { x: p.x, y: p.y }));
+                } catch (e) { console.warn('refresh home failed:', e); }
             }
 
             renderFormationPitch() {
@@ -9826,22 +10149,16 @@
                 };
                 const coords = layouts[formation] || layouts['442'];
 
-                const formNums = {
-                    '442':[4,4,2],'433':[4,3,3],'451':[4,5,1],
-                    '532':[5,3,2],'541':[5,4,1],'352':[3,5,2],'343':[3,4,3]
-                };
-                const [defN, midN, fwdN] = formNums[formation] || [4,4,2];
-
-                // Horizontal ordering weight — used to sort players left → right within each row
-                const hw = p => ({ LWB:0,LB:1,LW:1,LM:1, CB:4,CDM:4,CM:4,CAM:5,CF:5,ST:5, RM:7,RW:7,RB:7,RWB:8, GK:4 }[p.position] ?? 4);
-
+                // setupSquad / confirmSubstitution / _applyPlayerFormationChange
+                // all guarantee that `onField[i]` is the player occupying
+                // SLOT_POSITIONS[i]. Coord layouts are designed in the same
+                // L→R + role-by-slot order, so squad[i] ↔ coords[i] is the
+                // correct mapping. A previous re-sort by horizontal weight
+                // moved e.g. CAM past CM (both deep-leaning hw=4/5), which
+                // mis-placed CAM into a back-right coord while CM grabbed
+                // the advanced central one. We use slot order directly.
                 const squad = this.playerTeam.onField;
-                const gkGrp  = squad.slice(0, 1);
-                const defGrp = [...squad.slice(1, 1+defN)].sort((a,b) => hw(a)-hw(b));
-                const midGrp = [...squad.slice(1+defN, 1+defN+midN)].sort((a,b) => hw(a)-hw(b));
-                const fwdGrp = [...squad.slice(1+defN+midN)].sort((a,b) => hw(a)-hw(b));
-
-                const ordered = [...gkGrp, ...defGrp, ...midGrp, ...fwdGrp].slice(0, 11);
+                const ordered = squad.slice(0, 11);
 
                 const fmtLabels = { '442':'4-4-2','433':'4-3-3','451':'4-5-1','532':'5-3-2','541':'5-4-1','352':'3-5-2','343':'3-4-3' };
 
@@ -9870,6 +10187,69 @@
                         sentOff: true,
                     };
                 });
+
+                // Debug-only overlay: dotted rectangles showing the canonical
+                // "area" for EVERY position the engine knows about, not just
+                // the slots in the active formation. The overlay doubles as
+                // a reference grid for the dev.
+                //
+                // Pitch coords: 0-100 with y=0 at the opponent's goal
+                // (attacking end) and y=100 at the team's own GK. Anchored
+                // to actual pitch markings:
+                //   - own penalty box  = (x:24-76, y:87-100)
+                //   - centre line      = y:50
+                //   - opp. penalty box = (x:24-76, y:0-13)
+                //
+                // Central column tiles top-to-bottom with no gaps:
+                //   ST (4-22) → CF (22-30) → CAM (30-44) → CM (44-56) →
+                //   CDM (56-66) → CB (66-79) → SW (80-87) → GK (87-100)
+                // CM is centred on the halfway line (y=50). GK sits fully
+                // inside the penalty box. SW and CB share a 1-unit gap.
+                //
+                // Wide bands are split LW (high) → LM (mid) → LWB (mid-low)
+                // → LB (deep), with LM and LWB overlapping slightly because
+                // those roles cover the same x-range from different y depths.
+                const POSITION_AREAS = {
+                    GK:  { x: 30, y: 87, w: 40, h: 13 },   // (30-70, 87-100) — inside the penalty box
+                    SW:  { x: 28, y: 80, w: 44, h:  7 },   // (28-72, 80-87)  — libero, just outside the box
+                    CB:  { x: 22, y: 66, w: 56, h: 13 },   // (22-78, 66-79)  — central back line
+                    LB:  { x:  0, y: 72, w: 22, h: 14 },   // (0-22, 72-86)   — deep wide defender
+                    RB:  { x: 78, y: 72, w: 22, h: 14 },
+                    LWB: { x:  0, y: 50, w: 22, h: 22 },   // (0-22, 50-72)   — wing-back, higher than LB
+                    RWB: { x: 78, y: 50, w: 22, h: 22 },
+                    CDM: { x: 22, y: 56, w: 56, h: 10 },   // (22-78, 56-66)  — anchor, just ahead of CBs
+                    CM:  { x: 22, y: 44, w: 56, h: 12 },   // (22-78, 44-56)  — CENTRED on halfway line (y=50)
+                    CAM: { x: 22, y: 30, w: 56, h: 14 },   // (22-78, 30-44)  — attacking mid / no.10
+                    LM:  { x:  0, y: 36, w: 22, h: 22 },   // (0-22, 36-58)   — wide mid
+                    RM:  { x: 78, y: 36, w: 22, h: 22 },
+                    LW:  { x:  0, y: 14, w: 22, h: 22 },   // (0-22, 14-36)   — wide forward, high
+                    RW:  { x: 78, y: 14, w: 22, h: 22 },
+                    CF:  { x: 22, y: 22, w: 56, h:  8 },   // (22-78, 22-30)  — second striker / false-9
+                    ST:  { x: 22, y:  4, w: 56, h: 18 },   // (22-78, 4-22)   — top striker
+                };
+                // Build a Set of positions that are filled in the active
+                // formation so we can render them more prominently — full
+                // opacity + brighter stroke — vs. the reference-only ones
+                // that stay faint.
+                const activePositions = new Set(slotPositions.filter(Boolean).map(s => s.p.position));
+                const debugAreasSvg = this._isDebug?.() ? `
+                    <svg class="fm-debug-areas-overlay" viewBox="0 0 100 100" preserveAspectRatio="none">
+                        ${Object.entries(POSITION_AREAS).map(([pos, area]) => {
+                            const active = activePositions.has(pos);
+                            const stroke = active ? '#FFD700' : 'rgba(255,215,0,0.45)';
+                            const fill   = active ? 'rgba(255,215,0,0.07)' : 'rgba(255,215,0,0.02)';
+                            const sw     = active ? 0.45 : 0.30;
+                            const op     = active ? 0.95 : 0.55;
+                            const txtOp  = active ? 1.0  : 0.65;
+                            return `<rect x="${area.x}" y="${area.y}" width="${area.w}" height="${area.h}"
+                                          fill="${fill}" stroke="${stroke}" stroke-width="${sw}"
+                                          stroke-dasharray="1.2,0.9" opacity="${op}"/>
+                                    <text x="${area.x + area.w / 2}" y="${area.y + 2.6}"
+                                          font-size="2.2" fill="rgba(255,215,0,${txtOp})" text-anchor="middle"
+                                          font-family="monospace">${pos}</text>`;
+                        }).join('')}
+                    </svg>
+                ` : '';
 
                 // CM 01/02-style arrow overlay — long dashed lines from each player's slot to
                 // their movement target. Drawn as an SVG that fills the pitch and is non-interactive.
@@ -9916,6 +10296,7 @@
                         <div class="fm-box-top"></div>
                         <div class="fm-box-bot"></div>
                     </div>
+                    ${debugAreasSvg}
                     ${arrowsSvg}
                     ${[...slotPositions, ...sentOffSlots].map(s => {
                         if (!s) return '';
@@ -9936,10 +10317,35 @@
                         const naturalPos = p.naturalPosition || p.position;
                         const oop        = !sentOff && this._isOutOfPosition(p);
                         const slotColor  = oop ? '#FF9500' : '#FFD700';
-                        const natSuffix  = (slotPos !== naturalPos)
+
+                        // The position label reflects which POSITION_AREA the
+                        // card's coord actually sits inside — so dragging a
+                        // player from CM to LM (or anywhere) updates the
+                        // label to the area they now occupy. Falls back to
+                        // the slot's expected position if no area matches
+                        // (player parked in a gap between areas).
+                        let areaPos = slotPos;
+                        let bestDist = Infinity;
+                        for (const [name, a] of Object.entries(POSITION_AREAS)) {
+                            if (cx >= a.x && cx <= a.x + a.w && cy >= a.y && cy <= a.y + a.h) {
+                                const acx = a.x + a.w / 2, acy = a.y + a.h / 2;
+                                const d = Math.hypot(cx - acx, cy - acy);
+                                if (d < bestDist) { bestDist = d; areaPos = name; }
+                            }
+                        }
+                        const natSuffix  = (areaPos !== naturalPos)
                             ? `<span style="opacity:0.6;font-weight:400;"> (${naturalPos})</span>`
                             : '';
-                        const posHtml    = `<b style="color:${slotColor};letter-spacing:0.5px;" title="${oop ? `playing ${slotPos} — out of natural/secondary list` : `slot ${slotPos}`}">${slotPos}${oop ? '*' : ''}</b>${natSuffix}`;
+                        const posHtml    = `<b style="color:${slotColor};letter-spacing:0.5px;" title="${oop ? `area ${areaPos} — out of natural/secondary list` : `area ${areaPos} (slot ${slotPos})`}">${areaPos}${oop ? '*' : ''}</b>${natSuffix}`;
+
+                        // All-positions reveal — shown only when the slot is
+                        // "expanded" (toggled by a single click). Format is
+                        // A/B/C with the natural position first.
+                        const expanded = !sentOff && this._expandedSlotId === p.id;
+                        const allPos = [naturalPos, ...(p.secondaryPositions || [])].filter(Boolean);
+                        const allPosHtml = (expanded && allPos.length > 1)
+                            ? `<span class="fm-player-allpos" title="All positions for ${p.name}">${allPos.join('/')}</span>`
+                            : '';
 
                         // ── In-match status badges ──────────────────────
                         // Card badge: red for sent-off ghost slots, yellow
@@ -9993,6 +10399,7 @@
                             ${ratingBadge}
                             <div class="fm-player-avatar">${avatarSVG}</div>
                             <span class="fm-player-name">${lastName}</span>
+                            ${allPosHtml}
                             <span class="fm-player-meta">${posHtml}</span>
                             <div class="stamina-bar" title="Stamina ${stamPct}%">
                                 <div class="stamina-bar-fill" style="width:${stamPct}%;background:${stamCol};"></div>
@@ -10002,17 +10409,23 @@
                     <div class="fm-formation-label">${fmtLabels[formation] || formation}</div>
                 `;
 
-                // Wire single-click → context menu, double-click → details overlay.
+                // Wire single-click → context menu + toggle the all-positions
+                // reveal line, double-click → details overlay.
                 // _bindClicks defers the single-click action by 240 ms so a dblclick can cancel it.
                 pitch.querySelectorAll('.fm-player-slot').forEach(btn => {
                     const lookup = () => squad.find(pl => pl.id === parseInt(btn.dataset.playerId));
                     this._bindClicks(
                         btn,
-                        // single click — keep track of the click point for menu placement
+                        // single click — toggle expanded state for this slot
+                        // (shows the A/B/C positions line under the name) and
+                        // pop the context menu in its usual spot.
                         () => {
                             const p = lookup();
+                            if (!p) return;
+                            this._expandedSlotId = (this._expandedSlotId === p.id) ? null : p.id;
                             const r = btn.getBoundingClientRect();
-                            if (p) this._showPlayerContextMenu(p, r.right, r.top);
+                            this.renderFormationPitch();
+                            this._showPlayerContextMenu(p, r.right, r.top);
                         },
                         // double click — open details overlay directly
                         () => { const p = lookup(); if (p) this.showPlayerDetail(p); }
@@ -10269,7 +10682,19 @@
             _bindSlotDrag(el, source /* 'xi' | 'bench' */) {
                 el.addEventListener('dragstart', (e) => {
                     const id = parseInt(el.dataset.playerId);
-                    this._dndPayload = { id, source };
+                    // Capture the cursor's offset from the element's visual
+                    // centre at dragstart. At drop time we subtract this so
+                    // the card's centre ends up exactly where the drag ghost
+                    // was at release — instead of off by ½-card whenever the
+                    // user happens to click the corner of the slot. Without
+                    // this, drops feel "snapped" because every drop lands
+                    // at the cursor (~30-40 px from where the ghost was).
+                    const r = el.getBoundingClientRect();
+                    this._dndPayload = {
+                        id, source,
+                        offX: e.clientX - (r.left + r.width  / 2),
+                        offY: e.clientY - (r.top  + r.height / 2),
+                    };
                     el.classList.add('dragging');
                     if (e.dataTransfer) {
                         e.dataTransfer.effectAllowed = 'move';
@@ -10319,10 +10744,16 @@
                     if (this._dndPayload.source !== 'xi') { this._dndPayload = null; return; }
                     e.preventDefault();
 
-                    // Convert mouse position to pitch % coords and update customPos
+                    // Convert mouse position to pitch % coords. Subtract the
+                    // cursor-from-element-centre offset captured at dragstart
+                    // so the card's CENTRE lands where the drag ghost was at
+                    // release — feels natural instead of the previous half-
+                    // a-card mismatch that read as "snapping to a grid".
                     const rect = pitchEl.getBoundingClientRect();
-                    const px = Math.max(2, Math.min(98, ((e.clientX - rect.left) / rect.width)  * 100));
-                    const py = Math.max(4, Math.min(96, ((e.clientY - rect.top)  / rect.height) * 100));
+                    const offX = this._dndPayload.offX || 0;
+                    const offY = this._dndPayload.offY || 0;
+                    const px = Math.max(2, Math.min(98, ((e.clientX - offX - rect.left) / rect.width)  * 100));
+                    const py = Math.max(4, Math.min(96, ((e.clientY - offY - rect.top)  / rect.height) * 100));
                     this._adjustPlayerCustomPos(this._dndPayload.id, px, py);
                     this._dndPayload = null;
                 });
@@ -10370,16 +10801,40 @@
                     return;
                 }
 
-                // XI → XI: swap slots (their starting positions trade)
+                // XI → XI: swap slots — but each slot's VISUAL position
+                // stays put (the customPos belongs to the slot, not the
+                // player). User intent: "I want B to play where A was".
+                // Implementation: swap the player objects AND swap the
+                // customPos values between them, so the player who lands
+                // in slot a inherits whatever customPos slot a had.
                 if (src.source === 'xi' && dst.source === 'xi') {
                     const a = this.playerTeam.onField.findIndex(p => p.id === src.id);
                     const b = this.playerTeam.onField.findIndex(p => p.id === dst.id);
                     if (a === -1 || b === -1) return;
-                    const tmp = this.playerTeam.onField[a];
-                    this.playerTeam.onField[a] = this.playerTeam.onField[b];
-                    this.playerTeam.onField[b] = tmp;
-                    // Re-apply slot-expected positions — both swapped players now play their new
-                    // slot's role (which may trigger the out-of-position penalty).
+                    const playerA = this.playerTeam.onField[a];
+                    const playerB = this.playerTeam.onField[b];
+                    // Capture each slot's customPos before swapping.
+                    const customA = playerA.customPos ? { ...playerA.customPos } : null;
+                    const customB = playerB.customPos ? { ...playerB.customPos } : null;
+                    // Swap players
+                    this.playerTeam.onField[a] = playerB;
+                    this.playerTeam.onField[b] = playerA;
+                    // Assign each player the OTHER's customPos so the cards
+                    // stay where they were on screen.
+                    const apply = (player, pos) => {
+                        if (pos) player.customPos = pos;
+                        else if (player.customPos) delete player.customPos;
+                        // Sync across bench/players refs.
+                        ['onField','bench','players'].forEach(k => {
+                            const ref = this.playerTeam?.[k]?.find(pl => pl.id === player.id);
+                            if (!ref || ref === player) return;
+                            if (pos) ref.customPos = { ...pos };
+                            else if (ref.customPos) delete ref.customPos;
+                        });
+                    };
+                    apply(playerA, customB);
+                    apply(playerB, customA);
+                    // Re-apply slot-expected positions — each player plays the new slot's role.
                     this.playerTeam.assignSlotPositions(this.playerFormation);
                     this._refreshMatchFlowPlayerInfo();
                     this.renderManagementPanel();
@@ -10387,15 +10842,15 @@
             }
 
             // Update a player's customPos (free-form drag-within-pitch).
-            // Clamped to ±15 from the formation default to keep shape recognisable.
+            // The caller (pitch drop zone) already clamps the mouse to pitch
+            // bounds (2-98, 4-96), so we just snap to those — the previous
+            // ±15-from-slot clamp made it impossible to drag e.g. a CM into
+            // the CAM area, or a striker into a CF/SS pocket.
             _adjustPlayerCustomPos(playerId, newX, newY) {
                 const p = this.playerTeam?.onField?.find(pl => pl.id === playerId);
                 if (!p) return;
-                const slot = document.querySelector(`.fm-player-slot[data-player-id="${playerId}"]`);
-                const defX = slot ? parseFloat(slot.dataset.defaultX) : newX;
-                const defY = slot ? parseFloat(slot.dataset.defaultY) : newY;
-                const cx = Math.max(defX - 15, Math.min(defX + 15, newX));
-                const cy = Math.max(defY - 15, Math.min(defY + 15, newY));
+                const cx = Math.max(2, Math.min(98, newX));
+                const cy = Math.max(4, Math.min(96, newY));
                 p.customPos = { x: cx, y: cy };
                 // Keep on-field, bench, roster references in sync (instructions share too)
                 ['onField','bench','players'].forEach(k => {
@@ -10665,10 +11120,39 @@
                     this.updateSelectionUI();
                     return;
                 }
+
+                // Preserve the slot's customPos — the incoming player slots
+                // into the EXACT same visual position the outgoing player
+                // held, so any drag-to-CAM-type repositioning the user did
+                // earlier survives the substitution.
+                const slotCustomPos = this.selectedPlayerOut.customPos
+                    ? { ...this.selectedPlayerOut.customPos }
+                    : null;
+
                 this.playerTeam.onField[outIndex] = { ...this.selectedPlayerIn, isOnField: true };
+                if (slotCustomPos) {
+                    this.playerTeam.onField[outIndex].customPos = slotCustomPos;
+                } else if (this.playerTeam.onField[outIndex].customPos) {
+                    // Incoming player happened to carry a customPos from a
+                    // prior stint — it doesn't apply in this new slot.
+                    delete this.playerTeam.onField[outIndex].customPos;
+                }
 
                 const inIndex = this.playerTeam.bench.findIndex(p => p.id === this.selectedPlayerIn.id);
                 if (inIndex !== -1) this.playerTeam.bench[inIndex] = this.selectedPlayerOut;
+
+                // Sync customPos across all references for both players.
+                const incomingId = this.selectedPlayerIn.id;
+                const outgoingId = this.selectedPlayerOut.id;
+                ['onField','bench','players'].forEach(k => {
+                    const refIn = this.playerTeam?.[k]?.find(pl => pl.id === incomingId);
+                    if (refIn) {
+                        if (slotCustomPos) refIn.customPos = { ...slotCustomPos };
+                        else if (refIn.customPos) delete refIn.customPos;
+                    }
+                    const refOut = this.playerTeam?.[k]?.find(pl => pl.id === outgoingId);
+                    if (refOut && refOut.customPos) delete refOut.customPos;
+                });
 
                 // Reset the outgoing player back to their natural position label, and force the
                 // incoming player into the slot's expected role (with efficiency penalty if they

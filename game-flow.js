@@ -3,6 +3,12 @@ class MatchFlow {
         this.pitch  = pitchRenderer;
         this.anim   = animEngine;
 
+        // Animation speed multiplier — kept in lockstep with the simulator's
+        // matchSpeed ('fast'→1, 'normal'→2, 'slow'→3) so every ball/player
+        // animation duration scales with the event-tick cadence. Without
+        // this, animations finished in a fraction of a tick at slow speed.
+        this._speedMult = 1;
+
         this._idle       = null;
         this._winger     = null;
         this._gkTimer    = null;
@@ -40,14 +46,31 @@ class MatchFlow {
     setPlayerInfo(map) { this._playerInfo = map || {}; }
     _instruction(id, key) { return this._playerInfo?.[id]?.instructions?.[key]; }
 
+    // Set the animation speed multiplier. Mirrors the simulator's matchSpeed
+    // tick multiplier ('fast'→1, 'normal'→2, 'slow'→3). Live-applied — the
+    // next animation pulls the new value via _ms().
+    setSpeed(mult) {
+        const m = Number(mult) || 1;
+        const old = this._speedMult;
+        this._speedMult = Math.max(0.25, Math.min(8, m));
+        // Reset drift / winger / GK intervals so their cadence scales too.
+        if (old !== this._speedMult && this._idle) this._rescheduleIntervals();
+    }
+    _ms(base) { return Math.round(base * this._speedMult); }
+    _rescheduleIntervals() {
+        clearInterval(this._idle);   this._idle   = setInterval(() => this._driftTick(),  this._ms(1900));
+        clearInterval(this._winger); this._winger = setInterval(() => this._wingerTick(), this._ms( 950));
+        clearInterval(this._gkTimer);this._gkTimer= setInterval(() => this._gkTick(),     this._ms( 850));
+    }
+
     start() {
         this._push      = { player: 0, cpu: 0 };
         this._ballOwner = null;
-        this._idle    = setInterval(() => this._driftTick(),  1900);
-        this._winger  = setInterval(() => this._wingerTick(), 950);
-        this._gkTimer = setInterval(() => this._gkTick(),    850);
+        this._idle    = setInterval(() => this._driftTick(),  this._ms(1900));
+        this._winger  = setInterval(() => this._wingerTick(), this._ms( 950));
+        this._gkTimer = setInterval(() => this._gkTick(),     this._ms( 850));
         // Match opens with a kick-off — players go to their halves, then start moving.
-        setTimeout(() => this._doKickoff('player'), 150);
+        setTimeout(() => this._doKickoff('player'), this._ms(150));
     }
 
     stop() {
@@ -119,6 +142,10 @@ class MatchFlow {
         const ball = this.pitch.ballElement;
         if (!ball) return;
 
+        // Scale animation duration by the global speed multiplier so ball
+        // travel stays in lockstep with the event-tick cadence.
+        ms = this._ms(ms);
+
         const fromX = parseFloat(ball.getAttribute('cx'));
         const fromY = parseFloat(ball.getAttribute('cy'));
         const to    = this.pitch.getPixelCoords(toPX, toPY);
@@ -174,7 +201,9 @@ class MatchFlow {
     _move(id, toX, toY, ms = 500) {
         const v = this._vis(id);
         if (!v) return;
-        this.anim.animateMove(id, v.pitchX, v.pitchY, this._clamp(toX), this._clamp(toY), ms);
+        // Scale by speed multiplier so player motion stays in sync with
+        // ball animation + event ticks.
+        this.anim.animateMove(id, v.pitchX, v.pitchY, this._clamp(toX), this._clamp(toY), this._ms(ms));
     }
 
     _pushMult(id) {

@@ -309,19 +309,35 @@ class LeagueGenerator {
                       : (typeof window !== 'undefined' && window.Team) ? window.Team : null;
         if (!TeamCls?.createPlayer) return;
 
-        // Spread the budget shift across the roster so richer clubs really
-        // do field stronger players. Range mirrors what Team uses internally.
+        // Route through Team.createRoster so every roster — user club AND
+        // CPU clubs — uses the same seed-based quality model. Budget still
+        // drives foreign ratio + cosmetics; quality comes from the nation's
+        // FIFA tier (or the club's own seeds when supplied via clubs.json).
+        if (typeof TeamCls.createRoster === 'function') {
+            const roster = TeamCls.createRoster(club.jerseyColor, {
+                count,
+                homeNation: nation,
+                budget:     club.budget || 60,
+                clubSeeds:  club.seeds || null,    // null → derive from nation FIFA rank
+            });
+            roster.forEach((p, idx) => {
+                p.id      = idx;                    // local-to-club id space
+                p.goals   = p.goals   || 0;
+                p.assists = p.assists || 0;
+            });
+            club.players = roster;
+            return;
+        }
+
+        // Fallback (very old Team class without createRoster) — shouldn't
+        // run in practice but keeps the function resilient.
         const qualityShift = Math.round(((club.budget || 60) - 60) * 0.25);
-        // Reuse the same position blueprint as the user team so every CPU
-        // club can field every formation — see Team.POSITION_BLUEPRINT.
         const BP    = TeamCls.POSITION_BLUEPRINT || [];
         const DEPTH = TeamCls.POSITION_DEPTH     || ['CB','CM','ST'];
         const positions = Array.from({ length: count }, (_, i) =>
             BP[i] || DEPTH[Math.floor(Math.random() * DEPTH.length)]);
-
         club.players = positions.map((pos, idx) => {
             const p = TeamCls.createPlayer(idx, club.jerseyColor, { nation, qualityShift, position: pos });
-            // Career counters used by the league-wide top-scorer aggregator.
             p.goals   = p.goals   || 0;
             p.assists = p.assists || 0;
             return p;
