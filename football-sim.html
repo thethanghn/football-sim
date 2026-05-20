@@ -166,14 +166,14 @@
             display: flex;
             justify-content: center;
             align-items: center;
-            gap: 14px;
-            padding: 6px 12px;
-            font-size: 11px; color: #cbd5e1;
-            text-transform: uppercase; letter-spacing: 0.7px;
+            gap: 10px;
+            padding: 3px 10px;
+            font-size: 10px; color: #cbd5e1;
+            text-transform: uppercase; letter-spacing: 0.6px;
             background: rgba(20, 24, 38, 0.65);
             border: 1px solid rgba(255,215,0,0.18);
             border-radius: 4px;
-            margin-bottom: 10px;
+            margin-bottom: 4px;
         }
         .match-meta:empty { display: none; }
         .match-meta .mm-sep { color: #555; }
@@ -184,9 +184,9 @@
             display: flex;
             justify-content: center;       /* crests hug the score, not the edges */
             align-items: center;
-            gap: 28px;
-            margin-bottom: 14px;
-            padding-bottom: 14px;
+            gap: 20px;
+            margin-bottom: 6px;
+            padding-bottom: 6px;
             border-bottom: 1px solid var(--c-border-subtle);
         }
 
@@ -279,25 +279,25 @@
         .match-stats-strip {
             display: grid;
             grid-template-columns: repeat(7, 1fr);
-            gap: 6px;
-            margin-bottom: 14px;
+            gap: 4px;
+            margin-bottom: 6px;
         }
         .mss-tile {
             background: rgba(15, 19, 30, 0.72);
             border: 1px solid rgba(255,255,255,0.08);
-            border-radius: 4px;
-            padding: 6px 4px 4px;
+            border-radius: 3px;
+            padding: 3px 4px 2px;
             text-align: center;
         }
         .mss-val {
-            color: #fff; font-weight: 800; font-size: 14px;
+            color: #fff; font-weight: 800; font-size: 12px;
             font-variant-numeric: tabular-nums;
             display: inline-flex; gap: 2px; align-items: baseline; justify-content: center;
         }
         .mss-sep { color: #555; font-weight: 400; padding: 0 1px; }
         .mss-lbl {
-            color: #888; font-size: 9px; text-transform: uppercase;
-            letter-spacing: 0.6px; margin-top: 2px;
+            color: #888; font-size: 8px; text-transform: uppercase;
+            letter-spacing: 0.5px; margin-top: 1px;
         }
         .mss-card { font-size: 10px; margin-right: 2px; vertical-align: middle; }
 
@@ -315,7 +315,7 @@
         }
 
         .match-team-name {
-            font-size: 13px;
+            font-size: 12px;
             font-weight: 700;
             color: var(--c-text-1);
             white-space: nowrap;
@@ -328,33 +328,35 @@
             display: flex;
             flex-direction: column;
             align-items: center;
-            gap: 4px;
+            gap: 2px;
             flex-shrink: 0;
         }
 
         .match-center .score-display { flex: unset; }
 
         .score-display {
-            font-size: 34px;
+            font-size: 26px;
             font-weight: 900;
             color: var(--c-gold);
             text-align: center;
             flex: 1;
-            text-shadow: 0 0 16px var(--c-gold-glow);
+            text-shadow: 0 0 12px var(--c-gold-glow);
             font-family: 'Arial Black', Arial, sans-serif;
+            line-height: 1.1;
         }
 
         .timer {
-            font-size: 22px;
+            font-size: 16px;
             font-weight: 700;
             color: var(--c-red);
-            padding: 8px 14px;
+            padding: 3px 10px;
             background: var(--c-red-dim);
             border: 1px solid rgba(255,68,68,0.4);
             border-radius: var(--r-sm);
             font-variant-numeric: tabular-nums;
             cursor: pointer;
             user-select: none;
+            line-height: 1.2;
         }
         .timer.debug-active {
             border-color: var(--c-gold);
@@ -422,6 +424,89 @@
         }
         .debug-num.empty { opacity: 0.25; font-weight: 600; }
 
+        /* Match-screen tab bar — Live / Performance switcher. Pinned
+           below the top stats strip and above the main content. Active
+           tab gets a gold underline matching the rest of the app's
+           pill-tab aesthetic. */
+        .match-tabs {
+            display: flex; gap: 6px;
+            padding: 6px 4px 0;
+            border-bottom: 1px solid rgba(255, 215, 0, 0.18);
+            margin-bottom: 8px;
+        }
+        .match-tab {
+            background: transparent;
+            color: #aaa;
+            border: none;
+            padding: 8px 14px 9px;
+            font: 700 12px/1 inherit;
+            letter-spacing: 0.4px;
+            cursor: pointer;
+            border-bottom: 2px solid transparent;
+            margin-bottom: -1px;
+            transition: color 0.12s, border-color 0.12s;
+        }
+        .match-tab:hover { color: #ddd; }
+        .match-tab.active {
+            color: #FFD700;
+            border-bottom-color: #FFD700;
+        }
+        .match-tab-pane { /* Both panes use the same shell — JS toggles display. */ }
+        .match-tab-pane[data-match-tab-pane="performance"] {
+            height: clamp(320px, 60vh, 580px);
+            overflow-y: auto;
+            margin-bottom: 18px;
+        }
+
+        /* Post-match Result-screen tabs — same look as the in-match tab
+           bar so the user reads them as related. Contains Performance
+           (per-player stats grid) + Events (commentary feed replay). */
+        .result-tabs {
+            display: flex; gap: 6px;
+            padding: 6px 4px 0;
+            border-bottom: 1px solid rgba(255, 215, 0, 0.18);
+            margin-bottom: 8px;
+        }
+        .result-tab {
+            background: transparent;
+            color: #aaa;
+            border: none;
+            padding: 8px 14px 9px;
+            font: 700 12px/1 inherit;
+            letter-spacing: 0.4px;
+            cursor: pointer;
+            border-bottom: 2px solid transparent;
+            margin-bottom: -1px;
+            transition: color 0.12s, border-color 0.12s;
+        }
+        .result-tab:hover { color: #ddd; }
+        .result-tab.active {
+            color: #FFD700;
+            border-bottom-color: #FFD700;
+        }
+        .result-tab-pane[data-result-tab-pane="events"] {
+            max-height: clamp(320px, 60vh, 600px);
+            overflow-y: auto;
+            padding: 4px;
+            background: rgba(255,255,255,0.02);
+            border-radius: 4px;
+        }
+        .result-event-list .event {
+            font-size: 12px;
+            line-height: 1.45;
+            padding: 6px 10px;
+            border-radius: 3px;
+            border-left: 3px solid rgba(255,255,255,0.08);
+            margin-bottom: 3px;
+            background: rgba(255,255,255,0.03);
+        }
+        .result-event-list .event-minute {
+            color: #FFD700;
+            font-weight: 800;
+            margin-right: 6px;
+            font-variant-numeric: tabular-nums;
+        }
+
         /* ── Pitch ─── */
         .match-content {
             display: flex;
@@ -441,6 +526,30 @@
         }
 
         #pitchSVG { width: 100%; height: 100%; display: block; }
+
+        /* DEBUG-only A/B engine badge — pinned top-right of the pitch
+           view. JS toggles `display` based on _isDebug() + sets the label
+           text. Click handler in football-sim.js cycles V1 ↔ V2. */
+        .engine-ver-badge {
+            position: absolute;
+            top: 8px; right: 8px;
+            padding: 3px 8px;
+            font: 700 11px/1 ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+            color: #000;
+            background: rgba(255, 215, 0, 0.92);
+            border: 1px solid rgba(0, 0, 0, 0.35);
+            border-radius: 4px;
+            letter-spacing: 0.5px;
+            cursor: pointer;
+            user-select: none;
+            z-index: 5;
+            box-shadow: 0 2px 6px rgba(0, 0, 0, 0.4);
+        }
+        .engine-ver-badge:hover { background: #ffdf3a; }
+        .engine-ver-badge[data-ver="V1"] {
+            background: rgba(120, 200, 255, 0.92);
+        }
+        .engine-ver-badge[data-ver="V1"]:hover { background: #9bd7ff; }
 
         /* ── Sidebar ─── */
         .match-sidebar {
@@ -709,6 +818,34 @@
         .squad-list::-webkit-scrollbar { width: 3px; }
         .squad-list::-webkit-scrollbar-track { background: var(--c-bg-0); }
         .squad-list::-webkit-scrollbar-thumb { background: var(--c-border-gold); border-radius: 2px; }
+
+        /* Section header inside the bench list — separates Bench (matchday
+           subs, FIFA-capped) from Reserve (rest of the squad, hidden in
+           Match Management). */
+        .bench-list .bench-section-head {
+            background: rgba(255, 215, 0, 0.10);
+            color: #FFD700;
+            font-weight: 800;
+            font-size: 10.5px;
+            letter-spacing: 0.8px;
+            text-transform: uppercase;
+            padding: 5px 8px;
+            border-top: 1px solid rgba(255,215,0,0.18);
+            border-bottom: 1px solid rgba(255,215,0,0.18);
+        }
+        .bench-list .bench-section-head:first-child { border-top: none; }
+        .bench-list .bench-empty {
+            color: #888; font-style: italic;
+            padding: 8px 10px;
+            font-size: 11px;
+        }
+        /* Reserve players — visually a tier behind bench so the user can
+           tell them apart at a glance. Still interactive (drag-to-promote). */
+        .bench-list .player-item.reserve {
+            opacity: 0.75;
+            border-left: 3px solid transparent;
+        }
+        .bench-list .player-item.reserve:hover { opacity: 0.95; }
 
         .player-item {
             padding: 7px 8px;
@@ -1186,6 +1323,21 @@
             opacity: 1;
             filter: none;
         }
+        /* Persistent injury — card stays interactable but reads clearly
+           as unavailable. Reddish overlay + dimmed avatar so it's distinct
+           from a sent-off ghost (which is blurred + grayscale). */
+        .fm-player-slot.injured {
+            opacity: 0.78;
+            box-shadow: inset 0 0 0 2px rgba(220, 38, 38, 0.55);
+        }
+        .fm-player-slot.injured .fm-player-avatar { filter: saturate(0.6) brightness(0.85); }
+        .fm-player-slot.injured .fm-injury-badge { opacity: 1; }
+        /* Suspended — same treatment but with a clearer red border. */
+        .fm-player-slot.suspended {
+            opacity: 0.80;
+            box-shadow: inset 0 0 0 2px rgba(220, 38, 38, 0.75);
+        }
+        .fm-player-slot.suspended .fm-player-avatar { filter: saturate(0.5) brightness(0.80); }
 
         .fm-formation-label {
             position: absolute; bottom: 4px; right: 6px;
@@ -1509,15 +1661,84 @@
             font-size: 14px;
             text-shadow: 0 1px 2px rgba(0,0,0,0.6);
         }
+        /* Full-stat grid used by the in-match Performance tabs (one per
+           team) and the post-match Result screen. ~23 stats per row, so
+           the layout scrolls horizontally on narrow screens. The first
+           two columns (Player + #) are wide-ish for the name; everything
+           else is fixed at ~40px. */
+        .ps-team-stats {
+            background: rgba(255,255,255,0.02);
+            border-radius: 4px;
+            overflow-x: auto;
+        }
+        .ps-team-stats .ps-team-head {
+            color: #FFD700;
+            font-weight: 800;
+            font-size: 14px;
+            padding: 10px 10px 6px;
+            letter-spacing: 0.5px;
+            text-transform: uppercase;
+            border-bottom: 1px solid rgba(255,215,0,0.25);
+        }
+        .ps-team-stats .ps-divider {
+            color: rgba(255,215,0,0.85);
+            font-weight: 800;
+            font-size: 11px;
+            letter-spacing: 0.6px;
+            text-transform: uppercase;
+            padding: 8px 10px 6px;
+            border-top: 1px dashed rgba(255,215,0,0.35);
+            background: rgba(255,215,0,0.05);
+        }
+        .ps-team-stats .ps-empty {
+            color: #888;
+            font-style: italic;
+            padding: 10px;
+            font-size: 12px;
+        }
         .player-stats-row {
             display: grid;
-            grid-template-columns: 2.2fr repeat(5, 1fr);
-            gap: 4px;
+            /* Player name + #shirt + 23 stat columns. min-width keeps
+               every cell readable on the horizontal scroll. */
+            grid-template-columns: 180px 36px repeat(23, 40px);
+            gap: 0;
             align-items: center;
-            padding: 7px 8px;
-            border-bottom: 1px solid rgba(255,255,255,0.06);
+            padding: 5px 8px;
+            border-bottom: 1px solid rgba(255,255,255,0.05);
             font-variant-numeric: tabular-nums;
-            border-radius: 3px;
+            min-width: 1156px;
+        }
+        .player-stats-row:nth-of-type(even):not(.header) {
+            background: rgba(255,255,255,0.03);
+        }
+        .player-stats-row.header {
+            color: rgba(255,215,0,0.92);
+            font-weight: 800;
+            font-size: 10.5px;
+            letter-spacing: 0.8px;
+            text-transform: uppercase;
+            padding: 6px 8px 7px;
+            border-bottom: 1px solid rgba(255,215,0,0.25);
+            background: transparent !important;
+        }
+        .player-stats-row .ps-name {
+            color: #FFFFFF;
+            font-weight: 700;
+            font-size: 12px;
+            white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+        }
+        .player-stats-row .ps-num {
+            text-align: center;
+            font-size: 12px;
+        }
+        .player-stats-row .ps-num.zero {
+            color: rgba(238,243,238,0.30);
+            font-weight: 500;
+        }
+        .player-stats-row .ps-rtg {
+            text-align: center;
+            font-weight: 900;
+            font-size: 12px;
         }
         .player-stats-row:nth-of-type(even):not(.header) {
             background: rgba(255,255,255,0.04);
@@ -2382,6 +2603,51 @@
         }
         .onb-back:hover { background: rgba(255,255,255,0.06); border-color: #777; color: #ddd; }
 
+        /* World-init loading screen (Step 5). Sequential step list with a
+           progress bar across the top. Pending = grey ○, active = gold ⟳ that
+           spins, done = green ✓. The bar grows as each step finishes. */
+        .init-progress-bar {
+            height: 8px; background: #222; border-radius: 4px; overflow: hidden;
+            margin: 18px 0 6px;
+        }
+        .init-progress-fill {
+            height: 100%; width: 0%;
+            background: linear-gradient(90deg, #FFD700, #ffcd00);
+            transition: width 0.25s ease;
+        }
+        .init-progress-percent {
+            color: #FFD700; font-weight: 700; font-size: 13px;
+            text-align: right; margin-bottom: 12px; letter-spacing: 0.4px;
+        }
+        .init-step-list {
+            list-style: none; padding: 0; margin: 0;
+            text-align: left;
+            max-height: 320px; overflow-y: auto;
+            font-size: 13px; line-height: 1.4;
+        }
+        .init-step-row {
+            display: flex; align-items: center; gap: 10px;
+            padding: 5px 4px;
+            color: #777;
+            border-bottom: 1px dashed rgba(255,255,255,0.04);
+        }
+        .init-step-row:last-child { border-bottom: none; }
+        .init-step-row .init-step-icon {
+            width: 18px; flex-shrink: 0;
+            font-family: monospace; font-weight: 700;
+            text-align: center;
+        }
+        .init-step-row .init-step-label { flex: 1; }
+        .init-step-row .init-step-note { color: #666; font-size: 11px; }
+        .init-step-row.active { color: #FFD700; }
+        .init-step-row.active .init-step-icon {
+            color: #FFD700;
+            animation: init-spin 0.8s linear infinite;
+        }
+        .init-step-row.done { color: #aaa; }
+        .init-step-row.done .init-step-icon { color: #22c55e; animation: none; }
+        @keyframes init-spin { to { transform: rotate(360deg); } }
+
         /* Nation grid — 11 SEA countries as clickable cards (4 per row). */
         .nation-grid {
             display: grid;
@@ -2535,10 +2801,129 @@
         .ch-search-row .cs-crest svg { width: 28px; height: 32px; display: inline-block; vertical-align: middle; }
         .ch-search-row .club-link { cursor: pointer; }
         .ch-search-row .club-link:hover { color: #FFD700; text-decoration: underline; }
+        /* Search → Clubs: section header for League vs World groupings */
+        .ch-search-section {
+            padding: 10px 14px 4px;
+            color: #FFD700;
+            font-size: 11px; letter-spacing: 0.6px; text-transform: uppercase;
+            font-weight: 700;
+            border-top: 1px solid rgba(255,215,0,0.18);
+            background: rgba(255,215,0,0.04);
+        }
+        .ch-search-section:first-child { border-top: none; }
+        .ch-search-row.world-club .cs-name { color: #ddd; }
+        /* Nations-NT row layout (Flag · Name · Confed · Rating · Record). */
+        .ch-search-row.nations-nt   { grid-template-columns: 36px 1.4fr 80px 80px 1.2fr; cursor: pointer; }
+        .ch-search-row.nations-nt:hover { background: rgba(255,215,0,0.06); }
+        .ch-search-row .cs-conf     { color: #aaa; font-size: 11px; }
+        .ch-search-row .cs-rating   { text-align: center; color: #FFD700; font-weight: 800; }
+        .ch-search-row .cs-rec      { text-align: right; color: #aaa; font-size: 11px; }
+        /* Nation detail — squad table + result rows */
+        .nt-detail-head {
+            display: flex; align-items: center; gap: 12px;
+            padding: 10px 14px;
+            border-bottom: 1px solid rgba(255,215,0,0.18);
+        }
+        .nt-detail-head .nt-flag { font-size: 32px; line-height: 1; }
+        .nt-detail-head .nt-head-text { flex: 1; min-width: 0; }
+        .nt-detail-head .nt-name { color: #FFD700; font-weight: 800; font-size: 16px; }
+        .nt-detail-head .nt-meta { color: #aaa; font-size: 11px; margin-top: 2px; }
+        .nt-detail-head .nt-record { color: #ddd; font-size: 11px; font-weight: 700; }
+        .nt-detail-head .onb-back { padding: 6px 12px; font-size: 11px; }
+        .ch-search-row.nt-squad     { grid-template-columns: 36px 1.6fr 50px 1.2fr 50px 60px 80px; }
+        .ch-search-row.nt-squad .cs-num   { text-align: center; color: #888; font-size: 11px; }
+        .ch-search-row.nt-squad .cs-pos   { text-align: center; color: #aaa; font-weight: 700; }
+        .ch-search-row.nt-squad .cs-club  { color: #aaa; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .ch-search-row.nt-squad .cs-age   { text-align: center; color: #aaa; }
+        .ch-search-row.nt-squad .cs-ovr   { text-align: center; font-weight: 800; color: #FFD700; }
+        .ch-search-row.nt-squad .cs-caps  { text-align: right; color: #ddd; font-size: 11px; }
+        .ch-search-row.nt-squad.header .nt-sortable { cursor: pointer; user-select: none; }
+        .ch-search-row.nt-squad.header .nt-sortable:hover { color: #fff; }
+        .ch-search-row.nt-squad.header .nt-sortable.sort-asc::after  { content: ' ▲'; font-size: 9px; color: #FFD700; }
+        .ch-search-row.nt-squad.header .nt-sortable.sort-desc::after { content: ' ▼'; font-size: 9px; color: #FFD700; }
+        .ch-search-row.nt-result    { grid-template-columns: 100px 80px 1fr 80px; }
+        .ch-search-row.nt-result .cs-date  { color: #aaa; font-size: 11px; }
+        .ch-search-row.nt-result .cs-kind  { color: #FFD700; font-size: 10px; text-transform: uppercase; letter-spacing: 0.4px; }
+        .ch-search-row.nt-result .cs-opp   { color: #ddd; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .ch-search-row.nt-result .cs-score { text-align: right; font-weight: 800; }
+        .ch-search-row.nt-result .res-w { color: #22c55e; }
+        .ch-search-row.nt-result .res-d { color: #aaa; }
+        .ch-search-row.nt-result .res-l { color: #ef4444; }
+        .ch-search-row.nt-empty {
+            grid-template-columns: 1fr;
+            color: #777; font-style: italic; text-align: center;
+        }
+        /* Filter toolbar above the list */
+        .ch-search-toolbar {
+            display: flex; align-items: center; gap: 8px;
+            padding: 8px 14px;
+            border-bottom: 1px solid rgba(255,255,255,0.08);
+        }
+        .ch-search-filter {
+            flex: 1; padding: 7px 10px;
+            background: #0e0e0e;
+            border: 1px solid #333; border-radius: 4px;
+            color: #ddd; font-size: 12px; font-family: inherit;
+        }
+        .ch-search-filter:focus {
+            outline: none; border-color: #FFD700;
+            box-shadow: 0 0 0 2px rgba(255,215,0,0.18);
+        }
+        .ch-search-count {
+            color: #888; font-size: 11px; font-weight: 700; letter-spacing: 0.4px;
+            flex-shrink: 0;
+        }
 
         /* Inline status badges after player names (squad grid / search grid) */
         .ch-squad-row .csc-stat,
         .ch-search-row .csc-stat { margin-left: 4px; font-size: 10px; vertical-align: middle; }
+        /* Coloured status pills shown after the player name in lists.
+           The number text (4d / 2m / 5) sits inline with the emoji so the
+           detail reads without a tooltip. */
+        .csc-stat.stat-injury {
+            display: inline-flex; align-items: center; gap: 2px;
+            padding: 1px 5px; border-radius: 8px;
+            background: rgba(220, 38, 38, 0.18);
+            color: #ff8c8c;
+            font-weight: 800;
+            border: 1px solid rgba(220, 38, 38, 0.45);
+        }
+        .csc-stat.stat-injury-minor {
+            background: rgba(245, 158, 11, 0.16);
+            color: #fbbf24;
+            border-color: rgba(245, 158, 11, 0.45);
+        }
+        .csc-stat.stat-suspended {
+            display: inline-flex; align-items: center; gap: 2px;
+            padding: 1px 5px; border-radius: 8px;
+            background: rgba(220, 38, 38, 0.20);
+            color: #ff9b9b;
+            font-weight: 800;
+            border: 1px solid rgba(220, 38, 38, 0.55);
+        }
+        .csc-stat.stat-warn {
+            display: inline-flex; align-items: center; gap: 2px;
+            padding: 1px 5px; border-radius: 8px;
+            background: rgba(245, 158, 11, 0.15);
+            color: #facc15;
+            font-weight: 800;
+            border: 1px solid rgba(245, 158, 11, 0.40);
+        }
+        /* Row-level dimming for injured / suspended players in the Squad
+           grid — the inline pill is supported by a 3px red left strip so
+           a row stands out even in a 20+ row dense table. */
+        .ch-squad-row.is-injured,
+        .ch-squad-row.is-suspended {
+            opacity: 0.78;
+            box-shadow: inset 3px 0 0 #DC2626;
+        }
+        .ch-squad-row.is-injured       .csc-name,
+        .ch-squad-row.is-suspended     .csc-name { color: #f3b9b9; }
+        .ch-squad-row.is-injured-minor {
+            opacity: 0.92;
+            box-shadow: inset 3px 0 0 #f59e0b;
+        }
+        .ch-squad-row.is-injured-minor .csc-name { color: #f0d68b; }
         .ch-squad-row .csc-name { display: inline-flex; align-items: center; gap: 0; }
 
         /* Player detail — compact meta strip (positions · form · status).
@@ -2670,6 +3055,16 @@
         /* Clickable name cell in Search → Players grid */
         .ch-squad-row .csc-name.player-link { cursor: pointer; }
         .ch-squad-row .csc-name.player-link:hover { color: #FFD700; text-decoration: underline; }
+        /* Universal player-name link hover (Search, NT detail, contract,
+           bulletin, etc.) — added by _wirePlayerLinks. The cursor is set
+           inline by the helper; this just gives a consistent hover. */
+        .player-link { cursor: pointer; }
+        .player-link:hover { color: #FFD700; text-decoration: underline; }
+        /* Universal nation-name link hover (Player Details meta, contract
+           form, Search → Nations rows). Set inline cursor by JS; this
+           gives a consistent hover. */
+        .nation-link { cursor: pointer; }
+        .nation-link:hover { color: #FFD700; text-decoration: underline; }
 
         /* Player detail view (full-pane variant) + Offer Contract footer */
         .ch-view-player-detail .ch-view-body { padding: 4px 4px 0; }
@@ -2691,6 +3086,18 @@
         }
         .ch-cta-btn:hover { background: linear-gradient(180deg, #FFE34D 0%, #D4B500 100%); }
         .ch-cta-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+        /* Secondary CTA — muted variant used for "Walk away" and back-out
+           paths so the primary action stays visually dominant. */
+        .ch-cta-btn.ch-cta-secondary {
+            background: transparent;
+            color: #ccc;
+            border: 1px solid rgba(255, 255, 255, 0.22);
+        }
+        .ch-cta-btn.ch-cta-secondary:hover {
+            background: rgba(255, 255, 255, 0.06);
+            color: #fff;
+            border-color: rgba(255, 255, 255, 0.40);
+        }
 
         /* Contract offer view — sliders + summary card */
         .ch-contract-form { padding: 8px 4px; max-width: 640px; }
@@ -3263,6 +3670,15 @@
             color: #999; text-align: center; padding: 60px 20px;
             font-size: 14px;
         }
+        /* Pre-season hint shown under the Play Match row when the user
+           visits Next Match preview > 1 week before kick-off. */
+        .ch-nm-pre-hint {
+            color: #aaa;
+            text-align: center;
+            margin-top: 12px;
+            font-size: 12px;
+            letter-spacing: 0.3px;
+        }
 
         /* ─── Fast-forward loading bar overlay ───────────────────────── */
         .ff-overlay {
@@ -3769,7 +4185,7 @@
          the [data-screen] placeholders below. football-sim.js's bootstrap
          waits for the 'screensReady' event before calling getElementById on
          injected nodes. -->
-    <script src="screens/screen-loader.js?v=72"></script>
+    <script src="screens/screen-loader.js?v=127"></script>
 </head>
 <body>
     <!-- Top floating menu bar (always visible) -->
@@ -3795,10 +4211,6 @@
             <span class="tm-icon">⚡</span><span class="tm-label">Match speed</span>
             <span class="tm-state" id="tmSpeedState">Fast</span>
         </button>
-        <button class="top-menu-item" data-menu-action="toggle-debug">
-            <span class="tm-icon">🐛</span><span class="tm-label">Debug overlay</span>
-            <span class="tm-state" id="tmDebugState">Off</span>
-        </button>
         <div class="top-menu-divider"></div>
         <button class="top-menu-item" data-menu-action="show-history">
             <span class="tm-icon">📜</span><span class="tm-label">Match history</span>
@@ -3815,7 +4227,7 @@
 
         <!-- Step 1 — Manager name -->
         <div class="onboarding-card onboarding-step active" data-step="name" role="dialog" aria-labelledby="onb1Title">
-            <div class="onboarding-stepper">Step 1 of 4</div>
+            <div class="onboarding-stepper">Step 1 of 5</div>
             <div class="onboarding-emoji">⚽</div>
             <h2 id="onb1Title">Welcome, manager</h2>
             <p>What name should we put on your tracksuit?<br>
@@ -3829,7 +4241,7 @@
 
         <!-- Step 2 — Nation pick (11 SEA nations) -->
         <div class="onboarding-card onboarding-card-wide onboarding-step" data-step="nation" role="dialog">
-            <div class="onboarding-stepper">Step 2 of 4</div>
+            <div class="onboarding-stepper">Step 2 of 5</div>
             <h2>Pick your nation</h2>
             <p>Choose where to base your managerial career. We have 11 Southeast Asia nations on the map.</p>
             <div class="nation-grid" id="nationGrid"></div>
@@ -3841,7 +4253,7 @@
 
         <!-- Step 3 — City + interactive country map -->
         <div class="onboarding-card onboarding-card-wide onboarding-step" data-step="city" role="dialog">
-            <div class="onboarding-stepper">Step 3 of 4</div>
+            <div class="onboarding-stepper">Step 3 of 5</div>
             <h2 id="cityStepTitle">Pick your home city</h2>
             <p>Where will your club call home? Click a city in the list or directly on the map.</p>
             <div class="city-pick-grid">
@@ -3858,14 +4270,27 @@
 
         <!-- Step 4 — League preview + confirm -->
         <div class="onboarding-card onboarding-card-wide onboarding-step" data-step="league" role="dialog">
-            <div class="onboarding-stepper">Step 4 of 4</div>
+            <div class="onboarding-stepper">Step 4 of 5</div>
             <h2>Your league</h2>
             <p id="leagueIntro">Here are the 10 clubs you'll be competing with this season. Yours is highlighted.</p>
             <div class="league-preview" id="leaguePreview"></div>
             <div class="onb-row">
                 <button class="onb-back" data-onb-back="city">← Back</button>
-                <button class="onboarding-cta onb-grow" id="leagueConfirmBtn">Enter Clubhouse →</button>
+                <button class="onboarding-cta onb-grow" id="leagueConfirmBtn">Initialise world →</button>
             </div>
+        </div>
+
+        <!-- Step 5 — World initialisation loading screen.
+             Populates the world CM-03/04-style: loads country/club data,
+             generates rosters, seeds fixtures, finances, free agents, etc. -->
+        <div class="onboarding-card onboarding-card-wide onboarding-step" data-step="init" role="dialog">
+            <div class="onboarding-stepper">Step 5 of 5</div>
+            <div class="onboarding-emoji">⚙️</div>
+            <h2 id="initTitle">Initialising the football world</h2>
+            <p id="initSubtitle">Loading data, generating clubs, and stocking academies…</p>
+            <div class="init-progress-bar"><div class="init-progress-fill" id="initProgressFill"></div></div>
+            <div class="init-progress-percent" id="initProgressPercent">0%</div>
+            <ul class="init-step-list" id="initStepList"></ul>
         </div>
 
     </div>
@@ -4169,28 +4594,29 @@
     <!-- SVG.js — programmatic SVG drawing / manipulation. Exposes global `SVG`. -->
     <script src="https://cdn.jsdelivr.net/npm/@svgdotjs/svg.js@3.2.4/dist/svg.min.js"></script>
 
-    <script src="audio.js?v=72"></script>
-    <script src="dramatic.js?v=72"></script>
+    <script src="audio.js?v=127"></script>
+    <script src="dramatic.js?v=127"></script>
     <!-- DramaticScenes — namespace + helpers must load before any individual scene file -->
-    <script src="dramatic-scenes/_helpers.js?v=72"></script>
-    <script src="dramatic-scenes/goal.js?v=72"></script>
-    <script src="dramatic-scenes/freekick.js?v=72"></script>
-    <script src="dramatic-scenes/kickoff.js?v=72"></script>
-    <script src="dramatic-scenes/corner.js?v=72"></script>
-    <script src="dramatic-scenes/redCard.js?v=72"></script>
-    <script src="dramatic-scenes/disallowed.js?v=72"></script>
-    <script src="dramatic-scenes/penalty.js?v=72"></script>
-    <script src="dramatic-scenes/injury.js?v=72"></script>
-    <script src="random.js?v=72"></script>
-    <script src="storage.js?v=72"></script>
-    <script src="screens/onboarding-data.js?v=72"></script>
-    <script src="league-generator.js?v=72"></script>
-    <script src="mgmt-components.js?v=72"></script>
-    <script src="game-flow.js?v=72"></script>
-    <script src="zone-strength.js?v=72"></script>
-    <script src="personality-system.js?v=72"></script>
-    <script src="social-events.js?v=72"></script>
-    <script src="football-sim.js?v=72"></script>
-    <script src="phaser-badge.js?v=72"></script>
+    <script src="dramatic-scenes/_helpers.js?v=127"></script>
+    <script src="dramatic-scenes/goal.js?v=127"></script>
+    <script src="dramatic-scenes/freekick.js?v=127"></script>
+    <script src="dramatic-scenes/kickoff.js?v=127"></script>
+    <script src="dramatic-scenes/corner.js?v=127"></script>
+    <script src="dramatic-scenes/redCard.js?v=127"></script>
+    <script src="dramatic-scenes/disallowed.js?v=127"></script>
+    <script src="dramatic-scenes/penalty.js?v=127"></script>
+    <script src="dramatic-scenes/injury.js?v=127"></script>
+    <script src="random.js?v=127"></script>
+    <script src="storage.js?v=127"></script>
+    <script src="screens/onboarding-data.js?v=127"></script>
+    <script src="league-generator.js?v=127"></script>
+    <script src="intl-engine.js?v=127"></script>
+    <script src="mgmt-components.js?v=127"></script>
+    <script src="game-flow.js?v=127"></script>
+    <script src="zone-strength.js?v=127"></script>
+    <script src="personality-system.js?v=127"></script>
+    <script src="social-events.js?v=127"></script>
+    <script src="football-sim.js?v=127"></script>
+    <script src="phaser-badge.js?v=127"></script>
 </body>
 </html>

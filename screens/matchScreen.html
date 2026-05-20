@@ -38,10 +38,24 @@
                 <div class="mss-tile"><div class="mss-val"><span id="mssPossP">50</span><span class="mss-sep">%–</span><span id="mssPossC">50</span><span class="mss-sep">%</span></div><div class="mss-lbl">Possession</div></div>
             </div>
 
-            <div class="match-content">
+            <!-- Match-screen tab bar. Wraps the two main views below so
+                 the user can flip between live action and the per-player
+                 performance grid without leaving the match. -->
+            <div class="match-tabs" id="matchTabs">
+                <button class="match-tab active" data-match-tab="live">⚽ Live</button>
+                <button class="match-tab"        data-match-tab="perf-home">Home</button>
+                <button class="match-tab"        data-match-tab="perf-away">Away</button>
+            </div>
+
+            <div class="match-content match-tab-pane active" data-match-tab-pane="live">
                 <!-- Pitch Visualization -->
                 <div class="pitch-container">
                     <div id="pitchSVG"></div>
+
+                    <!-- Movement-engine A/B badge. Visible only in DEBUG
+                         mode (triple-tap city name). Clicking toggles
+                         V1 ↔ V2 live and persists the choice. -->
+                    <div id="engineVersionBadge" class="engine-ver-badge" style="display:none;" title="Click to toggle V1/V2">V2</div>
 
                     <!-- Dramatic SVG overlay: red card / disallowed goal / penalty award /
                          injury / goal flash. Mounted by DramaticOverlay; sits between the
@@ -252,6 +266,18 @@
                         </div>
                     </div>
                 </div>
+            </div>
+
+            <!-- Per-team Performance tabs — full-column stats grid for
+                 each side. Rendered live by FootballSimulator's
+                 _renderLiveMatchPerformance on every updateUI tick. The
+                 grid is the same shape used on the post-match Result
+                 screen, with a divider between Starting XI and Subs. -->
+            <div class="match-tab-pane mt-perf-pane" data-match-tab-pane="perf-home" style="display:none;">
+                <div class="ps-team-stats" id="matchPerfHome"></div>
+            </div>
+            <div class="match-tab-pane mt-perf-pane" data-match-tab-pane="perf-away" style="display:none;">
+                <div class="ps-team-stats" id="matchPerfAway"></div>
             </div>
 
             <!-- Match view actions. Manage Team is the only button kept in

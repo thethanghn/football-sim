@@ -286,9 +286,47 @@ Shown in the detail card as `Age 26 · 184 cm`.
 
 ### 4.1.2 Multiple positions
 
-Every player has both a **natural** position (where they're best) and 1–2 **secondary** positions they're competent at. Generated at player creation by `Team.randomSecondaries(position)` from a `POSITION_SECONDARY_POOL` table (e.g. a natural ST can have CF and/or CAM as secondaries; CBs draw from CDM/LB/RB; LWs from LM/CF/ST).
+Every player has both a **natural** position (where they're best) and 0–3 **secondary** positions they're competent at. Generated at player creation by `Team.randomSecondaries(position)` via a **weighted** `POSITION_SECONDARY_POOL`. Weights bias the pick toward the most common real-world combinations:
 
-Position is displayed as **`Natural/Sec1/Sec2`** everywhere — bench list, formation slot, detail card. Single-position players (rare, mainly GKs) show just the natural.
+| Bias | Examples |
+|---|---|
+| Adjacent line | CB ↔ CDM · CM ↔ CAM ↔ CDM · ST ↔ CF |
+| Same flank up the pitch | LB → LWB → LM → LW (and the right-flank mirror) |
+| Mirror flank | LB ↔ RB · LM ↔ RM · LW ↔ RW (inverted side) |
+| Attribute leak (rare) | CB → ST (heading-based target man) · CAM → wing |
+
+Count distribution per player: **5 %** specialists (0 secondaries) · **15 %** 1 · **55 %** 2 · **25 %** 3. Sampled without replacement so the same slot can't show up twice.
+
+Position is displayed as **`Natural/Sec1/Sec2/…`** everywhere — bench list, formation slot, detail card. GKs are dedicated and carry no outfield secondary.
+
+### 4.1.3 Quality seeding & overall bands
+
+Every roster is built around a **seed tier** chosen per-club (`Team.SEED_QUALITY`). The seed sets the median `qualityShift` applied to each attribute range, which in turn lands the player's `Team.computeOverall` rating in one of six bands. A 7th tier — `genius` — is layered on top by `generateWorldGeniuses`.
+
+| Tier | Median shift | Std | Overall band (typical starter) |
+|---|---|---|---|
+| amateur | −45 | 3 | 30 – 45 |
+| semipro | −33 | 3 | 45 – 55 |
+| professional | −23 | 3 | 55 – 65 |
+| national | −13 | 3 | 65 – 75 |
+| elite | −3 | 3 | 75 – 85 |
+| worldclass | +7 | 3 | 85 – 95 |
+| genius | +22 | (special) | 95 – 99 (rare wonderkids) |
+
+A per-rank offset of **+8 → −12** is added on top of the seed median (starters above the median, reserves below) so a club's roster cohesively sits inside its tier with the 1st-choice clearly above the squad average. There is **no hard cap** on the resulting overall — the 99 attribute ceiling and the seed bands shape the distribution naturally.
+
+**FIFA rank → seed tier** (`Team.fifaRankToSeed`) for clubs without an explicit `clubs.json` seed:
+
+| FIFA rank | Tier | Examples |
+|---|---|---|
+| ≤ 6 | worldclass | FRA · ESP · ARG · ENG · BRA |
+| ≤ 18 | elite | GER · BEL · NED · POR · MAR |
+| ≤ 40 | national | USA · JPN · NGA · AUS |
+| ≤ 80 | professional | SAU · KOR · NOR · EGY |
+| ≤ 130 | semipro | mid-range nations |
+| > 130 | amateur | micro-nations |
+
+**SEA pro-league override.** Despite low FIFA rankings, the top SEA leagues run on a professional footing. `Team.SEA_PRO_COUNTRIES` (Thailand, Vietnam, Malaysia, Indonesia, Philippines — both 2-letter and 3-letter codes) overrides the rank ladder and seeds those countries' clubs as **professional**. Singapore, Myanmar, Cambodia, Laos, Brunei, and Timor-Leste still follow the rank-based mapping.
 
 When a player is asked to play a slot that doesn't match their natural, an **out-of-position multiplier** kicks in (`ZoneStrength.positionMult`):
 

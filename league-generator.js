@@ -352,7 +352,7 @@ class LeagueGenerator {
         if (!pool.length) return null;
         const positionBias = { ST: 6, CF: 6, LW: 4, RW: 4, CAM: 4, LM: 2, RM: 2, CM: 2, CDM: 1, CB: 1, LB: 1, RB: 1, LWB: 1, RWB: 1 };
         const weights = pool.map(p => {
-            const skill = ((p.finishing || p.shooting || 60) + (p.offTheBall || p.offensive || 60)) / 2;
+            const skill = ((p.finishing || 60) + (p.offTheBall || 60)) / 2;
             return Math.max(1, skill / 10) * (positionBias[p.position] || 1);
         });
         const total = weights.reduce((s, w) => s + w, 0);

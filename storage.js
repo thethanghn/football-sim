@@ -25,6 +25,9 @@ class GameStorage {
         currentDate: 'currentDate',   // in-game calendar (YYYY-MM-DD)
         freeAgents:  'freeAgents',    // unemployed players pool (signable any time)
         pendingOffers: 'pendingOffers',// contract offers awaiting a response (1-14 day delay)
+        worldClubs:  'worldClubs',    // famous clubs outside the user's league
+        nationalTeams: 'nationalTeams', // per-nation NT records (rating, W/D/L, recentResults)
+        intlFixtures:  'intlFixtures',  // international match calendar (4 windows/year)
         playerTeam:  'playerTeam',
         tactics:     'tactics',
         history:     'history',
@@ -161,6 +164,28 @@ class GameStorage {
     static loadPendingOffers() { return this._read(this.KEYS.pendingOffers) || []; }
     static savePendingOffers(list) { return this._write(this.KEYS.pendingOffers, list); }
 
+    // ─── World clubs (CM 03/04-style global club roster) ────────────────
+    // ~300 famous clubs generated at onboarding, each with a handful of
+    // marquee (full-fat) players + ghost depth (slim, non-interactable).
+    // Used for ambience, future transfer-market integration, and scouting.
+    // Each club: { code, name, country, cityCode, stadium, capacity,
+    //              reputation, jerseyColor, awayColor, seeds, players[] }.
+    static loadWorldClubs() { return this._read(this.KEYS.worldClubs) || []; }
+    static saveWorldClubs(clubs) { return this._write(this.KEYS.worldClubs, clubs); }
+
+    // ─── National teams + international fixtures ────────────────────────
+    // NTs are generated once at onboarding from data/fifa-rankings.json
+    // (the ~64 most-active nations across confederations). Each carries
+    // a dynamic Elo rating that drifts as results come in. Squads are
+    // resolved on demand from the player pool — we never store them.
+    static loadNationalTeams() { return this._read(this.KEYS.nationalTeams) || []; }
+    static saveNationalTeams(arr) { return this._write(this.KEYS.nationalTeams, arr); }
+
+    // intlFixtures is an array of windows; each window is an array of
+    // pairings: { date, kind, home, away, played, hs, as, scorers[] }.
+    static loadIntlFixtures() { return this._read(this.KEYS.intlFixtures) || []; }
+    static saveIntlFixtures(arr) { return this._write(this.KEYS.intlFixtures, arr); }
+
     // ─── Player team snapshot ───────────────────────────────────────────
     // Expects a plain object produced by Team#serialize():
     //   { teamName, jerseyColor, clubName, crestSeed, players, formation }
@@ -205,6 +230,9 @@ class GameStorage {
         this._remove(this.KEYS.currentDate);
         this._remove(this.KEYS.freeAgents);
         this._remove(this.KEYS.pendingOffers);
+        this._remove(this.KEYS.worldClubs);
+        this._remove(this.KEYS.nationalTeams);
+        this._remove(this.KEYS.intlFixtures);
         this._remove(this.KEYS.playerTeam);
         this._remove(this.KEYS.tactics);
         this._remove(this.KEYS.history);

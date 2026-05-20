@@ -37,10 +37,16 @@
                 </div>
 
                 <div id="playerStatsSection" style="display: none; margin-bottom: 16px;">
-                    <h3>📊 Player Performance</h3>
-                    <div class="player-stats-table">
-                        <div class="player-stats-col" id="playerStatsLeft"></div>
-                        <div class="player-stats-col" id="playerStatsRight"></div>
+                    <div class="result-tabs" id="resultTabs">
+                        <button class="result-tab active" data-result-tab="performance">📊 Performance</button>
+                        <button class="result-tab"        data-result-tab="events">📜 Events</button>
+                    </div>
+                    <div class="result-tab-pane active" data-result-tab-pane="performance">
+                        <div class="ps-team-stats" id="resultStatsHome" style="margin-bottom:16px;"></div>
+                        <div class="ps-team-stats" id="resultStatsAway"></div>
+                    </div>
+                    <div class="result-tab-pane" data-result-tab-pane="events" style="display:none;">
+                        <div class="result-event-list" id="resultEventList"></div>
                     </div>
                 </div>
             </div>

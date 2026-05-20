@@ -31,6 +31,34 @@ class MatchFlow {
         // 'run'  → FWDs are making a timed run past the line (off the ball or through ball).
         this._fwdMode     = { player: 'hold', cpu: 'hold' };
         this._fwdRunTimer = { player: null,   cpu: null   };
+
+        // ── Movement engine A/B ────────────────────────────────────────
+        // V1 — legacy drift: 4 random outfielders per team per tick, fixed
+        //      base amplitudes, 1900ms cadence. Original CM-01/02-style.
+        // V2 — CM 03/04-style: all 22 outfielders drift each tick with
+        //      pace-scaled amplitude + team-phase nudge, 1300ms cadence,
+        //      ball owner skipped so event animations aren't cancelled.
+        // The choice persists in localStorage so the user can A/B across
+        // reloads. Default is V2 (the new feel) but the debug badge on
+        // the pitch view lets a tester flip it live.
+        this.engineVersion = this._loadEngineVersion();
+    }
+
+    _loadEngineVersion() {
+        try {
+            const v = window?.localStorage?.getItem('fsim_engine');
+            return v === 'V1' ? 'V1' : 'V2';
+        } catch (e) { return 'V2'; }
+    }
+
+    // Switch the movement engine live. Reschedules the drift cadence so
+    // V1↔V2 cadence change kicks in immediately, and persists the choice.
+    setEngineVersion(v) {
+        const next = (v === 'V1') ? 'V1' : 'V2';
+        if (next === this.engineVersion) return;
+        this.engineVersion = next;
+        try { window?.localStorage?.setItem('fsim_engine', next); } catch (e) {}
+        if (this._idle) this._rescheduleIntervals();
     }
 
     // Store the formation base positions.
@@ -58,7 +86,11 @@ class MatchFlow {
     }
     _ms(base) { return Math.round(base * this._speedMult); }
     _rescheduleIntervals() {
-        clearInterval(this._idle);   this._idle   = setInterval(() => this._driftTick(),  this._ms(1900));
+        // V1 uses the original 1900ms drift cadence (4-of-10 random sample).
+        // V2 ticks at 1300ms so the next round of tweens overlaps the
+        // previous ones — the continuous-motion feel.
+        const driftMs = (this.engineVersion === 'V1') ? 1900 : 1300;
+        clearInterval(this._idle);   this._idle   = setInterval(() => this._driftTick(),  this._ms(driftMs));
         clearInterval(this._winger); this._winger = setInterval(() => this._wingerTick(), this._ms( 950));
         clearInterval(this._gkTimer);this._gkTimer= setInterval(() => this._gkTick(),     this._ms( 850));
     }
@@ -66,7 +98,9 @@ class MatchFlow {
     start() {
         this._push      = { player: 0, cpu: 0 };
         this._ballOwner = null;
-        this._idle    = setInterval(() => this._driftTick(),  this._ms(1900));
+        // Cadence depends on engine version (see _rescheduleIntervals).
+        const driftMs = (this.engineVersion === 'V1') ? 1900 : 1300;
+        this._idle    = setInterval(() => this._driftTick(),  this._ms(driftMs));
         this._winger  = setInterval(() => this._wingerTick(), this._ms( 950));
         this._gkTimer = setInterval(() => this._gkTick(),     this._ms( 850));
         // Match opens with a kick-off — players go to their halves, then start moving.
@@ -204,6 +238,19 @@ class MatchFlow {
         // Scale by speed multiplier so player motion stays in sync with
         // ball animation + event ticks.
         this.anim.animateMove(id, v.pitchX, v.pitchY, this._clamp(toX), this._clamp(toY), this._ms(ms));
+    }
+
+    // Read the ball's live pitch position. Returns null when the
+    // ball hasn't been rendered yet (pre-kickoff) or the renderer
+    // doesn't expose getPitchCoords.
+    _ballPos() {
+        const ballEl = this.pitch?.ballElement;
+        if (!ballEl || !this.pitch.getPitchCoords) return null;
+        const cx = parseFloat(ballEl.getAttribute('cx'));
+        const cy = parseFloat(ballEl.getAttribute('cy'));
+        if (!Number.isFinite(cx) || !Number.isFinite(cy)) return null;
+        const c = this.pitch.getPitchCoords(cx, cy);
+        return { x: c.pitchX, y: c.pitchY };
     }
 
     _pushMult(id) {
@@ -383,8 +430,19 @@ class MatchFlow {
         return wide && forward;
     }
 
+    // Dispatch — picks the V1 or V2 implementation each tick. Cheap; the
+    // hot work lives in _driftTickV1 / _driftTickV2.
     _driftTick() {
         if (this._kickoffMode) return;
+        if (this.engineVersion === 'V1') this._driftTickV1();
+        else                              this._driftTickV2();
+    }
+
+    // ── V1 — legacy drift (pre-CM-03/04-movement-model rewrite) ────────
+    // Picks 4 random outfielders per team per tick. Fixed amplitudes
+    // (yAmp 8 narrow / 15 wide, xAmp 10), 1900ms cadence. Ball owner
+    // still gets its ball position updated to follow drift.
+    _driftTickV1() {
         ['player', 'cpu'].forEach(team => {
             this._outfield(team)
                 .sort(() => Math.random() - 0.5)
@@ -400,7 +458,6 @@ class MatchFlow {
                     const h      = this._home.get(id);
                     const isFwd  = h && (team === 'player' ? h.x >= 60 : h.x <= 40);
                     const isWide = this._isWide(id);
-                    // freeRole 'yes' → larger amplitudes so the player drifts off-position more.
                     const free   = this._instruction(id, 'freeRole') === 'yes';
                     const ampMul = free ? 1.7 : 1.0;
                     const yAmp   = (isWide ? 15 : 8) * ampMul;
@@ -427,6 +484,102 @@ class MatchFlow {
                     this.anim.animateMove(id, v.pitchX, v.pitchY, nx, ny, ms);
                     if (id === this._ballOwner) this._animBall(nx, ny, ms * 0.85);
                 });
+        });
+    }
+
+    // ── V2 — CM 03/04-style movement model ─────────────────────────────
+    // Every outfield player drifts toward their tactical zone each tick.
+    // The ball owner is exempt — events (passes, dribbles, shots) own
+    // that player's motion and we must not cancel their in-flight
+    // animateMove. Team-phase nudge: _push (roughly [-10, +15]) biases
+    // the whole team's target X so the shape visibly shifts forward when
+    // pressing and back when retreating. Pace scales individual amplitude
+    // and tween duration so a winger covers more ground than a CB.
+    _driftTickV2() {
+        const ball = this._ballPos();
+        ['player', 'cpu'].forEach(team => {
+            const push     = this._push[team] || 0;
+            const dirSign  = team === 'player' ? 1 : -1;
+            const phaseX   = dirSign * Math.max(-6, Math.min(8, push * 0.55));
+            // Team-wide amplitude scaling. Attacking teams (push > 0)
+            // range wider — a gung-ho side's CB ventures into the
+            // midfield band. Defensive teams (push < 0) stay compact.
+            // Cap to ±35 % so the shape never disintegrates.
+            const teamAmpMul = 1 + Math.max(-0.30, Math.min(0.35, push * 0.04));
+            this._outfield(team).forEach(id => {
+                if (id === this._ballOwner) return;          // events own this player's motion
+                const t  = this._targetPos(id);
+                const v  = this._vis(id);
+                if (!t || !v) return;
+
+                const lo = team === 'player' ?  4 : 30;
+                const hi = team === 'player' ? 70 : 96;
+
+                const h      = this._home.get(id);
+                const isFwd  = h && (team === 'player' ? h.x >= 60 : h.x <= 40);
+                const isWide = this._isWide(id);
+                const free   = this._instruction(id, 'freeRole') === 'yes';
+                // Pace-scaled amplitude — default 70 if unknown; 40..95 → 0.75..1.30.
+                const pace   = this._playerInfo?.[id]?.pace ?? 70;
+                const paceMul = 0.75 + Math.max(0, Math.min(55, pace - 40)) / 55 * 0.55;
+                const ampMul = paceMul * (free ? 1.55 : 1.0) * teamAmpMul;
+                const yAmp   = (isWide ? 11 : 6.5) * ampMul;
+                const xAmp   = 7.5 * ampMul;
+
+                // Ball-pull — drift target gravitates toward the ball.
+                // Closer + more attacking team + forward-role → bigger pull.
+                // Defenders pull less so the back-line stays disciplined.
+                // Pull is capped so a CB can drift into a CDM zone (adjacent
+                // area) but won't end up in the box on a routine drift.
+                let pullX = 0, pullY = 0;
+                if (ball) {
+                    const dx   = ball.x - h.x;
+                    const dy   = ball.y - h.y;
+                    const dist = Math.hypot(dx, dy);
+                    const proximity = Math.max(0, Math.min(1, (40 - dist) / 40));
+                    // Role weighting — forwards & wingers chase, CBs stay.
+                    let rolePull;
+                    if (isFwd)                                     rolePull = 1.30;
+                    else if (team === 'player' ? h.x < 20 : h.x > 80) rolePull = 0.40;  // CBs/GK
+                    else if (team === 'player' ? h.x < 40 : h.x > 60) rolePull = 0.70;  // FBs/CDM
+                    else                                           rolePull = 1.05;    // MID
+                    if (free) rolePull *= 1.30;
+                    // Attacking team pulls harder, defending less.
+                    const teamPull = Math.max(0.5, Math.min(1.45, 1 + push * 0.045));
+                    // Scale chosen so the pull is meaningful but never
+                    // breaks the shape — Y is the dominant axis (lateral
+                    // support play), X is smaller (so a CB doesn't sprint
+                    // into the striker zone on every tick).
+                    const pullScale = rolePull * teamPull * proximity;
+                    pullX = dx * 0.10 * pullScale;
+                    pullY = dy * 0.22 * pullScale;
+                    // Hard caps so adjacent-area drift is the rule, not
+                    // long-distance teleporting.
+                    pullX = Math.max(-9, Math.min(9, pullX));
+                    pullY = Math.max(-14, Math.min(14, pullY));
+                }
+                let nx, ny;
+
+                if (isFwd && this._fwdMode[team] === 'hold') {
+                    const line = this.getOffsideLine(team);
+                    if (line != null) {
+                        const hoverX = team === 'player'
+                            ? line - 0.5 - Math.random() * 4
+                            : line + 0.5 + Math.random() * 4;
+                        nx = this._clamp(hoverX + phaseX + pullX, lo, hi);
+                    } else {
+                        nx = this._clamp(this._onside(id, t.x + phaseX + pullX + (Math.random() - 0.5) * 5), lo, hi);
+                    }
+                    ny = this._clamp(t.y + pullY + (Math.random() - 0.5) * (9 * ampMul));
+                } else {
+                    nx = this._clamp(t.x + phaseX + pullX + (Math.random() - 0.5) * xAmp, lo, hi);
+                    ny = this._clamp(t.y + pullY + (Math.random() - 0.5) * yAmp);
+                }
+                const baseMs = 900 - paceMul * 200;          // ~640..900ms
+                const ms     = baseMs + Math.random() * 500;
+
+                this.anim.animateMove(id, v.pitchX, v.pitchY, nx, ny, ms);
+            });
         });
     }
 
