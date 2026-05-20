@@ -201,14 +201,14 @@
             min-height: 14px;
         }
         .match-scorers-side {
-            display: flex; flex-wrap: wrap;
-            gap: 4px 8px;
+            display: flex; flex-direction: column;
+            gap: 3px;
             font-size: 11px;
             color: #ddd;
             line-height: 1.3;
         }
-        .match-scorers-left  { justify-content: flex-end;   text-align: right; }
-        .match-scorers-right { justify-content: flex-start; text-align: left; }
+        .match-scorers-left  { align-items: flex-end;   text-align: right; }
+        .match-scorers-right { align-items: flex-start; text-align: left; }
         /* Livescore-style two-line scorer chip:
               ⚽ Scorer 45' (pen)
                  ↳ Asst Jones
@@ -254,19 +254,16 @@
             min-height: 14px;
         }
         .match-subs-side {
-            display: flex; flex-wrap: wrap;
-            gap: 4px 8px;
+            display: flex; flex-direction: column;
+            gap: 2px;
             font-size: 11px;
             color: #ccc;
             line-height: 1.3;
         }
-        .match-subs-left  { justify-content: flex-end;   text-align: right; }
-        .match-subs-right { justify-content: flex-start; text-align: left; }
+        .match-subs-left  { align-items: flex-end;   text-align: right; }
+        .match-subs-right { align-items: flex-start; text-align: left; }
         .match-subs .msub {
-            background: rgba(80, 120, 180, 0.18);
-            border: 1px solid rgba(140, 180, 240, 0.30);
-            border-radius: 3px;
-            padding: 1px 6px;
+            padding: 0;
             white-space: nowrap;
         }
         .match-subs .msub-in   { color: #86EFAC; font-weight: 700; }
@@ -4185,7 +4182,7 @@
          the [data-screen] placeholders below. football-sim.js's bootstrap
          waits for the 'screensReady' event before calling getElementById on
          injected nodes. -->
-    <script src="screens/screen-loader.js?v=127"></script>
+    <script src="screens/screen-loader.js?v=156"></script>
 </head>
 <body>
     <!-- Top floating menu bar (always visible) -->
@@ -4294,10 +4291,6 @@
         </div>
 
     </div>
-
-    <!-- Phaser canvas — small spinning football pinned to the top-right corner,
-         proves the Phaser integration is alive without touching the match engine. -->
-    <div id="phaserBadge" style="position: fixed; top: 52px; right: 8px; width: 40px; height: 40px; z-index: 999; pointer-events: none;"></div>
 
     <!-- Back / Forward nav has moved into the clubhouse left-menu footer. -->
     <!-- Fast-forward overlay: ticks the in-game date from current → match day
@@ -4589,34 +4582,36 @@
     </div>
 
     <!-- Third-party libraries (must load before our app code) -->
-    <!-- Phaser.js — 2D game framework (canvas / WebGL). Exposes global `Phaser`. -->
-    <script src="https://cdn.jsdelivr.net/npm/phaser@3.80.1/dist/phaser.min.js"></script>
-    <!-- SVG.js — programmatic SVG drawing / manipulation. Exposes global `SVG`. -->
+    <!-- SVG.js — programmatic SVG drawing / manipulation (used by AvatarGenerator). Exposes global `SVG`. -->
     <script src="https://cdn.jsdelivr.net/npm/@svgdotjs/svg.js@3.2.4/dist/svg.min.js"></script>
 
-    <script src="audio.js?v=127"></script>
-    <script src="dramatic.js?v=127"></script>
+    <script src="audio.js?v=156"></script>
+    <script src="dramatic.js?v=156"></script>
     <!-- DramaticScenes — namespace + helpers must load before any individual scene file -->
-    <script src="dramatic-scenes/_helpers.js?v=127"></script>
-    <script src="dramatic-scenes/goal.js?v=127"></script>
-    <script src="dramatic-scenes/freekick.js?v=127"></script>
-    <script src="dramatic-scenes/kickoff.js?v=127"></script>
-    <script src="dramatic-scenes/corner.js?v=127"></script>
-    <script src="dramatic-scenes/redCard.js?v=127"></script>
-    <script src="dramatic-scenes/disallowed.js?v=127"></script>
-    <script src="dramatic-scenes/penalty.js?v=127"></script>
-    <script src="dramatic-scenes/injury.js?v=127"></script>
-    <script src="random.js?v=127"></script>
-    <script src="storage.js?v=127"></script>
-    <script src="screens/onboarding-data.js?v=127"></script>
-    <script src="league-generator.js?v=127"></script>
-    <script src="intl-engine.js?v=127"></script>
-    <script src="mgmt-components.js?v=127"></script>
-    <script src="game-flow.js?v=127"></script>
-    <script src="zone-strength.js?v=127"></script>
-    <script src="personality-system.js?v=127"></script>
-    <script src="social-events.js?v=127"></script>
-    <script src="football-sim.js?v=127"></script>
-    <script src="phaser-badge.js?v=127"></script>
+    <script src="dramatic-scenes/_helpers.js?v=156"></script>
+    <script src="dramatic-scenes/goal.js?v=156"></script>
+    <script src="dramatic-scenes/freekick.js?v=156"></script>
+    <script src="dramatic-scenes/kickoff.js?v=156"></script>
+    <script src="dramatic-scenes/corner.js?v=156"></script>
+    <script src="dramatic-scenes/redCard.js?v=156"></script>
+    <script src="dramatic-scenes/disallowed.js?v=156"></script>
+    <script src="dramatic-scenes/penalty.js?v=156"></script>
+    <script src="dramatic-scenes/injury.js?v=156"></script>
+    <script src="random.js?v=156"></script>
+    <script src="storage.js?v=156"></script>
+    <!-- seed-data.js MUST load before onboarding-data.js — the
+         hydrateSEANamesFromSeedData() pass at the bottom of
+         onboarding-data.js reads SEED_DATA.NATIONS to replace each
+         SEA_NATIONS entry's inline fallback name pool. -->
+    <script src="seed-data.js?v=156"></script>
+    <script src="screens/onboarding-data.js?v=156"></script>
+    <script src="league-generator.js?v=156"></script>
+    <script src="intl-engine.js?v=156"></script>
+    <script src="mgmt-components.js?v=156"></script>
+    <script src="game-flow.js?v=156"></script>
+    <script src="zone-strength.js?v=156"></script>
+    <script src="personality-system.js?v=156"></script>
+    <script src="social-events.js?v=156"></script>
+    <script src="football-sim.js?v=156"></script>
 </body>
 </html>

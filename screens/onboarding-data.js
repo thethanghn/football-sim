@@ -245,3 +245,27 @@ window.SEA_NATIONS = [
         ],
     },
 ];
+
+// ─── Hydrate name pools from SEED_DATA ────────────────────────────────
+// Each SEA_NATIONS entry above ships with a small fallback name pool so
+// onboarding can render without seed-data.js loaded (e.g. minimal test
+// harnesses). When seed-data.js IS loaded — which is the normal path —
+// this block looks up each nation by code in SEED_DATA.NATIONS and
+// overwrites the local first/last/middle/format/middleProb fields with
+// the canonical version. Single source of truth: seed-data.js.
+//
+// Script load order requirement: seed-data.js must load BEFORE this file
+// (football-sim.html has been reordered to match).
+(function hydrateSEANamesFromSeedData() {
+    if (typeof SEED_DATA === 'undefined' || !SEED_DATA.NATIONS) return;
+    const byName = new Map(SEED_DATA.NATIONS.map(n => [n.name, n]));
+    window.SEA_NATIONS.forEach(nat => {
+        const seed = byName.get(nat.name);
+        if (!seed) return;   // no SEED_DATA entry — keep inline fallback
+        if (Array.isArray(seed.first))  nat.first  = seed.first;
+        if (Array.isArray(seed.last))   nat.last   = seed.last;
+        if (Array.isArray(seed.middle)) nat.middle = seed.middle;
+        if (seed.middleProb != null)    nat.middleProb = seed.middleProb;
+        if (seed.format)                nat.format = seed.format;
+    });
+})();

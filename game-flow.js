@@ -1,4 +1,39 @@
 class MatchFlow {
+    // V4 role heatmaps — one anchor point per (role, phase). Coordinates
+    // are pitch units for the PLAYER team attacking +X; CPU is mirrored
+    // on X only at lookup time (Y stays — touchlines are the same for
+    // both teams). y === 'home' means "preserve the player's natural
+    // home Y so the top CB stays top and the bottom CB stays bottom".
+    //
+    // Three phases: defend / midfield / attack. Discrete — when a phase
+    // boundary is crossed (e.g. ball reaches the opp half) the target
+    // jumps; the move-animation duration (700-1400 ms) smooths the
+    // transition visually.
+    //
+    // Wingbacks are deliberately MUCH higher in the attack phase than
+    // plain fullbacks (LB.attack.x = 52 vs LWB.attack.x = 68) — that's
+    // the whole point of the role.
+    static V4_HEATMAPS = {
+        GK:  { defend: { x:  8, y: 50 },     midfield: { x: 12, y: 50 },     attack: { x: 18, y: 50 }     },
+        CB:  { defend: { x: 20, y: 'home' }, midfield: { x: 28, y: 'home' }, attack: { x: 40, y: 'home' } },
+        LB:  { defend: { x: 22, y: 12 },     midfield: { x: 35, y: 10 },     attack: { x: 52, y:  8 }     },
+        RB:  { defend: { x: 22, y: 88 },     midfield: { x: 35, y: 90 },     attack: { x: 52, y: 92 }     },
+        LWB: { defend: { x: 25, y: 12 },     midfield: { x: 50, y:  8 },     attack: { x: 68, y:  5 }     },
+        RWB: { defend: { x: 25, y: 88 },     midfield: { x: 50, y: 92 },     attack: { x: 68, y: 95 }     },
+        CDM: { defend: { x: 32, y: 50 },     midfield: { x: 42, y: 50 },     attack: { x: 50, y: 50 }     },
+        CM:  { defend: { x: 38, y: 'home' }, midfield: { x: 50, y: 'home' }, attack: { x: 60, y: 'home' } },
+        CAM: { defend: { x: 45, y: 50 },     midfield: { x: 58, y: 50 },     attack: { x: 72, y: 50 }     },
+        LM:  { defend: { x: 40, y: 14 },     midfield: { x: 55, y: 12 },     attack: { x: 70, y:  8 }     },
+        RM:  { defend: { x: 40, y: 86 },     midfield: { x: 55, y: 88 },     attack: { x: 70, y: 92 }     },
+        LW:  { defend: { x: 45, y: 10 },     midfield: { x: 60, y:  8 },     attack: { x: 80, y:  5 }     },
+        RW:  { defend: { x: 45, y: 90 },     midfield: { x: 60, y: 92 },     attack: { x: 80, y: 95 }     },
+        ST:  { defend: { x: 60, y: 'home' }, midfield: { x: 70, y: 'home' }, attack: { x: 85, y: 'home' } },
+        CF:  { defend: { x: 55, y: 50 },     midfield: { x: 65, y: 50 },     attack: { x: 80, y: 50 }     },
+    };
+
+    // Roles that count as forwards for the offside-clamp rule.
+    static V4_FORWARD_ROLES = new Set(['ST', 'CF', 'LW', 'RW', 'LM', 'RM', 'CAM']);
+
     constructor(pitchRenderer, animEngine) {
         this.pitch  = pitchRenderer;
         this.anim   = animEngine;
@@ -38,23 +73,192 @@ class MatchFlow {
         // V2 — CM 03/04-style: all 22 outfielders drift each tick with
         //      pace-scaled amplitude + team-phase nudge, 1300ms cadence,
         //      ball owner skipped so event animations aren't cancelled.
+        // V3 — V2 + vision cones + dribble swerve + GK rush + ball juggle.
+        // V4 — phase-aware shape + autonomous ball-carrier decisions
+        //      (shoot / through-ball / pass / dribble / carry).
         // The choice persists in localStorage so the user can A/B across
-        // reloads. Default is V2 (the new feel) but the debug badge on
-        // the pitch view lets a tester flip it live.
+        // reloads.
         this.engineVersion = this._loadEngineVersion();
+
+        // V4 ball-carrier AI — when true, the player with the ball makes
+        // a decision each drift tick based on surroundings + profile.
+        // Outer sims that drive their own event loop can flip this off.
+        this._carrierAutonomy   = true;
+        this._lastCarrierActMs  = 0;
+
+        // Scripted scenarios (test-match.html) add IDs here so their
+        // explicit _move calls don't fight V4 drift. Drift / winger /
+        // GK ticks all skip IDs in this set. Empty by default — pure
+        // V4 / V3 / V2 / V1 behaviour for every player.
+        this._scriptedIds = new Set();
+
+        // Per-player in-flight drift target — { x, y, eta }. Used by
+        // _moveAtPaceV4 for target stickiness: if the next drift tick
+        // picks a target close to where the player is already running,
+        // keep the run rather than restarting the animation. Without
+        // this every tick yanks the player onto a slightly new heading
+        // and they appear to "fly around" instead of just running.
+        this._activeTarget = {};
+
+        // Per-player record of the last pass they received — { fromX,
+        // fromY, ts (ms wall-clock) }. Read by the facingGoal() heuristic
+        // (Option 3 — velocity + intent hybrid) to decide whether the
+        // receiver is facing the opponent goal or their own. Set in
+        // _evPass when a receiver is resolved.
+        this._lastReceivedFrom = {};
+    }
+
+    // ─── Pitch + speed reference values ────────────────────────────────
+    // The speed mapping below is grounded in real measurements so any
+    // tuning stays principled rather than hand-picked.
+    //
+    //   Pitch:      FIFA / UEFA Champions League spec — 105 m × 68 m.
+    //               Our coord system is 100 × 100 pitch units, so
+    //                 1 X-unit ≈ 1.05 m   (length, dominates runs)
+    //                 1 Y-unit ≈ 0.68 m   (width — minor inaccuracy in
+    //                                       lateral-heavy runs, ignored)
+    //   Speed:      Match-average running speeds between events (tracking-
+    //               data calibration; not top sprint, which is a burst,
+    //               not the steady-state):
+    //                 pace 40 (slow CB)         → 4.0 m/s
+    //                 pace 70 (average runner)  → 5.5 m/s
+    //                 pace 99 (top sprinter)    → 7.0 m/s
+    //   Time:       Game time runs ~60× faster than wall-clock at fast
+    //               match-speed (90 min in ~90 s). Pure compression would
+    //               put a typical player at 330 m/s on screen — invisible.
+    //               We slow the visual to ~1/7 of pure compression so the
+    //               eye can follow each run: VISIBILITY = 9, meaning
+    //                 screen m/s = real m/s × 9
+    static REAL_PITCH_LENGTH_M = 105;
+    static REAL_PITCH_WIDTH_M  = 68;
+    static M_PER_UNIT          = MatchFlow.REAL_PITCH_LENGTH_M / 100;   // 1.05 m
+    static PACE_VISIBILITY     = 9;
+
+    // Real-life movement speed in m/s for a given pace attribute.
+    static realMpsForPace(pace) {
+        const p = Math.max(40, Math.min(99, pace || 70));
+        return 4.0 + (p - 40) / 59 * 3.0;     // 4.0 → 7.0 m/s
+    }
+
+    // Screen speed in pitch units per millisecond (before _speedMult
+    // scaling, which stretches durations at slow/normal match-speed).
+    //   units/ms = real m/s × VISIBILITY ÷ 1000 ÷ m_per_unit
+    //
+    //   pace 40 → 4.0 × 9 / 1.05 / 1000 ≈ 0.034 u/ms = 34 u/sec
+    //   pace 70 → 5.5 × 9 / 1.05 / 1000 ≈ 0.047 u/ms = 47 u/sec
+    //   pace 99 → 7.0 × 9 / 1.05 / 1000 ≈ 0.060 u/ms = 60 u/sec
+    _paceSpeed(pace) {
+        const realMps  = MatchFlow.realMpsForPace(pace);
+        const screenMs = realMps * MatchFlow.PACE_VISIBILITY;     // screen m/s
+        return screenMs / MatchFlow.M_PER_UNIT / 1000;            // units/ms
+    }
+
+    // Is this player currently facing the goal they're attacking?
+    // Returns true / false / null (unknown). The engine doesn't track
+    // explicit orientation; this is a velocity + intent hybrid that
+    // reads three tiers of signal in order of reliability:
+    //
+    //   Tier 1 — Pass receipt context. If the player received a pass
+    //            in the last ~1.5 s, classify by passer position:
+    //              • Passer ahead    → back-pass → facing back to goal
+    //              • Long ball from deep behind → turning to control → back to goal
+    //              • Short forward pass → kept facing forward
+    //   Tier 2 — Active motion vector. If they're running, facing aligns
+    //            with the direction of run (positive X for the home team =
+    //            toward opp goal).
+    //   Tier 3 — Role + possession state. Forwards instinctively face
+    //            goal; defenders face their own goal unless their team
+    //            has the ball and is advancing.
+    //
+    // Useful for shot/through-ball gating (back-to-goal players can't
+    // strike cleanly) and as a hold-up timer driver — V4 carrier AI
+    // uses it to demote shoot/through-ball when facing is false.
+    facingGoal(id, team) {
+        const v = this._vis(id);
+        if (!v) return null;
+        const dirSign = team === 'player' ? 1 : -1;
+        const now = performance.now();
+
+        // ── Tier 1: recent pass receipt.
+        const rcv = this._lastReceivedFrom[id];
+        if (rcv && (now - rcv.ts) < this._ms(1500)) {
+            const passerAdvance = (rcv.fromX - v.pitchX) * dirSign;
+            const dist = Math.hypot(rcv.fromX - v.pitchX, rcv.fromY - v.pitchY);
+            if (passerAdvance > 5)                              return false;  // back-pass
+            if (passerAdvance < -10 && dist > 30)               return false;  // long ball from deep
+            if (passerAdvance < -3)                             return true;   // short forward pass
+            // Lateral / very-near pass → ambiguous, fall through.
+        }
+
+        // ── Tier 2: motion vector.
+        const tgt = this._activeTarget?.[id];
+        if (tgt) {
+            const dx = (tgt.x - v.pitchX) * dirSign;
+            if (Math.abs(dx) > 2) return dx > 0;
+        }
+
+        // ── Tier 3: role + possession fallback.
+        const role = this._playerInfo?.[id]?.position;
+        if (!role) return null;
+        if (['ST','CF','LW','RW','CAM','LM','RM'].includes(role)) return true;
+        // Defenders / mids / GK face goal only when their team has the ball.
+        const ownerTeam = (this._ballOwner != null)
+            ? (this._ballOwner < 100 ? 'player' : 'cpu')
+            : null;
+        return ownerTeam === team;
+    }
+
+    // Pace-based movement for V4 drift. Duration is `distance / speed`
+    // so a player covers ground at a constant attribute-driven rate
+    // regardless of how far they need to go. Plus target stickiness:
+    // if the new target is within 3 units of the in-flight target, the
+    // existing animation is left alone. That stops V4's per-tick small
+    // adjustments from restarting the run every 1.3 s.
+    _moveAtPaceV4(id, toX, toY) {
+        const v = this._vis(id);
+        if (!v) return;
+        const tx = this._clamp(toX);
+        const ty = this._clamp(toY);
+        const dist = Math.hypot(tx - v.pitchX, ty - v.pitchY);
+        if (dist < 1.5) return;     // already there — don't twitch
+
+        // Stickiness: if we're already running toward roughly the same
+        // spot, leave the in-flight animation alone.
+        const now = performance.now();
+        const cur = this._activeTarget[id];
+        if (cur && now < cur.eta) {
+            const drift = Math.hypot(tx - cur.x, ty - cur.y);
+            if (drift < 3) return;
+        }
+
+        const pace = this._playerInfo?.[id]?.pace ?? 70;
+        const baseMs = dist / this._paceSpeed(pace);
+        const ms = Math.max(250, baseMs);
+
+        this._activeTarget[id] = { x: tx, y: ty, eta: now + this._ms(ms) };
+        this.anim.animateMove(id, v.pitchX, v.pitchY, tx, ty, this._ms(ms));
     }
 
     _loadEngineVersion() {
         try {
             const v = window?.localStorage?.getItem('fsim_engine');
-            return v === 'V1' ? 'V1' : 'V2';
-        } catch (e) { return 'V2'; }
+            if (v === 'V1' || v === 'V2' || v === 'V3' || v === 'V4') return v;
+            return 'V4';      // new default — phase-aware "real life" engine
+        } catch (e) { return 'V4'; }
     }
 
-    // Switch the movement engine live. Reschedules the drift cadence so
-    // V1↔V2 cadence change kicks in immediately, and persists the choice.
+    // Switch the movement engine live. Reschedules the drift cadence so the
+    // change kicks in immediately, and persists the choice. Four versions:
+    //   V1 — legacy 4-of-10 random drift around home positions
+    //   V2 — full-team CM 03/04 drift with ball-pull + tactic amplitude
+    //   V3 — V2 + vision cones, dribble swerve, GK rush, ball juggle
+    //   V4 — phase-aware "real football" engine. Targets are computed each
+    //        tick from team possession state + ball position + role, not
+    //        from a fixed home spot. Back line, midfield, and forward
+    //        lines move TOGETHER, stretching in attack and compacting in
+    //        defence. Cones + rich event animations inherited from V3.
     setEngineVersion(v) {
-        const next = (v === 'V1') ? 'V1' : 'V2';
+        const next = (v === 'V1' || v === 'V2' || v === 'V3' || v === 'V4') ? v : 'V4';
         if (next === this.engineVersion) return;
         this.engineVersion = next;
         try { window?.localStorage?.setItem('fsim_engine', next); } catch (e) {}
@@ -89,6 +293,7 @@ class MatchFlow {
         // V1 uses the original 1900ms drift cadence (4-of-10 random sample).
         // V2 ticks at 1300ms so the next round of tweens overlaps the
         // previous ones — the continuous-motion feel.
+        // V2 & V3 share the same drift cadence (1300 ms); V1 keeps its 1900.
         const driftMs = (this.engineVersion === 'V1') ? 1900 : 1300;
         clearInterval(this._idle);   this._idle   = setInterval(() => this._driftTick(),  this._ms(driftMs));
         clearInterval(this._winger); this._winger = setInterval(() => this._wingerTick(), this._ms( 950));
@@ -98,7 +303,10 @@ class MatchFlow {
     start() {
         this._push      = { player: 0, cpu: 0 };
         this._ballOwner = null;
+        this._coneHost  = null;   // SVG was rebuilt by createPitchSVG; re-attach lazily
+        this._activeTarget = {};  // fresh match — drop any stale drift targets
         // Cadence depends on engine version (see _rescheduleIntervals).
+        // V2 & V3 share the same drift cadence (1300 ms); V1 keeps its 1900.
         const driftMs = (this.engineVersion === 'V1') ? 1900 : 1300;
         this._idle    = setInterval(() => this._driftTick(),  this._ms(driftMs));
         this._winger  = setInterval(() => this._wingerTick(), this._ms( 950));
@@ -120,18 +328,20 @@ class MatchFlow {
 
     onEvent(type, data = {}) {
         ({
-            goal:       () => this._evGoal(data),
-            chance:     () => this._evChance(data),
-            miss:       () => this._evMiss(data),
-            bar:        () => this._evBar(data),
-            save:       () => this._evSave(data),
-            pass:       () => this._evPass(data),
-            tackle:     () => this._evTackle(data),
-            corner:     () => this._evCorner(data),
-            throwin:    () => this._evThrowin(data),
-            freekick:   () => this._evFreekick(data),
-            offside:    () => this._evOffside(data),
-            possession: () => this._evPossession(data),
+            goal:        () => this._evGoal(data),
+            chance:      () => this._evChance(data),
+            miss:        () => this._evMiss(data),
+            bar:         () => this._evBar(data),
+            save:        () => this._evSave(data),
+            pass:        () => this._evPass(data),
+            tackle:      () => this._evTackle(data),
+            corner:      () => this._evCorner(data),
+            throwin:     () => this._evThrowin(data),
+            freekick:    () => this._evFreekick(data),
+            offside:     () => this._evOffside(data),
+            possession:  () => this._evPossession(data),
+            dribble:     () => this._evDribble(data),
+            'one-on-one':() => this._evOneOnOne(data),
         }[type] || (() => {}))();
     }
 
@@ -238,6 +448,108 @@ class MatchFlow {
         // Scale by speed multiplier so player motion stays in sync with
         // ball animation + event ticks.
         this.anim.animateMove(id, v.pitchX, v.pitchY, this._clamp(toX), this._clamp(toY), this._ms(ms));
+    }
+
+    // ─── Vision cone ────────────────────────────────────────────────────────────
+    //
+    // A player's "vision" is a forward-facing triangular cone — apex at the
+    // player's current position, opening in their attacking direction. Used
+    // by the dribble handler to pick the defender to beat, and rendered in
+    // debug mode so the user can see who can see who.
+    //
+    // Returns { apex: {x,y}, baseL: {x,y}, baseR: {x,y} } in PITCH coords,
+    // or null if the player has no visual yet. Length and half-width default
+    // to 30 / 15 pitch units (a 60°-ish cone reaching well into the next zone).
+    _visionCone(id, length = 30, halfWidth = 15) {
+        const v = this._vis(id);
+        if (!v) return null;
+        const team   = id < 100 ? 'player' : 'cpu';
+        const dir    = team === 'player' ? 1 : -1;     // attacking +x / −x
+        const apex   = { x: v.pitchX, y: v.pitchY };
+        const baseX  = v.pitchX + dir * length;
+        const baseL  = { x: baseX, y: v.pitchY - halfWidth };
+        const baseR  = { x: baseX, y: v.pitchY + halfWidth };
+        return { apex, baseL, baseR, length, halfWidth, dir };
+    }
+
+    // Is point (px,py) inside the cone of `carrierId`? Cone is checked by
+    // (a) being in front of the carrier along the attacking direction and
+    // (b) lying within the lateral half-width that grows linearly with depth.
+    _inCone(carrierId, px, py, length = 30, halfWidth = 15) {
+        const v = this._vis(carrierId);
+        if (!v) return false;
+        const team = carrierId < 100 ? 'player' : 'cpu';
+        const dir  = team === 'player' ? 1 : -1;
+        const dx   = (px - v.pitchX) * dir;
+        if (dx <= 0 || dx > length) return false;
+        const maxY = halfWidth * (dx / length);
+        return Math.abs(py - v.pitchY) <= maxY;
+    }
+
+    // Draw / refresh the per-player vision-cone overlay. No-op unless
+    // localStorage.fsim_debug === '1'. Rebuilt each drift tick so the
+    // cones follow the players. Cheap — ~22 SVG polygons per refresh.
+    _renderVisionCones() {
+        const svg = this.pitch?.svg;
+        if (!svg) return;
+        let debug = false;
+        try { debug = window?.localStorage?.getItem('fsim_debug') === '1'; } catch (e) {}
+
+        if (!this._coneHost) {
+            const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+            g.setAttribute('class', 'vision-cones');
+            g.style.pointerEvents = 'none';
+            // Insert ABOVE pitch lines but BELOW player visuals so the
+            // cones don't obscure jerseys / name pills.
+            svg.insertBefore(g, svg.firstChild?.nextSibling || null);
+            this._coneHost = g;
+        }
+        const host = this._coneHost;
+
+        if (!debug) {
+            if (host.firstChild) host.textContent = '';   // empty out
+            host.style.display = 'none';
+            return;
+        }
+        host.style.display = '';
+        host.textContent = '';   // simple rebuild each tick
+
+        for (const idStr of Object.keys(this.pitch.playerVisuals)) {
+            const id = Number(idStr);
+            if (id === 0 || id === 100) continue;        // skip GKs
+            const cone = this._visionCone(id);
+            if (!cone) continue;
+            const apex = this.pitch.getPixelCoords(cone.apex.x, cone.apex.y);
+            const bL   = this.pitch.getPixelCoords(cone.baseL.x, cone.baseL.y);
+            const bR   = this.pitch.getPixelCoords(cone.baseR.x, cone.baseR.y);
+            const poly = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
+            poly.setAttribute('points', `${apex.x},${apex.y} ${bL.x},${bL.y} ${bR.x},${bR.y}`);
+            poly.setAttribute('fill',  id < 100 ? 'rgba(96,165,250,0.10)' : 'rgba(252,165,165,0.10)');
+            poly.setAttribute('stroke', id < 100 ? 'rgba(96,165,250,0.45)' : 'rgba(252,165,165,0.45)');
+            poly.setAttribute('stroke-width', '0.6');
+            poly.style.pointerEvents = 'none';
+            host.appendChild(poly);
+        }
+    }
+
+    // Nearest opponent inside `carrierId`'s vision cone. Optionally skip
+    // the opposing GK so the dribble handler can detect "only the keeper
+    // is left" by passing skipGK=true and testing for a null result first.
+    _nearestInCone(carrierId, { skipGK = false, length = 30, halfWidth = 15 } = {}) {
+        const v = this._vis(carrierId);
+        if (!v) return null;
+        const team    = carrierId < 100 ? 'player' : 'cpu';
+        const oppTeam = team === 'player' ? 'cpu' : 'player';
+        const oppIds  = (skipGK ? this._outfield(oppTeam) : this._ids(oppTeam));
+        let best = null, bestD = Infinity;
+        for (const id of oppIds) {
+            const o = this._vis(id);
+            if (!o) continue;
+            if (!this._inCone(carrierId, o.pitchX, o.pitchY, length, halfWidth)) continue;
+            const d = Math.hypot(o.pitchX - v.pitchX, o.pitchY - v.pitchY);
+            if (d < bestD) { bestD = d; best = id; }
+        }
+        return best;
     }
 
     // Read the ball's live pitch position. Returns null when the
@@ -430,12 +742,13 @@ class MatchFlow {
         return wide && forward;
     }
 
-    // Dispatch — picks the V1 or V2 implementation each tick. Cheap; the
-    // hot work lives in _driftTickV1 / _driftTickV2.
+    // Dispatch — picks the V1/V2/V3/V4 implementation each tick.
     _driftTick() {
         if (this._kickoffMode) return;
-        if (this.engineVersion === 'V1') this._driftTickV1();
-        else                              this._driftTickV2();
+        if (this.engineVersion === 'V1')      this._driftTickV1();
+        else if (this.engineVersion === 'V2') this._driftTickV2();
+        else if (this.engineVersion === 'V3') this._driftTickV3();
+        else                                  this._driftTickV4();
     }
 
     // ── V1 — legacy drift (pre-CM-03/04-movement-model rewrite) ────────
@@ -445,6 +758,7 @@ class MatchFlow {
     _driftTickV1() {
         ['player', 'cpu'].forEach(team => {
             this._outfield(team)
+                .filter(id => !this._scriptedIds.has(id))
                 .sort(() => Math.random() - 0.5)
                 .slice(0, 4)
                 .forEach(id => {
@@ -508,6 +822,7 @@ class MatchFlow {
             const teamAmpMul = 1 + Math.max(-0.30, Math.min(0.35, push * 0.04));
             this._outfield(team).forEach(id => {
                 if (id === this._ballOwner) return;          // events own this player's motion
+                if (this._scriptedIds.has(id)) return;       // scenario script owns this player
                 const t  = this._targetPos(id);
                 const v  = this._vis(id);
                 if (!t || !v) return;
@@ -583,6 +898,498 @@ class MatchFlow {
         });
     }
 
+    // ── V3 — V2 + experimental layer ───────────────────────────────────
+    // V3 is V2's drift exactly, plus the vision-cone overlay refresh.
+    // The behavioural differences live in _evDribble / _evOneOnOne /
+    // _animBallJuggle, which read `this.engineVersion` to decide whether
+    // to play the rich animation (V3) or fall back to a simple snap (V2).
+    _driftTickV3() {
+        this._driftTickV2();
+        this._renderVisionCones();
+    }
+
+    // ── V4 — "real football" phase-aware engine ───────────────────────
+    //
+    // Discards the drift-around-home model entirely. Each tick computes a
+    // *target* per player from the team's possession phase and the ball's
+    // current position, then animates the player toward it. Movement is
+    // organised by line (back / mid / forward) and role (CB, FB, CDM,
+    // wide, ST) — so the back four moves together, the midfield sits
+    // ahead of the back four, and the forwards push from the midfield,
+    // not from a fixed home coord. The result is a shape that visibly
+    // compacts when defending and stretches when attacking.
+    //
+    // Four pillars (see also the design note in setEngineVersion):
+    //   1. Phase decides shape — in possession vs out of possession picks
+    //      different gap-between-lines and back-line aggression.
+    //   2. Back-line anchor follows the ball — every other line is
+    //      computed RELATIVE to where the back four sits.
+    //   3. Lateral tilt toward the ball — the whole team shifts toward
+    //      the ball's lane, more aggressively when defending.
+    //   4. Role-specific targets — CB stays narrow on the back line;
+    //      FB defensively narrow, offensively wide+high; mids ahead of
+    //      back four; wingers hug touchline in possession, tuck in to
+    //      defend; STs on the last defender's shoulder.
+    _driftTickV4() {
+        const ball = this._ballPos();
+        if (!ball) return;
+
+        const ownerTeam = (this._ballOwner != null)
+            ? (this._ballOwner < 100 ? 'player' : 'cpu')
+            : null;
+
+        ['player', 'cpu'].forEach(team => {
+            const dir = team === 'player' ? 1 : -1;
+            const opp = team === 'player' ? 'cpu' : 'player';
+            const inPossession = ownerTeam === team;
+
+            // ── Phase detection per team. Ball "advance" is normalised
+            // so 0 = own goal, 100 = opp goal — regardless of which side
+            // of the pitch the team plays on.
+            const advance = team === 'player' ? ball.x : (100 - ball.x);
+            let phase;
+            if (inPossession) {
+                phase = advance > 60 ? 'attack' : 'midfield';
+            } else {
+                phase = advance < 40 ? 'defend' : 'midfield';
+            }
+
+            // ── Lateral tilt toward the ball's lane. Defending teams
+            //   shift harder (compact-to-ball); attacking teams shift
+            //   more moderately (keep the pitch wide).
+            const outOfPossession = !inPossession && ownerTeam != null;
+            const lateralShift = (ball.y - 50) * (outOfPossession ? 0.45 : 0.30);
+
+            // ── Mentality push from _push[team] — gung-ho adds a few
+            //   units forward to everyone, layered on top of heatmap.
+            const mentalityPush = (this._push[team] || 0) * 0.35;
+
+            // ── Offside line — used by the forward clamp inside the
+            //   role-target lookup so strikers can't get parked offside.
+            const offsideLine = this.getOffsideLine(team);
+
+            const ctx = { dir, team, phase, inPossession, ball,
+                          lateralShift, mentalityPush, offsideLine };
+
+            this._outfield(team).forEach(id => {
+                if (id === this._ballOwner) return;   // events drive the carrier
+                if (this._scriptedIds.has(id)) return; // scenario script owns this player
+                const h = this._home.get(id);
+                if (!h) return;
+                const v = this._vis(id);
+                if (!v) return;
+
+                const target = this._heatmapTargetV4(id, h, v, ctx);
+                if (!target) return;
+
+                // Pace-based movement with target stickiness. Duration
+                // = distance / paceSpeed, so a player covers ground at
+                // a constant rate from their attribute. If the next
+                // tick picks a nearby target the run continues uninterrupted.
+                this._moveAtPaceV4(id, target.x, target.y);
+            });
+
+            // ── GK — heatmap target with extra ball-Y tilt.
+            const gkId = team === 'player' ? 0 : 100;
+            const gv   = this._vis(gkId);
+            if (gv && !this._scriptedIds.has(gkId)) {
+                const gkH = this._home.get(gkId) || { x: team === 'player' ? 8 : 92, y: 50 };
+                const gkTarget = this._heatmapTargetV4(gkId, gkH, gv, ctx);
+                if (gkTarget) {
+                    const gkY = Math.max(30, Math.min(70, gkTarget.y));
+                    this._moveAtPaceV4(gkId, gkTarget.x, gkY);
+                }
+            }
+        });
+
+        // V4 inherits V3's vision-cone overlay for the debug toggle.
+        this._renderVisionCones();
+
+        // V4-only — ball-carrier decision tick. The player with the ball
+        // assesses surroundings + their own profile + team push, then picks
+        // between shoot / through-ball / pass / dribble / carry. Pacing is
+        // gated internally so animations land before the next decision.
+        this._carrierActV4();
+    }
+
+    // Heatmap-driven target picker for V4. Each role has a per-phase
+    // anchor in MatchFlow.V4_HEATMAPS; this looks the role up, mirrors
+    // X for CPU, resolves a 'home' Y placeholder against the player's
+    // natural home position, then layers:
+    //   • lateralShift — team tilts toward the ball's lane
+    //   • mentalityPush — gung-ho/defensive bias
+    //   • ball-distance jitter — players far from the ball wander more
+    //     (random offset, amplitude grows linearly with distance to ball
+    //     up to ±4 units at 60-unit distance)
+    //   • offside clamp — forwards in possession can't drift past the
+    //     opponent's last outfielder
+    //
+    // Returns { x, y } in pitch coords or null if the role can't be
+    // resolved (e.g. _playerInfo missing for an id).
+    _heatmapTargetV4(id, h, v, ctx) {
+        const { dir, team, phase, inPossession, ball,
+                lateralShift, mentalityPush, offsideLine } = ctx;
+
+        const role = this._playerInfo?.[id]?.position;
+        const hm   = role && MatchFlow.V4_HEATMAPS[role];
+        if (!hm) return null;
+
+        const phaseTarget = hm[phase] || hm.midfield;
+
+        // Mirror X for CPU side; Y stays — touchlines are common.
+        let tx = (team === 'player') ? phaseTarget.x : (100 - phaseTarget.x);
+        // Resolve Y — 'home' = preserve the player's natural home Y
+        // (so the top CB stays top and the bottom CB stays bottom).
+        let ty = phaseTarget.y === 'home' ? h.y : phaseTarget.y;
+
+        // Lateral tilt — whole team shifts toward the ball's lane.
+        ty += lateralShift * 0.6;
+
+        // Mentality push — gung-ho/defensive bias along the attacking axis.
+        tx += mentalityPush * dir;
+
+        // Ball-distance jitter — "distance from the player to the ball
+        // increases the chance he is moving out of position". Players
+        // close to the ball are tightly anchored; players far away
+        // wander up to ±4 units. Linear ramp 0..60 distance → 0..4 jitter.
+        const distToBall = Math.hypot(v.pitchX - ball.x, v.pitchY - ball.y);
+        const jit = Math.min(4, distToBall * 0.067);
+        tx += (Math.random() - 0.5) * 2 * jit;
+        ty += (Math.random() - 0.5) * 2 * jit;
+
+        // Forward offside clamp — only when in possession, so out-of-
+        // possession pressing forwards aren't unnecessarily restricted.
+        if (inPossession && offsideLine != null && MatchFlow.V4_FORWARD_ROLES.has(role)) {
+            tx = (team === 'player')
+                ? Math.min(tx, offsideLine - 1.5)
+                : Math.max(tx, offsideLine + 1.5);
+        }
+
+        return {
+            x: Math.max(3, Math.min(97, tx)),
+            y: Math.max(4, Math.min(96, ty)),
+        };
+    }
+
+    // ─── V4 ball-carrier AI ─────────────────────────────────────────────
+    //
+    // The player who currently owns the ball assesses their surroundings
+    // each V4 drift tick and picks between shoot / through-ball / pass /
+    // dribble / carry. Inputs:
+    //   • Spatial — distance to opp goal, nearest opponent in/out of cone,
+    //     nearest teammate ahead, opponents-near-passing-target
+    //   • Profile — attributes (dribbling, passing, finishing, vision,
+    //     composure) and instructions (runWithBall, longShots, throughBalls,
+    //     crossBall, holdUpBall)
+    //   • Tactics — team push (mentality + counterAttack proxy)
+    //
+    // Each option scores a numeric weight; the highest wins after a small
+    // random jitter. Action executes via the existing MatchFlow event
+    // handlers (so V3/V4 rich animations are reused).
+    //
+    // Disable via `_carrierAutonomy = false` if an outer sim is also
+    // generating events (avoids both layers firing actions for the same
+    // carrier on the same tick).
+    _carrierActV4() {
+        if (!this._carrierAutonomy) return;
+        if (this._kickoffMode) return;
+
+        const carrierId = this._ballOwner;
+        if (carrierId == null) return;
+        const v = this._vis(carrierId);
+        if (!v) return;
+
+        // Pacing — at most one decision every ~900 ms so animations land.
+        const now = performance.now();
+        if (this._lastCarrierActMs && (now - this._lastCarrierActMs) < this._ms(900)) return;
+
+        const team    = carrierId < 100 ? 'player' : 'cpu';
+        const dir     = team === 'player' ? 1 : -1;
+        const oppTeam = team === 'player' ? 'cpu' : 'player';
+        const goalX   = team === 'player' ? 100 : 0;
+
+        // Profile (defaults catch the GK / unset cases).
+        const info = this._playerInfo?.[carrierId] || {};
+        const inst = info.instructions || {};
+        const dribbling = info.dribbling ?? 60;
+        const passing   = info.passing   ?? 60;
+        const finishing = info.finishing ?? 60;
+        const composure = info.composure ?? 60;
+        const vision    = info.vision    ?? 60;
+
+        // ── Spatial reads ───────────────────────────────────────────────
+        const distToGoal      = Math.abs(goalX - v.pitchX);
+        const inCone          = this._nearestInCone(carrierId, { skipGK: true, length: 22, halfWidth: 12 });
+        const nearestOppId    = this._nearestOpponent(carrierId);
+        const distToNearestOp = nearestOppId ? this._distBetween(carrierId, nearestOppId) : Infinity;
+        const passTarget      = this._findPassTarget(carrierId, team);
+        const tbTarget        = this._findThroughBallTarget(carrierId, team);
+
+        // Team tactics proxy from push (-10..+15 range).
+        const teamPush = this._push[team] || 0;
+
+        // Is the carrier facing the opposition goal right now?
+        // Used to demote shoot / through-ball / forward dribble when the
+        // player is back-to-goal (just received a long ball or back-pass).
+        // Carry direction also adapts: a back-to-goal carry becomes a turn
+        // rather than a forward run.
+        const facingFwd = this.facingGoal(carrierId, team);
+
+        // ── Score each option ──────────────────────────────────────────
+        const decisions = [];
+
+        // SHOOT — close enough to goal + has finishing. Long-shooters
+        // extend the range; rarely-shoot players cap it tight. Scoring
+        // is layered so any in-the-box opportunity dominates pass/dribble,
+        // edge-of-box chances still compete, and long-range looks are
+        // selective (only triggered by the longShots:often instruction).
+        const shootRange = inst.longShots === 'often' ? 38
+                         : inst.longShots === 'rarely' ? 20
+                         : 30;
+        if (distToGoal < shootRange && finishing > 45) {
+            let s = (shootRange - distToGoal) * 1.3
+                  + (finishing - 50) * 0.35
+                  + (composure - 60) * 0.18;
+            if (inst.longShots === 'often')  s += 8;
+            if (distToGoal < 22)             s += 6;      // edge of box / D
+            if (distToGoal < 14)             s += 10;     // inside box
+            if (distToGoal < 8)              s += 10;     // 6-yard box — almost forced
+            if (distToNearestOp < 3)         s -= 3;      // closed down (mild penalty)
+            if (teamPush > 4)                s += 3;      // gung-ho team shoots more
+            if (facingFwd === false)         s -= 18;     // back to goal — can't strike cleanly
+            decisions.push({ action: 'shoot', score: s });
+        }
+
+        // THROUGH BALL — teammate beyond the defensive line, in space.
+        if (tbTarget && inst.throughBalls !== 'rarely') {
+            let s = 14 + (vision - 60) * 0.25 + (passing - 60) * 0.15;
+            if (inst.throughBalls === 'often') s += 10;
+            if (facingFwd === false)           s -= 10;   // can't pick out a runner facing back
+            decisions.push({ action: 'through', score: s, target: tbTarget });
+        }
+
+        // PASS — short / safe ball to a free teammate.
+        if (passTarget) {
+            let s = 10 + (passing - 60) * 0.20;
+            if (distToNearestOp < 5) s += 14;             // under pressure → release
+            if (distToNearestOp > 12) s -= 3;             // no urgency
+            if (inst.holdUpBall === 'yes') s += 4;        // link-play forward
+            decisions.push({ action: 'pass', score: s, target: passTarget });
+        }
+
+        // DRIBBLE — defender in the cone + ability/tendency to take on.
+        if (inCone && dribbling > 50) {
+            let s = (dribbling - 50) * 0.45 + 6;
+            if (inst.runWithBall === 'often')  s += 12;
+            if (inst.runWithBall === 'rarely') s -= 12;
+            if (teamPush > 4)                  s += 4;    // gung-ho team
+            if (facingFwd === false)           s -= 8;    // hard to dribble forward facing back
+            decisions.push({ action: 'dribble', score: s });
+        }
+
+        // CARRY — default forward carry; chosen when nothing else scores
+        // strongly. A counter-attacking / direct team prefers carrying
+        // into space over recycling possession. When facing back to goal,
+        // carry doubles as a "turn" — boost its score so the carrier
+        // doesn't try to shoot/pass forward from a bad orientation.
+        {
+            let s = 8;
+            if (teamPush > 4)                 s += 5;     // gung-ho
+            if (!inCone && distToNearestOp > 9) s += 4;   // open lane
+            if (inst.runWithBall === 'often') s += 3;
+            if (facingFwd === false)          s += 10;    // turn is the natural first option
+            decisions.push({ action: 'carry', score: s });
+        }
+
+        // Pick highest score after a small random jitter so close ties
+        // resolve differently each tick.
+        decisions.sort((a, b) => (b.score + Math.random() * 2.5) - (a.score + Math.random() * 2.5));
+        const chosen = decisions[0];
+        this._lastCarrierActMs = now;
+
+        switch (chosen.action) {
+            case 'shoot':   this._carrierShootV4(carrierId, team, finishing, composure); break;
+            case 'through': this._carrierThroughBallV4(carrierId, chosen.target, team); break;
+            case 'pass':    this._carrierPassV4(carrierId, chosen.target, team); break;
+            case 'dribble': this._evDribble({ dribbler: carrierId, team, success: Math.random() < (dribbling / 100) * 0.75 + 0.15 }); break;
+            case 'carry':   this._carrierCarryV4(carrierId, team, dir, facingFwd); break;
+        }
+    }
+
+    // ── V4 helpers ──────────────────────────────────────────────────────
+
+    _distBetween(idA, idB) {
+        const a = this._vis(idA), b = this._vis(idB);
+        if (!a || !b) return Infinity;
+        return Math.hypot(a.pitchX - b.pitchX, a.pitchY - b.pitchY);
+    }
+
+    _nearestOpponent(carrierId) {
+        const team    = carrierId < 100 ? 'player' : 'cpu';
+        const oppTeam = team === 'player' ? 'cpu' : 'player';
+        const v       = this._vis(carrierId);
+        if (!v) return null;
+        let best = null, bestD = Infinity;
+        for (const id of this._ids(oppTeam)) {
+            const o = this._vis(id);
+            if (!o) continue;
+            const d = Math.hypot(o.pitchX - v.pitchX, o.pitchY - v.pitchY);
+            if (d < bestD) { bestD = d; best = id; }
+        }
+        return best;
+    }
+
+    // Best free teammate to receive a short/medium pass. Scoring favours
+    // forward progression, free space (nearest opp distance), and short-
+    // to-medium range.
+    _findPassTarget(carrierId, team) {
+        const v = this._vis(carrierId);
+        if (!v) return null;
+        const dir     = team === 'player' ? 1 : -1;
+        const oppTeam = team === 'player' ? 'cpu' : 'player';
+        const oppIds  = this._ids(oppTeam);
+
+        let best = null, bestScore = -Infinity;
+        for (const id of this._outfield(team)) {
+            if (id === carrierId) continue;
+            const t = this._vis(id);
+            if (!t) continue;
+            // Skip offside teammates — carrier won't casually pass into
+            // an offside position. Reuses the existing checkPassOffside
+            // which already handles the "only in opp half" rule.
+            if (this.checkPassOffside(team, id)) continue;
+            const dx   = (t.pitchX - v.pitchX) * dir;
+            const dist = Math.hypot(t.pitchX - v.pitchX, t.pitchY - v.pitchY);
+            if (dx < -10) continue;                          // no deep back-passes
+            if (dist < 6 || dist > 38) continue;             // passing range
+
+            // Distance to nearest opponent of THIS teammate — "are they free?"
+            let oppGap = Infinity;
+            for (const oid of oppIds) {
+                const o = this._vis(oid);
+                if (!o) continue;
+                const od = Math.hypot(o.pitchX - t.pitchX, o.pitchY - t.pitchY);
+                if (od < oppGap) oppGap = od;
+            }
+
+            const score = dx * 0.45 + oppGap * 1.4 - dist * 0.18;
+            if (score > bestScore) { bestScore = score; best = id; }
+        }
+        return best;
+    }
+
+    // A teammate poised just BEHIND the offside line — they're onside
+    // right now but ready to sprint into the space beyond as the ball
+    // is played. Returns null if no defensive line is established yet
+    // or no candidate sits in the through-ball ribbon.
+    //
+    // Concept: the receiver must be (a) within ~8 units behind the last
+    // defender (the "shoulder") and (b) ahead of the carrier within
+    // passing range. The carrier executes via a sprint-then-pass so
+    // the ball arrives in the space the receiver is running into,
+    // mirroring a real through-ball without ever choosing an offside
+    // target at the moment of release.
+    _findThroughBallTarget(carrierId, team) {
+        const v = this._vis(carrierId);
+        if (!v) return null;
+        const dir  = team === 'player' ? 1 : -1;
+        const line = this.getOffsideLine(team);
+        if (line == null) return null;
+
+        // Ribbon: 8 units behind line, half-unit margin on the onside side
+        // so we never pick a receiver who'd already be flagged offside.
+        const ribbonNear = team === 'player' ? line - 8   : line + 0.5;
+        const ribbonFar  = team === 'player' ? line - 0.5 : line + 8;
+
+        let best = null, bestDx = -Infinity;
+        for (const id of this._outfield(team)) {
+            if (id === carrierId) continue;
+            const t = this._vis(id);
+            if (!t) continue;
+            const inRibbon = (t.pitchX >= ribbonNear && t.pitchX <= ribbonFar);
+            if (!inRibbon) continue;
+            const dx = (t.pitchX - v.pitchX) * dir;
+            if (dx < 4 || dx > 45) continue;                  // sensible passing range
+            if (dx > bestDx) { bestDx = dx; best = id; }
+        }
+        return best;
+    }
+
+    // Carry the ball — usually a forward advance with the ball juggling
+    // at the carrier's feet. When facingFwd === false (player just
+    // received a long ball / back-pass and is oriented backward), the
+    // carry instead becomes a TURNING motion: small forward step plus a
+    // larger lateral movement that brings the carrier's facing around
+    // toward goal for the next tick. Within ~1.5 s the facingGoal
+    // heuristic picks up the new motion vector and the next tick treats
+    // them as facing forward.
+    _carrierCarryV4(carrierId, team, dir, facingFwd = true) {
+        const v = this._vis(carrierId);
+        if (!v) return;
+        let advance, lateral;
+        if (facingFwd === false) {
+            // Turn — small forward step, larger lateral movement.
+            advance = 2 + Math.random() * 3;
+            lateral = (Math.random() < 0.5 ? -1 : 1) * (5 + Math.random() * 5);
+        } else {
+            // Standard forward carry.
+            advance = 7 + Math.random() * 4;
+            lateral = (Math.random() - 0.5) * 4;
+        }
+        const tx = Math.max(3, Math.min(97, v.pitchX + dir * advance));
+        const ty = Math.max(4, Math.min(96, v.pitchY + lateral));
+        this._move(carrierId, tx, ty, 620);
+        this._animBallJuggle(tx, ty, 620);
+    }
+
+    // Fire a pass via the existing _evPass animation. Bumps _ballOwner
+    // through _evPass's internal logic.
+    _carrierPassV4(carrierId, targetId, team) {
+        if (targetId == null) return;
+        this._evPass({ passer: carrierId, receiver: targetId, team });
+    }
+
+    // Through ball: sprint the receiver forward past the defensive line
+    // first, then play the ball ~180 ms later so it meets them in the
+    // space they ran into. Receiver was ONSIDE at the moment the carrier
+    // decided (see _findThroughBallTarget), so this never flags offside.
+    _carrierThroughBallV4(carrierId, targetId, team) {
+        if (targetId == null) return;
+        const tv = this._vis(targetId);
+        if (!tv) {
+            this._evPass({ passer: carrierId, receiver: targetId, team });
+            return;
+        }
+        const dir = team === 'player' ? 1 : -1;
+        const sprintX = Math.max(3, Math.min(97, tv.pitchX + dir * 9));
+        const sprintY = Math.max(4, Math.min(96, tv.pitchY + (Math.random() - 0.5) * 4));
+        // Sprint the runner.
+        this._move(targetId, sprintX, sprintY, 600);
+        // Pass arrives once they're in space — _evPass will refresh the
+        // receiver's pitch position internally so the ball lands at their
+        // new spot (it reads `this._vis(receiver).pitchX/Y` at fire time).
+        setTimeout(() => {
+            this._evPass({ passer: carrierId, receiver: targetId, team });
+        }, this._ms(180));
+    }
+
+    // Shoot: visual goes via _evGoal or _evSave depending on a probability
+    // built from finishing × composure vs a baseline GK rating. Conversion
+    // capped at ~20 % so the wider shoot envelope (V4 carrier AI now shoots
+    // more often) doesn't translate into a goal flood — matching real-football
+    // shot-to-goal ratios of ~10-18 %.
+    _carrierShootV4(carrierId, team, finishing, composure) {
+        const oppTeam = team === 'player' ? 'cpu' : 'player';
+        const goalProb = Math.max(0.05, Math.min(0.20,
+            0.08 + (finishing - 60) * 0.008 + (composure - 60) * 0.005
+        ));
+        if (Math.random() < goalProb) {
+            this._evGoal({ scorer: carrierId, team });
+        } else {
+            this._evSave({ team: oppTeam });
+        }
+    }
+
     // Dedicated fast tick for wide players (wingers, full-backs) — runs 2× faster than driftTick.
     // Wingers get a markedly larger movement zone, modulated by attack/defence phase:
     //   • Attacking  → big lateral runs, push high, cut inside (drift toward Y=50), wider X spread.
@@ -592,7 +1399,9 @@ class MatchFlow {
     _wingerTick() {
         if (this._kickoffMode) return;
         ['player', 'cpu'].forEach(team => {
-            const wideIds = this._outfield(team).filter(id => this._isWide(id));
+            const wideIds = this._outfield(team)
+                .filter(id => this._isWide(id))
+                .filter(id => !this._scriptedIds.has(id));   // scenario script owns these
             if (!wideIds.length) return;
 
             // Per-team attacking pressure (-10..+15). Positive = pushing forward.
@@ -703,6 +1512,7 @@ class MatchFlow {
     _gkTick() {
         if (this._kickoffMode) return;
         [[0, 8, 50], [100, 92, 50]].forEach(([id, hx, hy]) => {
+            if (this._scriptedIds.has(id)) return;   // scenario script owns this GK
             const v = this._vis(id);
             if (!v) return;
             if (Math.abs(v.pitchX - hx) > 5 || Math.abs(v.pitchY - hy) > 14) {
@@ -748,6 +1558,13 @@ class MatchFlow {
 
         this._ballOwner = passId;
         this._animBall(pv.pitchX, pv.pitchY, 90);
+        // Record the receiver's pass-receipt context so facingGoal()
+        // can classify their orientation (back-to-goal vs facing forward).
+        // Captured from the passer's CURRENT position at pass time so the
+        // geometry holds even if the receiver moves during the pass.
+        this._lastReceivedFrom[recvId] = {
+            fromX: pv.pitchX, fromY: pv.pitchY, ts: performance.now(),
+        };
         setTimeout(() => {
             this._ballTo(recvId, 340);
             this._move(recvId, rv.pitchX + (Math.random()-0.5)*5, rv.pitchY + (Math.random()-0.5)*4, 370);
@@ -792,6 +1609,280 @@ class MatchFlow {
 
         // Conceding team kicks off
         setTimeout(() => this._doKickoff(team === 'player' ? 'cpu' : 'player'), 5200);
+    }
+
+    // CM 03/04-style take-on. The carrier looks into their vision cone, picks
+    // the nearest defender, swerves around them, and runs into space toward
+    // their attacking direction. On failure (success=false) the carrier loses
+    // the duel — possession transfer is owned by the sim; we just animate the
+    // dispossession (defender steps up, ball stays put).
+    //
+    // V3-only behaviour. V1/V2 fall back to a simple "ball to dribbler" snap
+    // so the visual stays minimal — matching the pre-feature MatchFlow that
+    // had no dribble handler at all.
+    _evDribble({ dribbler, team, success = true }) {
+        const rich = this.engineVersion === 'V3' || this.engineVersion === 'V4';
+        if (!rich) {
+            // Simple V1/V2 path: resolve a dribbler id (sim or nearest-to-ball
+            // fallback) and just bring the ball to them.
+            let id = dribbler;
+            if (id == null || !this._vis(id)) {
+                const ids = this._outfield(team);
+                const ball = this._ballPos();
+                if (!ids.length || !ball) return;
+                let best = null, bestD = Infinity;
+                for (const i of ids) {
+                    const v = this._vis(i);
+                    if (!v) continue;
+                    const d = Math.hypot(v.pitchX - ball.x, v.pitchY - ball.y);
+                    if (d < bestD) { bestD = d; best = i; }
+                }
+                id = best;
+            }
+            if (id == null) return;
+            const v = this._vis(id);
+            if (!v) return;
+            this._ballOwner = success ? id : null;
+            this._animBall(v.pitchX, v.pitchY, 220);
+            return;
+        }
+        // ── V3 path: rich cone-aware swerve + juggle ────────────────
+        if (dribbler == null || !this._vis(dribbler)) {
+            // Sim didn't pin an id — pick a likely candidate near the ball.
+            const ids = this._outfield(team);
+            const ball = this._ballPos();
+            if (!ids.length || !ball) return;
+            let best = null, bestD = Infinity;
+            for (const id of ids) {
+                const v = this._vis(id);
+                if (!v) continue;
+                const d = Math.hypot(v.pitchX - ball.x, v.pitchY - ball.y);
+                if (d < bestD) { bestD = d; best = id; }
+            }
+            dribbler = best;
+        }
+        if (dribbler == null) return;
+        const v = this._vis(dribbler);
+        if (!v) return;
+
+        this._ballOwner = dribbler;
+        const dir = team === 'player' ? 1 : -1;
+
+        // STEP 0 — Control touch: bring the ball to the dribbler quickly.
+        // Without this, when the dribble event fires for a player who
+        // doesn't currently have the ball (common in the test harness, or
+        // after a midfield turnover), the ball would arc straight to the
+        // swerve endpoint while the dribbler moves laterally — the two
+        // trajectories diverge and it looks broken.
+        this._animBall(v.pitchX, v.pitchY, 110);
+
+        // STEP 0.5 — Failure path: defender wins the duel right after the
+        // touch. Ball stays at the dribbler's feet (the defender steps in
+        // and the sim transfers possession on the next tick).
+        if (!success) {
+            setTimeout(() => {
+                const defender = this._nearestInCone(dribbler, { skipGK: true, length: 24, halfWidth: 13 });
+                if (defender != null) {
+                    const dv0 = this._vis(defender);
+                    const cur = this._vis(dribbler);
+                    if (dv0 && cur) {
+                        this._move(defender, cur.pitchX + dir * 1.5, cur.pitchY, 280);
+                    }
+                }
+            }, this._ms(120));
+            this._applyPush(team, -0.5);
+            return;
+        }
+
+        // Defer the carry sequence until the control touch lands so the
+        // ball is on the dribbler's foot before the swerve animation
+        // starts. Re-read the dribbler's position at fire-time — the
+        // drift tick may have nudged them in the ~110 ms gap.
+        setTimeout(() => {
+            const cur = this._vis(dribbler);
+            if (!cur) return;
+            const sx = cur.pitchX, sy = cur.pitchY;
+
+            // Find the defender to beat NOW (cone is anchored to the
+            // dribbler's current position, so we re-pick to be safe).
+            const defender = this._nearestInCone(dribbler, { skipGK: true, length: 26, halfWidth: 13 });
+            const dv = defender != null ? this._vis(defender) : null;
+
+            // Swerve side — pick the less-crowded flank.
+            const swerveSide = (() => {
+                if (!dv) return Math.random() < 0.5 ? -1 : 1;
+                const oppTeam = team === 'player' ? 'cpu' : 'player';
+                const others = this._ids(oppTeam).filter(id => id !== defender);
+                let leftCrowd = 0, rightCrowd = 0;
+                for (const id of others) {
+                    const ov = this._vis(id);
+                    if (!ov) continue;
+                    const dx = (ov.pitchX - dv.pitchX) * dir;
+                    if (dx < -2 || dx > 8) continue;
+                    if (ov.pitchY < dv.pitchY) leftCrowd++;
+                    else                       rightCrowd++;
+                }
+                return leftCrowd <= rightCrowd ? -1 : 1;
+            })();
+
+            // 2-step animation: lateral swerve past the defender, then a
+            // forward burst into space.
+            const beatX   = dv ? (dv.pitchX + dir * 3.5) : (sx + dir * 8);
+            const beatY   = dv ? (dv.pitchY + swerveSide * 6) : (sy + (Math.random() - 0.5) * 6);
+            const targetX = this._clamp(beatX + dir * 8);
+            const targetY = this._clamp(beatY + (Math.random() - 0.5) * 4);
+
+            // Defender reacts a half-step too late.
+            if (dv) {
+                this._move(defender, dv.pitchX + dir * -0.5, dv.pitchY + swerveSide * 1.5, 360);
+            }
+
+            // Step 1: swerve. Carrier and ball move together; the ball
+            // bobs with a sine wave so it visibly hops along the ground.
+            const ms1 = 360, ms2 = 380;
+            this._move(dribbler, beatX, beatY, ms1);
+            this._animBallJuggle(beatX, beatY, ms1);
+
+            // Step 2: forward burst into space.
+            setTimeout(() => {
+                if (!this._vis(dribbler)) return;
+                this._move(dribbler, targetX, targetY, ms2);
+                this._animBallJuggle(targetX, targetY, ms2);
+            }, this._ms(ms1) + 30);
+        }, this._ms(120));
+
+        this._applyPush(team, 2.0);
+    }
+
+    // 1-on-1 with the keeper. The GK steps out toward the striker; the
+    // striker takes a touch around them (one swerve), then ball goes to
+    // goal — the goal/save outcome is decided by the sim and emitted as
+    // a separate 'goal' or 'save' event right after this one, so we just
+    // play the choreography. V3-only — V1/V2 leave the resolution to the
+    // subsequent goal/save event (no GK rush animation).
+    _evOneOnOne({ striker, team }) {
+        const rich = this.engineVersion === 'V3' || this.engineVersion === 'V4';
+        if (!rich) return;
+        if (striker == null || !this._vis(striker)) {
+            const fwds = this._outfield(team);
+            striker = fwds.length ? fwds[Math.floor(Math.random() * fwds.length)] : null;
+        }
+        if (striker == null) return;
+        const sv = this._vis(striker);
+        if (!sv) return;
+
+        const dir   = team === 'player' ? 1 : -1;
+        const goalX = team === 'player' ? 97 : 3;
+        const oppTeam = team === 'player' ? 'cpu' : 'player';
+        const gkId  = oppTeam === 'player' ? 0 : 100;
+        const gv    = this._vis(gkId);
+
+        this._ballOwner = striker;
+
+        // GK rushes off the line to close the angle (commit ~6 units forward).
+        if (gv) {
+            const rushX = team === 'player'
+                ? this._clamp(gv.pitchX - 6, 80, 95)
+                : this._clamp(gv.pitchX + 6, 5, 20);
+            this._move(gkId, rushX, sv.pitchY + (Math.random() - 0.5) * 4, 420);
+        }
+
+        // Striker swerves around the keeper, then drives at goal. The
+        // sim's _evGoal / _evSave will handle the final ball trajectory.
+        const beatX = this._clamp((gv?.pitchX ?? (goalX + dir * -6)) + dir * 4);
+        const beatY = sv.pitchY + (Math.random() < 0.5 ? -5 : 5);
+        this._move(striker, beatX, beatY, 420);
+        this._animBallJuggle(beatX, beatY, 420);
+
+        this._applyPush(team, 3.0);
+    }
+
+    // Carry-the-ball animation: animate the ball to (toPX, toPY) over ms,
+    // but with a small vertical sine "juggle" so the ball visibly bobs as
+    // it's being knocked along the ground. Replaces any in-flight ball
+    // animation. Independent of _animBall so we don't disturb the simpler
+    // ease used for passes/shots.
+    _animBallJuggle(toPX, toPY, ms = 360) {
+        if (this._ballCancel) this._ballCancel();
+        const ball = this.pitch.ballElement;
+        if (!ball) return;
+        ms = this._ms(ms);
+
+        const fromX = parseFloat(ball.getAttribute('cx'));
+        const fromY = parseFloat(ball.getAttribute('cy'));
+        const to    = this.pitch.getPixelCoords(toPX, toPY);
+
+        let dead = false, raf = null;
+        this._ballCancel = () => {
+            dead = true;
+            if (raf) cancelAnimationFrame(raf);
+            this._ballCancel = null;
+        };
+
+        const t0 = performance.now();
+        // Two full juggle bumps over the duration, ~3px each.
+        const tick = now => {
+            if (dead) return;
+            const t    = Math.min((now - t0) / ms, 1);
+            const ease = t < 0.5 ? 4*t*t*t : 1 - Math.pow(-2*t+2, 3)/2;
+            const bob  = Math.sin(t * Math.PI * 4) * 3 * (1 - t * 0.4);
+            ball.setAttribute('cx', fromX + (to.x - fromX) * ease);
+            ball.setAttribute('cy', (fromY + (to.y - fromY) * ease) - bob);
+            if (t < 1) raf = requestAnimationFrame(tick);
+            else        this._ballCancel = null;
+        };
+        raf = requestAnimationFrame(tick);
+    }
+
+    // Curved shot — quadratic Bézier from (fromX, fromY) → (toX, toY)
+    // with a control point offset PERPENDICULAR to the straight line by
+    // `curveAmount` pitch units (positive = curves toward higher Y in
+    // pixel space, negative = the other side). 0 = laser-straight.
+    // A small height arc layered on top simulates the ball being lifted
+    // off the ground briefly. Cancels any in-flight ball animation.
+    _animBallCurvedShot(fromX, fromY, toX, toY, curveAmount = 0, ms = 500) {
+        if (this._ballCancel) this._ballCancel();
+        const ball = this.pitch.ballElement;
+        if (!ball) return;
+        ms = this._ms(ms);
+
+        // Compute Bézier control point: midpoint offset perpendicular
+        // to the straight line by `curveAmount` pitch units.
+        const midX = (fromX + toX) / 2;
+        const midY = (fromY + toY) / 2;
+        const dx   = toX - fromX, dy = toY - fromY;
+        const len  = Math.hypot(dx, dy) || 1;
+        const perpX = -dy / len, perpY = dx / len;
+        const ctrlX = midX + perpX * curveAmount;
+        const ctrlY = midY + perpY * curveAmount;
+
+        const fromPx = this.pitch.getPixelCoords(fromX, fromY);
+        const toPx   = this.pitch.getPixelCoords(toX, toY);
+        const ctrlPx = this.pitch.getPixelCoords(ctrlX, ctrlY);
+
+        let dead = false, raf = null;
+        this._ballCancel = () => {
+            dead = true;
+            if (raf) cancelAnimationFrame(raf);
+            this._ballCancel = null;
+        };
+
+        const t0 = performance.now();
+        const tick = now => {
+            if (dead) return;
+            const t = Math.min((now - t0) / ms, 1);
+            const u = 1 - t;
+            // Quadratic Bézier: B(t) = (1−t)²P₀ + 2(1−t)t P₁ + t²P₂
+            const x = u*u * fromPx.x + 2*u*t * ctrlPx.x + t*t * toPx.x;
+            const y = u*u * fromPx.y + 2*u*t * ctrlPx.y + t*t * toPx.y;
+            // Vertical lift — sine arc, peak ~half-flight.
+            const arcH = 10 * Math.sin(Math.PI * t);
+            ball.setAttribute('cx', x);
+            ball.setAttribute('cy', y - arcH);
+            if (t < 1) raf = requestAnimationFrame(tick);
+            else        this._ballCancel = null;
+        };
+        raf = requestAnimationFrame(tick);
     }
 
     _evChance({ team, x, y }) {

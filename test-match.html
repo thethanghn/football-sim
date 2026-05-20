@@ -1,0 +1,1012 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Match Engine Test Harness</title>
+    <style>
+        :root { color-scheme: dark; }
+        * { box-sizing: border-box; }
+        body {
+            margin: 0; padding: 0;
+            background: #0e1320;
+            color: #e2e8f0;
+            font-family: 'Segoe UI', system-ui, sans-serif;
+            font-size: 13px;
+        }
+        .harness {
+            display: grid;
+            grid-template-columns: 280px 1fr;
+            grid-template-rows: auto 1fr;
+            grid-template-areas:
+                "header header"
+                "sidebar pitch";
+            min-height: 100vh;
+        }
+        header.bar {
+            grid-area: header;
+            background: linear-gradient(180deg, #1e2a45, #131a2d);
+            padding: 10px 16px;
+            display: flex; align-items: center; gap: 12px;
+            border-bottom: 1px solid #2a3854;
+        }
+        header.bar h1 {
+            margin: 0; font-size: 14px; letter-spacing: 1px;
+            text-transform: uppercase; color: #ffd700;
+            font-weight: 800;
+        }
+        header.bar .meta {
+            color: #94a3b8; font-size: 11px; font-family: monospace;
+        }
+        aside.controls {
+            grid-area: sidebar;
+            background: #131a2d;
+            padding: 14px;
+            border-right: 1px solid #2a3854;
+            overflow-y: auto;
+        }
+        main.pitch-wrap {
+            grid-area: pitch;
+            background: #0e1320;
+            padding: 16px;
+            display: flex; flex-direction: column; gap: 12px;
+        }
+        .pitch-box {
+            position: relative;
+            background: #1a7a1a;
+            border: 1px solid #2a3854;
+            border-radius: 4px;
+            overflow: hidden;
+            /* FIFA pitch ratio — 105 m × 68 m. Matches PitchRenderer's
+               internal canvas (800 × 532 viewBox) so the SVG fills the
+               box without letterboxing. */
+            aspect-ratio: 105 / 68;
+            max-width: 100%;
+        }
+        #pitchSVG { width: 100%; height: 100%; display: block; }
+
+        h2 {
+            font-size: 11px; letter-spacing: 1.2px; text-transform: uppercase;
+            color: #ffd700; margin: 14px 0 6px;
+            border-bottom: 1px solid #2a3854; padding-bottom: 3px;
+        }
+        h2:first-child { margin-top: 0; }
+        .row { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
+        button {
+            background: #1e2a45;
+            color: #e2e8f0;
+            border: 1px solid #2a3854;
+            border-radius: 3px;
+            padding: 6px 10px;
+            font-size: 12px;
+            font-family: inherit;
+            cursor: pointer;
+            transition: all 0.12s;
+        }
+        button:hover { background: #2a3854; border-color: #ffd700; }
+        button.active {
+            background: #ffd700; color: #131a2d; border-color: #ffd700; font-weight: 700;
+        }
+        button.danger { border-color: #b91c1c; color: #fca5a5; }
+        button.danger:hover { background: #b91c1c; color: #fff; }
+        .full { width: 100%; }
+        .scoreboard {
+            display: flex; align-items: center; justify-content: center; gap: 14px;
+            background: #131a2d; border: 1px solid #2a3854; border-radius: 4px;
+            padding: 8px 14px;
+            font-family: monospace;
+        }
+        .scoreboard .team { font-weight: 700; font-size: 14px; }
+        .scoreboard .score { font-size: 22px; color: #ffd700; font-weight: 800; min-width: 60px; text-align: center; }
+        .scoreboard .home { color: #93c5fd; }
+        .scoreboard .away { color: #fca5a5; }
+        .scoreboard .clock { color: #94a3b8; font-size: 12px; margin-left: 10px; }
+
+        .legend {
+            font-size: 10.5px; color: #94a3b8; line-height: 1.5;
+            background: #0e1320; border: 1px solid #2a3854; border-radius: 3px;
+            padding: 6px 8px;
+        }
+        .kbd {
+            display: inline-block; padding: 1px 4px;
+            background: #2a3854; border-radius: 2px;
+            font-family: monospace; font-size: 10px;
+            color: #ffd700;
+        }
+        .events-feed {
+            background: #131a2d; border: 1px solid #2a3854;
+            border-radius: 4px;
+            padding: 8px;
+            font-family: monospace;
+            font-size: 11px;
+            color: #94a3b8;
+            max-height: 140px;
+            overflow-y: auto;
+        }
+        .events-feed div { padding: 2px 0; border-bottom: 1px dotted #2a3854; }
+        .events-feed div:last-child { border: none; }
+        .events-feed .ev-home { color: #93c5fd; }
+        .events-feed .ev-away { color: #fca5a5; }
+    </style>
+</head>
+<body>
+    <div class="harness">
+        <header class="bar">
+            <h1>⚽ Match Engine Test Harness</h1>
+            <span class="meta" id="harnessMeta">—</span>
+        </header>
+
+        <aside class="controls">
+            <h2>Movement engine</h2>
+            <div class="row">
+                <button data-engine="V1" class="engine-btn">V1 — legacy</button>
+                <button data-engine="V2" class="engine-btn">V2 — CM 03/04</button>
+            </div>
+            <div class="row">
+                <button data-engine="V3" class="engine-btn">V3 — experimental</button>
+                <button data-engine="V4" class="engine-btn">V4 — real life</button>
+            </div>
+            <div class="legend">
+                <b>V4</b> (default) — phase-aware shape: back/mid/fwd lines
+                move together, compact when defending, stretch when attacking,
+                tilt toward the ball's lane. <b>V3</b> = V2 drift + cone/dribble
+                animations. V1/V2 use the simpler home-drift model.
+            </div>
+
+            <h2>Speed</h2>
+            <div class="row">
+                <button data-speed="slow"   class="speed-btn">Slow</button>
+                <button data-speed="normal" class="speed-btn active">Normal</button>
+                <button data-speed="fast"   class="speed-btn">Fast</button>
+            </div>
+
+            <h2>Debug</h2>
+            <div class="row">
+                <button id="debugToggle" class="full">Debug cones: OFF</button>
+            </div>
+            <div class="legend">
+                Cones drawn in front of every outfielder. Blue = home, red = away.
+                Toggle wires into <span class="kbd">localStorage.fsim_debug</span>.
+            </div>
+
+            <h2>Auto event tick</h2>
+            <div class="row">
+                <button id="autoTickToggle" class="full active">Auto events: ON</button>
+            </div>
+            <div class="legend">
+                Mirrors the real game's <span class="kbd">runMatch</span> tick —
+                fires a random weighted event every ~600 ms × speed. Turn off
+                to drive the engine with manual triggers only.
+            </div>
+
+            <h2>Trigger events</h2>
+            <div class="row">
+                <button data-ev="pass">Random pass</button>
+                <button data-ev="dribble">Dribble</button>
+            </div>
+            <div class="row">
+                <button data-ev="one-on-one">1-on-1</button>
+                <button data-ev="corner">Corner</button>
+            </div>
+            <div class="row">
+                <button data-ev="throwin">Throw-in</button>
+                <button data-ev="freekick">Free kick</button>
+            </div>
+            <div class="row">
+                <button data-ev="goal-home" style="border-color:#93c5fd;color:#93c5fd;">GOAL home</button>
+                <button data-ev="goal-away" style="border-color:#fca5a5;color:#fca5a5;">GOAL away</button>
+            </div>
+            <div class="legend">
+                Each button fires the corresponding MatchFlow event with a
+                random pair of players. Use this to A/B the animation paths.
+            </div>
+
+            <h2>Tactics</h2>
+            <div class="row">
+                <button data-push="push-home">Push home</button>
+                <button data-push="push-away">Push away</button>
+            </div>
+            <div class="row">
+                <button data-push="balance">Balance</button>
+            </div>
+
+            <h2>Match</h2>
+            <div class="row">
+                <button id="newSquads" class="full">🎲 Generate new squads</button>
+            </div>
+            <div class="row">
+                <button id="restartMatch" class="full danger">⟳ Restart match</button>
+            </div>
+
+            <h2>Scenarios</h2>
+            <div class="row">
+                <button id="scenarioGoalFromGK" class="full">🎬 GK → CB → LB → ST → ⚽</button>
+            </div>
+            <div class="row">
+                <button id="scenarioLongBallShot" class="full">🎬 GK long ball → CF → shot vs GK</button>
+            </div>
+            <div class="legend">
+                Deterministic choreographed moves. Each freezes only the
+                involved players (the rest keep drifting via V4), resets
+                positions, then plays the sequence. Scenario 2 randomises
+                the keeper's reaction — catch / parry / fingertip / clean
+                miss — so each run looks different.
+            </div>
+        </aside>
+
+        <main class="pitch-wrap">
+            <div class="scoreboard">
+                <span class="team home" id="homeName">Home</span>
+                <span class="score"><span id="homeScore">0</span> – <span id="awayScore">0</span></span>
+                <span class="team away" id="awayName">Away</span>
+                <span class="clock" id="clock">00:00</span>
+            </div>
+            <div class="pitch-box"><div id="pitchSVG"></div></div>
+            <div class="events-feed" id="eventsFeed"></div>
+        </main>
+    </div>
+
+    <!-- Block football-sim.js's auto-bootstrap so we can drive the engine ourselves -->
+    <script>
+        // The real game's bootstrap waits on window.__screensReady. By
+        // setting it to a never-resolving promise BEFORE football-sim.js
+        // loads, we keep the classes defined globally but prevent the
+        // full FootballSimulator construction from running.
+        window.__screensReady = new Promise(() => {});
+        // Stub GameStorage so any incidental calls don't blow up.
+        window.GameStorage = new Proxy({}, { get: () => () => null });
+        // Audio singleton stub — football-sim's bootstrap path doesn't fire,
+        // but Team / MatchFlow internals occasionally poke `this.audio?.x()`.
+        window.audio = new Proxy({}, { get: () => () => {} });
+    </script>
+
+    <script src="https://cdn.jsdelivr.net/npm/@svgdotjs/svg.js@3.2.4/dist/svg.min.js"></script>
+    <script src="random.js?v=156"></script>
+    <!-- seed-data.js was extracted from football-sim.js by an external
+         refactor (Apr 2026). Football-sim.js now reads NATIONS /
+         NATION_CODE_TO_NAME / SLOT_POSITIONS / POSITION_SECONDARY_POOL /
+         PERSONALITY_DESCRIPTIONS via the global `SEED_DATA` object that
+         this file populates. Must load BEFORE both football-sim.js AND
+         onboarding-data.js (the latter hydrates SEA_NATIONS name pools
+         from SEED_DATA). -->
+    <script src="seed-data.js?v=156"></script>
+    <script src="screens/onboarding-data.js?v=156"></script>
+    <script src="zone-strength.js?v=156"></script>
+    <script src="personality-system.js?v=156"></script>
+    <script src="game-flow.js?v=156"></script>
+    <script src="football-sim.js?v=156"></script>
+
+    <script>
+    (() => {
+        // ───────────────────────── Test harness ─────────────────────────
+        // Builds two random 11-vs-11 squads, mounts them on the pitch SVG,
+        // and exposes the MatchFlow event surface to the control panel.
+
+        const FORMATION = '442';
+        const slotsHome = Team.SLOT_POSITIONS[FORMATION];
+        const slotsAway = Team.SLOT_POSITIONS[FORMATION];
+        const homeColor = '#CC0000';
+        const awayColor = '#1133CC';
+
+        const pitch = new PitchRenderer();
+        const anim  = new AnimationEngine(pitch);
+        const flow  = new MatchFlow(pitch, anim);
+
+        let state = { homeScore: 0, awayScore: 0, t0: 0, homeName: '', awayName: '' };
+
+        function buildLineup(slots, color, idBase, jerseyName) {
+            // Generate a few extra than 11 so we can pick the right
+            // natural-position fit per slot, then trim.
+            const roster = Team.createRoster(color, { count: 16 });
+            const used = new Set();
+            const lineup = [];
+            for (const slot of slots) {
+                let best = null, bestScore = -Infinity;
+                for (const p of roster) {
+                    if (used.has(p.id)) continue;
+                    const s = (p.overall || 60) * (Team._rolePenalty?.(p, slot) ?? 1);
+                    if (s > bestScore) { bestScore = s; best = p; }
+                }
+                if (best) { used.add(best.id); lineup.push(best); }
+            }
+            // Re-id for the pitch slot space (0-10 for home, 100-110 for away)
+            return lineup.map((p, i) => ({ ...p, position: slots[i], naturalPosition: p.position, _pitchId: idBase + i }));
+        }
+
+        function paintSquads() {
+            // Tear down any prior pitch + state
+            pitch.createPitchSVG('pitchSVG');
+
+            const home = buildLineup(slotsHome, homeColor, 0, 'home');
+            const away = buildLineup(slotsAway, awayColor, 100, 'away');
+
+            const homePositions = pitch.calculatePositions(parseFormation(FORMATION), 1);
+            const awayPositions = pitch.calculatePositions(parseFormation(FORMATION), 2);
+
+            home.forEach((p, i) => {
+                pitch.renderPlayer(i, homePositions[i].x, homePositions[i].y, p.number, homeColor, lastName(p.name));
+            });
+            away.forEach((p, i) => {
+                pitch.renderPlayer(100 + i, awayPositions[i].x, awayPositions[i].y, p.number, awayColor, lastName(p.name));
+            });
+            pitch.renderBall(50, 50);
+
+            // Wire MatchFlow's id→player info so drift respects instructions + pace
+            const infoMap = {};
+            home.forEach((p, i) => { infoMap[i] = p; });
+            away.forEach((p, i) => { infoMap[100 + i] = p; });
+            flow.setPlayerInfo(infoMap);
+            flow.init(homePositions, awayPositions);
+
+            // Team & score
+            state.homeName = `Home XI`;
+            state.awayName = `Away XI`;
+            document.getElementById('homeName').textContent = state.homeName;
+            document.getElementById('awayName').textContent = state.awayName;
+            state.homeScore = 0; state.awayScore = 0;
+            renderScore();
+
+            // Reset push + kickoff
+            flow._push = { player: 0, cpu: 0 };
+            flow._ballOwner = null;
+            flow.start();
+            state.t0 = performance.now();
+
+            log(`🟢 Match restart — engine ${flow.engineVersion}, formation ${FORMATION}`, 'sys');
+
+            // Resume auto-event ticking if it was on (it is by default).
+            stopAutoTick();
+            const autoOn = !document.getElementById('autoTickToggle')
+                || document.getElementById('autoTickToggle').classList.contains('active');
+            if (autoOn) startAutoTick();
+            if (typeof refreshAutoLabel === 'function') refreshAutoLabel();
+        }
+
+        function parseFormation(name) {
+            // '442' → [1, 4, 4, 2]
+            return [1, ...name.split('').map(n => parseInt(n, 10))];
+        }
+        function lastName(name) {
+            return (name || '').trim().split(/\s+/).pop();
+        }
+
+        function renderScore() {
+            document.getElementById('homeScore').textContent = state.homeScore;
+            document.getElementById('awayScore').textContent = state.awayScore;
+        }
+
+        function tickClock() {
+            const ms = performance.now() - state.t0;
+            const total = Math.floor(ms / 1000);
+            const m = String(Math.floor(total / 60)).padStart(2, '0');
+            const s = String(total % 60).padStart(2, '0');
+            document.getElementById('clock').textContent = `${m}:${s}`;
+            document.getElementById('harnessMeta').textContent =
+                `engine=${flow.engineVersion} · speed=${currentSpeedLabel()} · debug=${isDebugOn() ? 'on' : 'off'}`;
+        }
+        setInterval(tickClock, 250);
+
+        function log(msg, kind = 'sys') {
+            const feed = document.getElementById('eventsFeed');
+            const el = document.createElement('div');
+            const cls = kind === 'home' ? 'ev-home' : kind === 'away' ? 'ev-away' : '';
+            if (cls) el.className = cls;
+            el.textContent = msg;
+            feed.insertBefore(el, feed.firstChild);
+            // Keep last 20 entries
+            while (feed.children.length > 20) feed.removeChild(feed.lastChild);
+        }
+
+        // ─────────────────── Event triggers ───────────────────
+        function randHomeId() { return Math.floor(Math.random() * 11); }
+        function randAwayId() { return 100 + Math.floor(Math.random() * 11); }
+        function randHomeOutfield() { return 1 + Math.floor(Math.random() * 10); }
+        function randAwayOutfield() { return 101 + Math.floor(Math.random() * 10); }
+
+        function fireEvent(name) {
+            const homeAttack = Math.random() < 0.5;
+            const team = homeAttack ? 'player' : 'cpu';
+            const att = homeAttack ? randHomeOutfield : randAwayOutfield;
+            const def = homeAttack ? randAwayOutfield : randHomeOutfield;
+
+            switch (name) {
+                case 'pass': {
+                    const p1 = att(), p2 = att();
+                    flow.onEvent('pass', { passer: p1, receiver: p2 === p1 ? (p2 + 1) : p2, team });
+                    log(`${team === 'player' ? '🔵' : '🔴'} Pass ${p1} → ${p2}`, team === 'player' ? 'home' : 'away');
+                    break;
+                }
+                case 'dribble':
+                    flow.onEvent('dribble', { dribbler: att(), team, success: true });
+                    log(`${team === 'player' ? '🔵' : '🔴'} Dribble`, team === 'player' ? 'home' : 'away');
+                    break;
+                case 'one-on-one':
+                    flow.onEvent('one-on-one', { striker: att(), team });
+                    setTimeout(() => {
+                        // Resolve the shot ~600ms after the choreography
+                        const goal = Math.random() < 0.5;
+                        if (goal) {
+                            flow.onEvent('goal', { scorer: att(), team });
+                            if (team === 'player') state.homeScore++; else state.awayScore++;
+                            renderScore();
+                            log(`${team === 'player' ? '⚽ HOME' : '⚽ AWAY'} scores from 1-on-1!`, team === 'player' ? 'home' : 'away');
+                        } else {
+                            flow.onEvent('save', { team: team === 'player' ? 'cpu' : 'player' });
+                            log(`🧤 GK saves the 1-on-1`, 'sys');
+                        }
+                    }, 700);
+                    log(`${team === 'player' ? '🔵' : '🔴'} 1-on-1 with keeper`, team === 'player' ? 'home' : 'away');
+                    break;
+                case 'corner':
+                    flow.onEvent('corner', { team });
+                    log(`${team === 'player' ? '🔵' : '🔴'} Corner kick`, team === 'player' ? 'home' : 'away');
+                    break;
+                case 'throwin':
+                    flow.onEvent('throwin', { team, sideY: Math.random() < 0.5 ? 2 : 98, throwX: 20 + Math.random() * 60 });
+                    log(`${team === 'player' ? '🔵' : '🔴'} Throw-in`, team === 'player' ? 'home' : 'away');
+                    break;
+                case 'freekick':
+                    flow.onEvent('freekick', { team, x: 50 + (Math.random() - 0.5) * 30, y: 20 + Math.random() * 60 });
+                    log(`${team === 'player' ? '🔵' : '🔴'} Free kick`, team === 'player' ? 'home' : 'away');
+                    break;
+                case 'goal-home':
+                    flow.onEvent('goal', { scorer: randHomeOutfield(), team: 'player' });
+                    state.homeScore++; renderScore();
+                    log(`⚽ HOME scores!`, 'home');
+                    break;
+                case 'goal-away':
+                    flow.onEvent('goal', { scorer: randAwayOutfield(), team: 'cpu' });
+                    state.awayScore++; renderScore();
+                    log(`⚽ AWAY scores!`, 'away');
+                    break;
+            }
+        }
+
+        // ─────────────────── Auto event tick ──────────────────
+        // Mirrors FootballSimulator.runMatch's event tick: every ~600 ms ×
+        // speed multiplier, fire a random weighted event so the test page
+        // feels like a live match in progress. Toggle pauses the loop;
+        // manual trigger buttons keep working in both modes.
+        const AUTO_EVENT_WEIGHTS = [
+            { ev: 'pass',       w: 56 },
+            { ev: 'dribble',    w: 18 },
+            { ev: 'throwin',    w: 10 },
+            { ev: 'corner',     w:  6 },
+            { ev: 'freekick',   w:  6 },
+            { ev: 'one-on-one', w:  4 },
+        ];
+        const AUTO_TOTAL = AUTO_EVENT_WEIGHTS.reduce((a, b) => a + b.w, 0);
+        function pickAutoEvent() {
+            let r = Math.random() * AUTO_TOTAL;
+            for (const e of AUTO_EVENT_WEIGHTS) {
+                r -= e.w;
+                if (r <= 0) return e.ev;
+            }
+            return 'pass';
+        }
+
+        let autoTickHandle = null;
+        function autoTickFire() {
+            if (autoTickHandle == null) return;
+            fireEvent(pickAutoEvent());
+            // Re-read speedMult each tick so changing speed live takes effect.
+            const speedMult = flow._speedMult || 1;
+            autoTickHandle = setTimeout(autoTickFire, 600 * speedMult);
+        }
+        function startAutoTick() {
+            if (autoTickHandle != null) return;
+            // Small initial delay so the kick-off animation has a moment.
+            autoTickHandle = setTimeout(autoTickFire, 1200);
+        }
+        function stopAutoTick() {
+            if (autoTickHandle != null) {
+                clearTimeout(autoTickHandle);
+                autoTickHandle = null;
+            }
+        }
+
+        // ─────────────────── Scripted scenario ────────────────
+        // Deterministic choreography: ball starts on the home GK, then is
+        // worked from GK → CB → LB → ST and finished past the keeper.
+        // Background drift is frozen via _kickoffMode so the scripted
+        // positions stick; auto-tick is stopped for the duration. All
+        // delays are scaled by the current speed multiplier so animations
+        // match wall-clock timing across slow/normal/fast.
+        function runScenarioGoalFromGK() {
+            const m = flow._speedMult || 1;
+            const at = (ms, fn) => setTimeout(fn, ms * m);
+
+            // Capture state to restore at end.
+            const wasAutoOn = autoTickHandle != null;
+            stopAutoTick();
+            if (flow._ballCancel) flow._ballCancel();
+
+            // Lock ONLY the players this scenario explicitly choreographs.
+            // Every other player keeps drifting via V4 (or whichever engine
+            // is selected) — so the scene has live off-ball movement
+            // around the scripted action.
+            const SCRIPTED = [0, 1, 2, 9, 100, 102, 105, 106, 109];
+            flow._scriptedIds = new Set(SCRIPTED);
+
+            // Move everyone home, place ball on the GK.
+            const homePos = pitch.calculatePositions(parseFormation(FORMATION), 1);
+            const awayPos = pitch.calculatePositions(parseFormation(FORMATION), 2);
+            for (let i = 0; i < 11; i++) {
+                flow._move(i,       homePos[i].x, homePos[i].y, 500);
+                flow._move(100 + i, awayPos[i].x, awayPos[i].y, 500);
+            }
+            flow._ballOwner = 0;
+            flow._animBall(homePos[0].x, homePos[0].y, 500);
+            state.homeScore = 0; state.awayScore = 0; renderScore();
+            log('🎬 SCENARIO — ball with home GK', 'sys');
+
+            // ① GK plays the nearest CB (slot 2 — top-side centre back).
+            at(800, () => {
+                log('① GK plays out to the CB', 'home');
+                flow.onEvent('pass', { passer: 0, receiver: 2, team: 'player' });
+            });
+
+            // ② Opp striker presses, CB carries forward to meet him.
+            at(1700, () => {
+                log('② Striker presses — CB drives forward', 'sys');
+                flow._move(109, 45, 30, 1100);   // CPU striker shutting down
+                flow._move(2,   40, 36, 1100);   // home CB carrying ball
+                flow._animBallJuggle(40, 36, 1100);
+            });
+
+            // ③ About to clash — CB switches play to the LB.
+            at(2900, () => {
+                log('③ Switch out to the LB', 'home');
+                flow.onEvent('pass', { passer: 2, receiver: 1, team: 'player' });
+            });
+
+            // ④ LB drives up the touchline with the ball.
+            at(3500, () => {
+                log('④ LB driving up the touchline', 'home');
+                flow._move(1, 50, 10, 1300);
+                flow._animBallJuggle(50, 10, 1300);
+            });
+
+            // ⑤ Nearest opp winger + central mid converge until ~3 units away.
+            at(3800, () => {
+                log('⑤ Winger and CM closing him down', 'away');
+                flow._move(105, 47, 11, 1100);   // CPU LM hugging the line
+                flow._move(106, 49, 18, 1100);   // CPU CM diagonally
+            });
+
+            // ⑥ Forward sits on the offside line in a clear straight pass
+            //    lane — LB threads it through.
+            at(5100, () => {
+                log('⑥ Threaded ball to the forward', 'home');
+                flow.onEvent('pass', { passer: 1, receiver: 9, team: 'player' });
+            });
+
+            // ⑦ Nearest CB steps up to challenge the forward.
+            at(5700, () => {
+                log('⑦ CB stepping up to challenge', 'away');
+                flow._move(102, 76, 28, 800);
+            });
+
+            // ⑧ Forward dribbles past the CB (cone-aware swerve in V3/V4).
+            at(6500, () => {
+                log('⑧ Forward takes him on…', 'home');
+                flow.onEvent('dribble', { dribbler: 9, team: 'player', success: true });
+            });
+
+            // ⑨ Drive into the penalty area.
+            at(7900, () => {
+                log('⑨ Driving into the box', 'home');
+                flow._move(9, 88, 47, 900);
+                flow._animBallJuggle(88, 47, 900);
+            });
+
+            // ⑩ Keeper rushes out — striker shoots — ball beats him.
+            at(8900, () => {
+                log('⑩ Keeper out — shot!', 'sys');
+                flow._move(100, 85, 50, 380);    // CPU GK rushing the angle
+                setTimeout(() => {
+                    flow.onEvent('goal', { scorer: 9, team: 'player' });
+                    state.homeScore++;
+                    renderScore();
+                    log('⚽ GOAL — ball curls past the keeper into the net', 'home');
+                }, 350 * m);
+            });
+
+            // Cleanup — release the scripted locks, restore auto-tick if it
+            // was on. Off-ball players were never paused, so nothing to
+            // un-freeze here.
+            at(13500, () => {
+                flow._scriptedIds.clear();
+                if (wasAutoOn) {
+                    startAutoTick();
+                    refreshAutoLabel();
+                }
+                log('🎬 Scenario complete — engine resumes', 'sys');
+            });
+        }
+
+        // ─────────────────── Scripted scenario 2 ────────────────
+        // GK launches a long ball to the CF; CF strikes for goal; opp GK
+        // reaches and the outcome is randomised across catch / parry /
+        // fingertip-but-still-goal / clean miss. The bounce on a parry
+        // applies a small physics-y deceleration so the ball settles
+        // naturally instead of teleport-stopping.
+        function runScenarioLongBallShot() {
+            const m = flow._speedMult || 1;
+            const at = (ms, fn) => setTimeout(fn, ms * m);
+
+            const wasAutoOn = autoTickHandle != null;
+            stopAutoTick();
+            if (flow._ballCancel) flow._ballCancel();
+
+            // Only GKs + the CF are scripted; the rest drift naturally
+            // (back four shifts up, mids find pockets, etc.).
+            const SCRIPTED = [0, 10, 100];
+            flow._scriptedIds = new Set(SCRIPTED);
+
+            const homePos = pitch.calculatePositions(parseFormation(FORMATION), 1);
+            const awayPos = pitch.calculatePositions(parseFormation(FORMATION), 2);
+            for (let i = 0; i < 11; i++) {
+                flow._move(i,       homePos[i].x, homePos[i].y, 500);
+                flow._move(100 + i, awayPos[i].x, awayPos[i].y, 500);
+            }
+            flow._ballOwner = 0;
+            flow._animBall(homePos[0].x, homePos[0].y, 500);
+            state.homeScore = 0; state.awayScore = 0; renderScore();
+            log('🎬 SCENARIO 2 — GK launches a long ball', 'sys');
+
+            // Shared state between stages (set in the shot stage, read by
+            // the GK outcome stage).
+            let shotEndX = 100, shotEndY = 50, outcomeRoll = 0;
+
+            // ① GK winds up — small step forward
+            at(700, () => {
+                log('① GK winds up the long ball…', 'home');
+                flow._move(0, 13, 50, 250);
+            });
+
+            // ② Long ball arcs forward to the CF (slot 10, bottom ST).
+            at(1100, () => {
+                const cf = homePos[10];
+                log('② Long ball forward — picking out the CF', 'home');
+                flow._ballOwner = 0;
+                flow._animBall(cf.x, cf.y, 1100, true);     // long, arced
+                flow._ballOwner = null;                     // in flight
+                flow._move(10, cf.x + 3, cf.y - 3, 700);    // CF adjusts
+            });
+
+            // Shooter Y captured at shot time so the GK angle-cover and
+            // outcome stages can use it. Initialised here so the closure
+            // sees the variable from all later `at(...)` callbacks.
+            let shooterX = 82, shooterY = 50;
+
+            // ③ CF receives — check facing, settle the ball
+            at(2350, () => {
+                // The long ball was launched via raw _animBall (no _evPass),
+                // so _lastReceivedFrom never auto-populated. Set it at the
+                // moment of receive so Tier 1 of facingGoal classifies this
+                // as a long ball from deep (passer at GK position behind the
+                // receiver and distance > 30 → back to goal).
+                flow._lastReceivedFrom[10] = {
+                    fromX: homePos[0].x, fromY: homePos[0].y,
+                    ts: performance.now(),
+                };
+                const facing = flow.facingGoal?.(10, 'player');
+                const label = facing === false ? 'BACK to goal'
+                            : facing === true  ? 'facing goal'
+                            :                    'unknown';
+                log(`③ CF receives (${label}) — controlling…`, 'home');
+                flow._ballOwner = 10;
+                // Settle the ball — small step toward where ball landed.
+                const cf = homePos[10];
+                flow._move(10, cf.x + 2, cf.y - 2, 200);
+            });
+
+            // ③.5 Turn animation — if facing back, the CF rotates by
+            // sweeping laterally + forward over three short steps. The
+            // chain of moves looks like a body-rotation under the ball.
+            at(2600, () => {
+                const facing = flow.facingGoal?.(10, 'player');
+                if (facing === false) {
+                    log('   …turning under the ball to face goal…', 'home');
+                    performTurnAnimation(10, 'player', flow._speedMult || 1);
+                }
+                // If already facing forward, we silently skip — the small
+                // settle step from stage ③ doubles as the touch and the
+                // stride below picks up immediately.
+            });
+
+            // ④ CF strides toward shooting position (extra room reserved
+            // so the turn animation has time to complete)
+            at(3350, () => {
+                log('④ CF strides forward into shooting range', 'home');
+                const cf = homePos[10];
+                shooterX = 82;
+                shooterY = cf.y - 6;
+                flow._move(10, shooterX, shooterY, 280);
+            });
+
+            // ⑤ CF shoots — curved trajectory by player attribute,
+            //    GK steps to cover the angle to the goal mouth
+            at(3680, () => {
+                outcomeRoll = Math.random();
+                shotEndX = 100;
+                shotEndY = 45 + Math.random() * 10;        // 45..55
+
+                // Read shooter's profile from MatchFlow's player info.
+                const info = flow._playerInfo?.[10] || {};
+                const crossing  = info.crossing  ?? 60;
+                const finishing = info.finishing ?? 60;
+
+                // Curve magnitude: higher crossing → more bend.
+                //   crossing 50 → ~1 unit curve  (basically straight)
+                //   crossing 70 → ~5 units       (slight bend)
+                //   crossing 90 → ~9 units       (pronounced banana)
+                // Direction random, but biased AWAY from the GK's nearest
+                // post so it visibly tries to beat the angle-cover.
+                const curveMag = Math.max(0, (crossing - 50) / 40) * 9;
+                const curveDir = shotEndY > 50 ? -1 : 1;   // away from far post
+                const curveAmount = curveMag * curveDir * (0.5 + Math.random() * 0.5);
+
+                // Shot duration — lower finishing = slightly slower / wonkier.
+                const shotMs = 540 - Math.max(0, (finishing - 60)) * 1.5;
+
+                log(`⑤ …and shoots! (curve ${curveAmount.toFixed(1)})`, 'home');
+                flow._animBallCurvedShot(shooterX, shooterY,
+                    shotEndX, shotEndY, curveAmount, shotMs);
+                flow._ballOwner = null;
+
+                // GK covers the angle to goal mouth: stands on the line
+                // from shooter to goal centre, 3 units in front of the
+                // goal line. Narrows the angle the shooter sees.
+                const gkX = 95;
+                const goalCentreY = 50;
+                const t = (gkX - shooterX) / (100 - shooterX);
+                const gkY = shooterY + (goalCentreY - shooterY) * t;
+                flow._move(100, gkX, Math.max(36, Math.min(64, gkY)), 320);
+            });
+
+            // ⑥ GK outcome — fired ~mid-flight so the ball is around the
+            //    box edge when the keeper's reach is decided.
+            at(3970, () => {
+                if (outcomeRoll < 0.22) {
+                    // CATCH — clean handle, GK keeps it.
+                    log('⑥ GK gets a strong hand to it — clean catch!', 'away');
+                    if (flow._ballCancel) flow._ballCancel();
+                    const gkV = flow._vis(100);
+                    if (gkV) {
+                        flow._animBall(gkV.pitchX, gkV.pitchY, 180);
+                        flow._ballOwner = 100;
+                    }
+                } else if (outcomeRoll < 0.58) {
+                    // PARRY — ball bounces off GK, decelerating physics
+                    log('⑥ GK parries — bouncing loose!', 'away');
+                    parryBounce(92, shotEndY, m);
+                } else if (outcomeRoll < 0.72) {
+                    // FINGERTIP-BUT-GOAL — touched on way through but still in
+                    log('⑥ GK gets a fingertip but it\'s in!', 'home');
+                    deflectedGoal(shotEndX, shotEndY, m);
+                } else {
+                    // CLEAN GOAL — keeper beaten, ball completes original trajectory
+                    log('⑥ Past the keeper — net bulging!', 'home');
+                    setTimeout(() => {
+                        state.homeScore++;
+                        renderScore();
+                        log('⚽ GOAL!', 'home');
+                    }, 380 * m);
+                }
+            });
+
+            // Cleanup — release scripted locks. Pushed back to ~7 s now
+            // because the turn animation added ~750 ms to the sequence.
+            at(7000, () => {
+                flow._scriptedIds.clear();
+                if (wasAutoOn) {
+                    startAutoTick();
+                    refreshAutoLabel();
+                }
+                log('🎬 Scenario complete — engine resumes', 'sys');
+            });
+        }
+
+        // Turn-the-ball animation — chains three short moves to simulate
+        // a body rotation under the ball when the carrier received facing
+        // back to goal. Step 1 sweeps laterally; step 2 brings them
+        // forward-and-back from the lateral; step 3 small forward step
+        // confirming the new orientation. Ball juggles at the feet for
+        // each step. Total duration ~700ms × speedMult.
+        function performTurnAnimation(carrierId, team, m) {
+            const v = flow._vis(carrierId);
+            if (!v) return;
+            const dir = team === 'player' ? 1 : -1;
+            // Pick which way to sweep — open side is usually the one
+            // closer to the centre of the pitch.
+            const turnLat = v.pitchY > 50 ? -1 : 1;
+            const sx = v.pitchX, sy = v.pitchY;
+
+            // Step 1: lateral sweep (the body starts rotating)
+            const s1x = sx + dir * 1.0;
+            const s1y = sy + turnLat * 5;
+            flow._move(carrierId, s1x, s1y, 230);
+            flow._animBallJuggle(s1x, s1y, 230);
+
+            // Step 2: forward + small lateral commit (mid-rotation)
+            setTimeout(() => {
+                const s2x = sx + dir * 3.5;
+                const s2y = sy + turnLat * 2;
+                flow._move(carrierId, s2x, s2y, 250);
+                flow._animBallJuggle(s2x, s2y, 250);
+            }, 240 * m);
+
+            // Step 3: small forward step (now facing forward)
+            setTimeout(() => {
+                const s3x = sx + dir * 6;
+                const s3y = sy;
+                flow._move(carrierId, s3x, s3y, 220);
+                flow._animBallJuggle(s3x, s3y, 220);
+            }, 500 * m);
+        }
+
+        // Parry physics — GK contacts the ball at (touchX, touchY), the
+        // ball deflects in a randomised direction, then decelerates
+        // (rolls out) for ~500 ms. Three rough rebound directions:
+        // back into play, out top-side, out bottom-side.
+        function parryBounce(touchX, touchY, m) {
+            if (flow._ballCancel) flow._ballCancel();
+            // Phase 1: sharp contact at GK glove
+            flow._animBall(touchX, touchY, 130);
+            setTimeout(() => {
+                // Phase 2: bounce away — pick a direction
+                const r = Math.random();
+                let bx, by;
+                if (r < 0.45) {
+                    // Back into the field of play (mostly down toward attackers)
+                    bx = touchX - 10 - Math.random() * 6;
+                    by = touchY + (Math.random() - 0.5) * 26;
+                } else if (r < 0.72) {
+                    // Out wide — top side
+                    bx = touchX - 4 + Math.random() * 8;
+                    by = 16 + Math.random() * 7;
+                } else {
+                    // Out wide — bottom side
+                    bx = touchX - 4 + Math.random() * 8;
+                    by = 77 + Math.random() * 7;
+                }
+                bx = Math.max(75, Math.min(95, bx));
+                by = Math.max(12, Math.min(88, by));
+                flow._animBall(bx, by, 420, true);            // arced bounce
+                // Phase 3: roll-out — slower, no arc, slight settle
+                setTimeout(() => {
+                    const rx = bx - 2 + (Math.random() - 0.5) * 4;
+                    const ry = by + (Math.random() - 0.5) * 3;
+                    flow._animBall(
+                        Math.max(72, Math.min(96, rx)),
+                        Math.max(8,  Math.min(92, ry)),
+                        500
+                    );
+                }, 440 * m);
+            }, 140 * m);
+        }
+
+        // Fingertip-but-still-goal — ball deflects slightly off course
+        // through the GK's hand, then continues into the goal mouth at
+        // a marginally different Y. Visually reads as "keeper got a piece".
+        function deflectedGoal(shotEndX, shotEndY, m) {
+            if (flow._ballCancel) flow._ballCancel();
+            const dir = shotEndY < 50 ? 1 : -1;            // push toward other corner
+            const touchX = 92;
+            const touchY = shotEndY + dir * 3;
+            flow._animBall(touchX, touchY, 120);
+            setTimeout(() => {
+                const goalY = Math.max(45, Math.min(55, touchY + dir * 5));
+                flow._animBall(100, goalY, 220);
+                setTimeout(() => {
+                    state.homeScore++;
+                    renderScore();
+                    log('⚽ Net bulging — fingertip wasn\'t enough!', 'home');
+                }, 230 * m);
+            }, 130 * m);
+        }
+
+        // ─────────────────── Control panel ────────────────────
+        function syncEngineButtons() {
+            document.querySelectorAll('.engine-btn').forEach(b => {
+                b.classList.toggle('active', b.dataset.engine === flow.engineVersion);
+            });
+        }
+        document.querySelectorAll('.engine-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                flow.setEngineVersion(btn.dataset.engine);
+                syncEngineButtons();
+                log(`▶ Engine → ${btn.dataset.engine}`, 'sys');
+            });
+        });
+        syncEngineButtons();   // reflect localStorage-loaded version
+
+        const SPEED_MULT = { slow: 3, normal: 2, fast: 1 };
+        function currentSpeedLabel() {
+            const m = flow._speedMult;
+            if (m >= 2.5) return 'slow';
+            if (m >= 1.5) return 'normal';
+            return 'fast';
+        }
+        document.querySelectorAll('.speed-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                document.querySelectorAll('.speed-btn').forEach(b => b.classList.remove('active'));
+                btn.classList.add('active');
+                flow.setSpeed(SPEED_MULT[btn.dataset.speed]);
+                log(`▶ Speed → ${btn.dataset.speed}`, 'sys');
+            });
+        });
+
+        function isDebugOn() {
+            try { return window.localStorage.getItem('fsim_debug') === '1'; } catch (e) { return false; }
+        }
+        function refreshDebugLabel() {
+            document.getElementById('debugToggle').textContent =
+                'Debug cones: ' + (isDebugOn() ? 'ON' : 'OFF');
+        }
+        document.getElementById('debugToggle').addEventListener('click', () => {
+            try {
+                if (isDebugOn()) window.localStorage.removeItem('fsim_debug');
+                else             window.localStorage.setItem('fsim_debug', '1');
+            } catch (e) {}
+            refreshDebugLabel();
+            log(`▶ Debug → ${isDebugOn() ? 'ON' : 'OFF'}`, 'sys');
+        });
+        refreshDebugLabel();
+
+        const autoBtn = document.getElementById('autoTickToggle');
+        function refreshAutoLabel() {
+            const on = autoTickHandle != null;
+            autoBtn.textContent = 'Auto events: ' + (on ? 'ON' : 'OFF');
+            autoBtn.classList.toggle('active', on);
+        }
+        autoBtn.addEventListener('click', () => {
+            if (autoTickHandle != null) {
+                stopAutoTick();
+                log('▶ Auto events → OFF (manual only)', 'sys');
+            } else {
+                startAutoTick();
+                log('▶ Auto events → ON', 'sys');
+            }
+            refreshAutoLabel();
+        });
+
+        document.querySelectorAll('[data-ev]').forEach(btn => {
+            btn.addEventListener('click', () => fireEvent(btn.dataset.ev));
+        });
+
+        document.querySelectorAll('[data-push]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const k = btn.dataset.push;
+                if (k === 'push-home') { flow._applyPush('player', 4); log('▶ Push home +4', 'home'); }
+                else if (k === 'push-away') { flow._applyPush('cpu', 4); log('▶ Push away +4', 'away'); }
+                else { flow._push = { player: 0, cpu: 0 }; flow._reshape('player', 600); flow._reshape('cpu', 600); log('▶ Push balanced', 'sys'); }
+            });
+        });
+
+        document.getElementById('scenarioGoalFromGK').addEventListener('click', () => {
+            runScenarioGoalFromGK();
+        });
+        document.getElementById('scenarioLongBallShot').addEventListener('click', () => {
+            runScenarioLongBallShot();
+        });
+
+        document.getElementById('newSquads').addEventListener('click', () => {
+            flow.stop();
+            stopAutoTick();
+            paintSquads();
+        });
+        document.getElementById('restartMatch').addEventListener('click', () => {
+            flow.stop();
+            stopAutoTick();
+            paintSquads();
+        });
+
+        // Initial mount — paintSquads() starts MatchFlow and (because
+        // the toggle defaults to ON) kicks off the auto-event loop.
+        paintSquads();
+    })();
+    </script>
+</body>
+</html>
