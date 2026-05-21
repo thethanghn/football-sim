@@ -111,14 +111,76 @@
       return;
     }
     if (typeof window.Team !== 'function') {
-      console.warn('Team not found — kickoff scene will use stub players (no names / positions).');
+      console.warn('Team not found — scenes will use the standalone random-player generator.');
     }
     // Invalidate the team cache so the next play uses the real factories, and
-    // re-play kickoff if it's currently active so the user sees the upgrade.
+    // re-play the current scene so the user sees the upgrade.
     teamCache.player = teamCache.cpu = null;
-    if (activeKey === 'kickoff') play();
+    play();
   };
 })();
+
+// ─── Standalone random-player generator ────────────────────────────────────
+// Populates every scene with realistic players (names, positions, shirt
+// numbers, varied avatars) WITHOUT depending on football-sim.js. When the
+// hidden iframe finishes loading, makeTeam() upgrades to the game's own
+// Team.createRoster for fully authentic rosters.
+const TEST_FIRST = ['James','Liam','Noah','Lucas','Mason','Ethan','Leo','Marcus',
+  'Diego','Mateo','Hugo','Felix','Oscar','Viktor','Andre','Bruno','Carlos','Kenji',
+  'Omar','Karim','Kai','Theo','Nico','Luca','Sven','Pavel','Tariq','Samir','Jonas',
+  'Adam','Ruben','Yuto','Eden','Sergio','Malik'];
+const TEST_LAST = ['Carter','Bennett','Hayes','Walsh','Fletcher','Mendoza','Silva',
+  'Costa','Vidic','Novak','Muller','Bauer','Andersen','Lindqvist','Tanaka','Okafor',
+  'Diallo','Hassan','Romano','Bianchi','Park','Petrov','Hughes','Reid','Doyle',
+  'Vargas','Schmidt','Nielsen','Owen','Ferrari','Kovac','Sane','Mbeki','Sterling'];
+const TEST_SKINS = ['#F5CBA7','#E8B98E','#D9A066','#C68642','#A86B38','#8D5524','#FCE0C4'];
+const TEST_HAIR  = ['#1a1a1a','#2c1810','#3b2f2f','#5a3a22','#7a4a1a','#caa84b','#9a9a9a'];
+const TEST_HAIRSTYLES = ['short','short','buzz','afro','mohawk','bald'];
+const TEST_BUILDS = ['slim','athletic','athletic','stocky'];
+const TEST_POSITIONS = ['GK','RB','CB','CB','LB','RM','CM','CM','LM','ST','ST'];
+
+function rndOf(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
+function randomName() { return rndOf(TEST_FIRST) + ' ' + rndOf(TEST_LAST); }
+// Foot preference — same ~75% right / 18% left / 7% two-footed split the
+// game uses, so scenes can stand the kicker on the correct side.
+function randomFoot() { const r = Math.random(); return r < 0.75 ? 'right' : r < 0.93 ? 'left' : 'both'; }
+
+function randomTestPlayer(i, jerseyColor) {
+  // Prefer the game's avatar generator (real faces); otherwise emit a plain
+  // avatar descriptor that _figure / _backFigure can still render.
+  let avatar = null;
+  if (typeof AvatarGenerator !== 'undefined') {
+    try { avatar = AvatarGenerator.generateAvatar(Math.floor(Math.random() * 1e6), jerseyColor); }
+    catch (e) { avatar = null; }
+  }
+  if (!avatar) {
+    avatar = { skin: rndOf(TEST_SKINS), hair: rndOf(TEST_HAIR),
+               hairStyle: rndOf(TEST_HAIRSTYLES), build: rndOf(TEST_BUILDS) };
+  }
+  return {
+    id: i,
+    number: i === 0 ? 1 : i + 1,
+    name: randomName(),
+    position: TEST_POSITIONS[i] || 'CM',
+    overall: 60 + Math.floor(Math.random() * 35),
+    foot: randomFoot(),
+    avatar,
+  };
+}
+
+function generateTestTeam(jerseyColor) {
+  return Array.from({ length: 11 }, (_, i) => randomTestPlayer(i, jerseyColor));
+}
+
+function makeTeam(jerseyColor, opts = {}) {
+  // Authentic rosters once football-sim.js has loaded in the hidden iframe…
+  if (typeof Team === 'function') {
+    try { return Team.createRoster(jerseyColor, opts).slice(0, 11); }
+    catch (e) { /* fall through to the standalone generator */ }
+  }
+  // …otherwise a self-contained random team so every scene stays realistic.
+  return generateTestTeam(jerseyColor);
+}
 
 // ─── Scene catalog ─────────────────────────────────────────────────────────
 // Each entry: tab label, controls list, payload builder.
@@ -179,7 +241,7 @@ const SCENES = {
   redCard: {
     label: '🟥 Red card',
     controls: [
-      { type: 'text',   key: 'name',   label: 'Player', default: 'Henderson' },
+      { type: 'text',   key: 'name',   label: 'Player', default: randomName() },
       { type: 'number', key: 'minute', label: 'Minute', default: 62, min: 1, max: 120 },
       { type: 'select', key: 'kind',   label: 'Kind', default: 'red',
         options: [['red', 'Straight red'], ['second', 'Second yellow']] },
@@ -200,7 +262,7 @@ const SCENES = {
       { type: 'color',    key: 'kickerColor', label: 'Kicker',   default: '#FFD700' },
       { type: 'color',    key: 'defColor',    label: 'Defence',  default: '#EF4444' },
       { type: 'color',    key: 'gkColor',     label: 'GK',       default: '#39FF14' },
-      { type: 'text',     key: 'name',        label: 'Fouled by', default: 'Maguire' },
+      { type: 'text',     key: 'name',        label: 'Fouled by', default: randomName() },
       { type: 'number',   key: 'minute',      label: 'Minute',    default: 47, min: 1, max: 120 },
       { type: 'checkbox', key: 'reshuffle',   label: 'Reshuffle players', default: true },
     ],
@@ -217,33 +279,17 @@ const SCENES = {
   injury: {
     label: '🤕 Injury',
     controls: [
-      { type: 'text',   key: 'name',   label: 'Player', default: 'Pogba' },
+      { type: 'text',   key: 'name',   label: 'Player', default: randomName() },
       { type: 'number', key: 'minute', label: 'Minute', default: 73, min: 1, max: 120 },
     ],
     build: (v) => ({ name: v.name, minute: v.minute }),
   },
 };
 
-// ─── Real game-grade teams (cached so faces don't re-roll unless asked) ──
-// Prefers Team.createRoster (loaded from football-sim.js via the hidden iframe)
-// so the kickoff scene receives the same player objects the real game uses —
-// full names, positions, avatars, attributes. Falls back to a minimal stub
-// (id + number + avatar only) while the iframe is still loading.
+// ─── Team cache (so faces don't re-roll unless asked) ────────────────────
+// makeTeam() (defined above) prefers the game's Team.createRoster once the
+// hidden iframe has loaded, and falls back to generateTestTeam() otherwise.
 const teamCache = { player: null, cpu: null, playerColor: null, cpuColor: null };
-
-function makeTeam(jerseyColor, opts = {}) {
-  if (typeof Team === 'function') {
-    // Real roster (20–25 players); kickoff only uses the first 11 as onField.
-    return Team.createRoster(jerseyColor, opts).slice(0, 11);
-  }
-  // Fallback stub while the iframe is still loading.
-  return Array.from({ length: 11 }, (_, i) => {
-    const avatar = (typeof AvatarGenerator !== 'undefined')
-      ? AvatarGenerator.generateAvatar(i, jerseyColor)
-      : null;
-    return { id: i, number: i + 1, avatar };
-  });
-}
 
 const teams = {
   player(color, reshuffle) {

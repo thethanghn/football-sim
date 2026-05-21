@@ -178,6 +178,16 @@
                 to drive the engine with manual triggers only.
             </div>
 
+            <h2>Scenarios</h2>
+            <div class="row">
+                <button id="scenarioGoalFromGK" class="full">🎬 GK → CB → LB → ST → ⚽</button>
+            </div>
+            <div class="row">
+                <button id="scenarioLongBallShot" class="full">🎬 GK long ball → CF → shot vs GK</button>
+            </div>
+            <div class="row">
+                <button id="scenarioCornerHeader" class="full">🎬 Corner → cross → header goal</button>
+            </div>
             <h2>Trigger events</h2>
             <div class="row">
                 <button data-ev="pass">Random pass</button>
@@ -217,13 +227,6 @@
                 <button id="restartMatch" class="full danger">⟳ Restart match</button>
             </div>
 
-            <h2>Scenarios</h2>
-            <div class="row">
-                <button id="scenarioGoalFromGK" class="full">🎬 GK → CB → LB → ST → ⚽</button>
-            </div>
-            <div class="row">
-                <button id="scenarioLongBallShot" class="full">🎬 GK long ball → CF → shot vs GK</button>
-            </div>
             <div class="legend">
                 Deterministic choreographed moves. Each freezes only the
                 involved players (the rest keep drifting via V4), resets
@@ -260,7 +263,7 @@
     </script>
 
     <script src="https://cdn.jsdelivr.net/npm/@svgdotjs/svg.js@3.2.4/dist/svg.min.js"></script>
-    <script src="random.js?v=156"></script>
+    <script src="random.js?v=170"></script>
     <!-- seed-data.js was extracted from football-sim.js by an external
          refactor (Apr 2026). Football-sim.js now reads NATIONS /
          NATION_CODE_TO_NAME / SLOT_POSITIONS / POSITION_SECONDARY_POOL /
@@ -268,12 +271,12 @@
          this file populates. Must load BEFORE both football-sim.js AND
          onboarding-data.js (the latter hydrates SEA_NATIONS name pools
          from SEED_DATA). -->
-    <script src="seed-data.js?v=156"></script>
-    <script src="screens/onboarding-data.js?v=156"></script>
-    <script src="zone-strength.js?v=156"></script>
-    <script src="personality-system.js?v=156"></script>
-    <script src="game-flow.js?v=156"></script>
-    <script src="football-sim.js?v=156"></script>
+    <script src="seed-data.js?v=170"></script>
+    <script src="screens/onboarding-data.js?v=170"></script>
+    <script src="zone-strength.js?v=170"></script>
+    <script src="personality-system.js?v=170"></script>
+    <script src="game-flow.js?v=170"></script>
+    <script src="football-sim.js?v=170"></script>
 
     <script>
     (() => {
@@ -484,13 +487,29 @@
             return 'pass';
         }
 
+        // Set-piece delays — extra ms to wait BEFORE the next auto-event
+        // fires after this kind of event lands. Gives players time to walk
+        // to the corner flag / form the wall / get into the box, plus a
+        // beat of tension. Mirrors the football-sim engine's _nextTickDelay
+        // but lives in the test-page's own auto-tick loop.
+        const SETPIECE_DELAYS = {
+            corner:       4500,   // longest — positioning + 1.1 s tension beat
+                                  //           + cross + contest + silent gap
+            freekick:     2500,   // wall forms, taker stands over the ball
+            throwin:       800,   // quick — thrower picks up the ball
+            'one-on-one':  900,   // tension beat as GK rushes out
+        };
+
         let autoTickHandle = null;
         function autoTickFire() {
             if (autoTickHandle == null) return;
-            fireEvent(pickAutoEvent());
+            const ev = pickAutoEvent();
+            fireEvent(ev);
             // Re-read speedMult each tick so changing speed live takes effect.
             const speedMult = flow._speedMult || 1;
-            autoTickHandle = setTimeout(autoTickFire, 600 * speedMult);
+            const baseMs  = 600;
+            const extraMs = SETPIECE_DELAYS[ev] || 0;
+            autoTickHandle = setTimeout(autoTickFire, (baseMs + extraMs) * speedMult);
         }
         function startAutoTick() {
             if (autoTickHandle != null) return;
@@ -907,6 +926,101 @@
             }, 130 * m);
         }
 
+        // ─────────────────── Scripted scenario 3 ────────────────
+        // Corner kick → in-swinging cross → near-post header into the net.
+        // Demonstrates: _placeBall for the dead-ball restart (no flight in),
+        // arc ball flight for the cross, two-stage ball animation for the
+        // header (cross arrives → deflects off the header toward goal),
+        // and surrounding box positioning of attackers + defenders + GK.
+        function runScenarioCornerHeader() {
+            const m = flow._speedMult || 1;
+            const at = (ms, fn) => setTimeout(fn, ms * m);
+
+            const wasAutoOn = autoTickHandle != null;
+            stopAutoTick();
+            if (flow._ballCancel) flow._ballCancel();
+
+            // Lock the 7 players we choreograph; everyone else keeps
+            // drifting (V4 shape-aware off-ball runs).
+            // Home: 8 (taker / RM), 10 (near-post header), 9 (far post),
+            //        6 (edge of box).
+            // CPU:  100 (GK), 102 (CB marking far), 103 (CB marking near).
+            const SCRIPTED = [8, 10, 9, 6, 100, 102, 103];
+            flow._scriptedIds = new Set(SCRIPTED);
+
+            // Reset positions; place ball on the bottom-right corner flag.
+            const homePos = pitch.calculatePositions(parseFormation(FORMATION), 1);
+            const awayPos = pitch.calculatePositions(parseFormation(FORMATION), 2);
+            for (let i = 0; i < 11; i++) {
+                flow._move(i,       homePos[i].x, homePos[i].y, 500);
+                flow._move(100 + i, awayPos[i].x, awayPos[i].y, 500);
+            }
+            const CORNER_X = 99, CORNER_Y = 97;
+            flow._ballOwner = null;
+            flow._placeBall(CORNER_X, CORNER_Y);   // no flight in — referee placed it
+            state.homeScore = 0; state.awayScore = 0; renderScore();
+            log('🎬 SCENARIO 3 — corner kick to head', 'sys');
+
+            // ① Corner taker walks to the flag
+            at(700, () => {
+                log('① Corner awarded — taker walks to the flag', 'home');
+                flow._move(8, CORNER_X - 2, CORNER_Y - 2, 1100);
+            });
+
+            // ② Box positioning — attackers crash, defenders mark up, GK angles
+            at(900, () => {
+                log('② Players take up positions in the box', 'sys');
+                flow._move(10, 89, 60, 1200);   // home ST → near-post header zone
+                flow._move(9,  89, 40, 1200);   // home ST → far-post crowd
+                flow._move(6,  82, 50, 1200);   // home CM → edge of box pick-up
+                flow._move(100, 95, 55, 900);   // CPU GK → angled toward near post
+                flow._move(103, 91, 58, 1200);  // CPU CB → marks near-post header
+                flow._move(102, 91, 42, 1200);  // CPU CB → marks far-post header
+            });
+
+            // ③ Tension beat — taker over the ball
+            at(2300, () => {
+                log('③ Taker stands over the ball…', 'home');
+            });
+
+            // ④ Corner is whipped in — high-arc ball flight to near post
+            const CROSS_TX = 89, CROSS_TY = 60;
+            const CROSS_MS = 700;
+            at(2800, () => {
+                log('④ Corner whipped in!', 'home');
+                flow._animBall(CROSS_TX, CROSS_TY, CROSS_MS, true);   // arc=true
+            });
+
+            // ⑤ Header — striker meets the ball, deflects it goalwards
+            at(2800 + CROSS_MS, () => {
+                log('⑤ Header! ⚽', 'home');
+                // Small commit-toward-ball motion for the header
+                flow._move(10, 91, 57, 180);
+                // Ball deflects off the head toward the top corner —
+                // short, fast trajectory with a small arc.
+                flow._animBall(97, 51, 240, true);
+            });
+
+            // ⑥ Net rippling
+            at(2800 + CROSS_MS + 270, () => {
+                state.homeScore++;
+                renderScore();
+                log('⚽ GOAL — header buried into the top corner!', 'home');
+                // Scorer dashes toward the corner flag for the celebration
+                flow._move(10, 93, 84, 800);
+            });
+
+            // Cleanup — release the locks, restore auto-tick if it was on
+            at(6500, () => {
+                flow._scriptedIds.clear();
+                if (wasAutoOn) {
+                    startAutoTick();
+                    refreshAutoLabel();
+                }
+                log('🎬 Scenario complete — engine resumes', 'sys');
+            });
+        }
+
         // ─────────────────── Control panel ────────────────────
         function syncEngineButtons() {
             document.querySelectorAll('.engine-btn').forEach(b => {
@@ -922,12 +1036,18 @@
         });
         syncEngineButtons();   // reflect localStorage-loaded version
 
-        const SPEED_MULT = { slow: 3, normal: 2, fast: 1 };
+        // Normal mode is the standard game speed — slowed 40 % vs the prior
+        // tuning (mult 2 → 2.8) so every animation has comfortable headroom
+        // before the next event tick fires. Fast / slow unchanged.
+        const SPEED_MULT = { slow: 3, normal: 2.8, fast: 1 };
         function currentSpeedLabel() {
+            // Inverse lookup keyed by mult — robust to constants that
+            // aren't whole numbers (normal = 2.8 after the 40 % slowdown).
             const m = flow._speedMult;
-            if (m >= 2.5) return 'slow';
-            if (m >= 1.5) return 'normal';
-            return 'fast';
+            for (const [k, v] of Object.entries(SPEED_MULT)) {
+                if (Math.abs(m - v) < 0.05) return k;
+            }
+            return m >= 2.9 ? 'slow' : m >= 1.5 ? 'normal' : 'fast';
         }
         document.querySelectorAll('.speed-btn').forEach(btn => {
             btn.addEventListener('click', () => {
@@ -990,6 +1110,9 @@
         });
         document.getElementById('scenarioLongBallShot').addEventListener('click', () => {
             runScenarioLongBallShot();
+        });
+        document.getElementById('scenarioCornerHeader').addEventListener('click', () => {
+            runScenarioCornerHeader();
         });
 
         document.getElementById('newSquads').addEventListener('click', () => {
