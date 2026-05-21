@@ -2372,12 +2372,12 @@ class Team {
   // potential gap a high-rep academy graduate is expected to have.
   static createYouthPlayer(idx, jerseyColor, opts = {}) {
     const age = opts.age != null ? opts.age : 15 + Math.floor(Math.random() * 4); // 15-18
-    // Youth start considerably below seniors — qualityShift is
-    // -8 (low rep) to +4 (elite academy), then age modifies
-    // upward as the player approaches 18.
-    const baseShift = opts.qualityShift != null ? opts.qualityShift : -8;
-    const ageShift = (age - 15) * 2; // 15→0, 18→+6
-    const shift = baseShift + ageShift;
+    // Youth current ability is below the equivalent senior seed.
+    // Potential is handled separately below; this shift should only
+    // describe what the player can do now.
+    const baseShift = opts.qualityShift != null ? opts.qualityShift : -33;
+    const youthPenalty = opts.youthPenalty != null ? opts.youthPenalty : -16;
+    const shift = baseShift + youthPenalty + Team.ageHandicap(age);
     const player = Team.createPlayer(idx, jerseyColor, {
       ...opts,
       qualityShift: shift,
@@ -2403,10 +2403,10 @@ class Team {
     const size = opts.size || Team.youthSquadSize(club?.reputation || 3);
     const jerseyColor = club?.jerseyColor || "#888888";
     const homeNation = opts.homeNation || club?.homeNation || null;
-    // Quality shift baseline scales with club reputation — academy
-    // quality follows from the senior side's prestige.
-    const repShiftMap = { 5: +4, 4: +2, 3: 0, 2: -2, 1: -4 };
-    const baseShift = repShiftMap[club?.reputation || 3] || 0;
+    const clubSeeds = Team.seedsForClub(
+      homeNation?.code || club?.country || null,
+      club?.seeds || null,
+    );
     const positions = [
       "GK",
       "GK",
@@ -2428,10 +2428,13 @@ class Team {
     const pool = [];
     for (let i = 0; i < size; i++) {
       const pos = positions[i % positions.length];
+      const seedKey = Team.positionSeedKey(pos);
+      const seedLevel = clubSeeds[seedKey] || "professional";
+      const sq = Team.SEED_QUALITY[seedLevel] || Team.SEED_QUALITY.professional;
       const p = Team.createYouthPlayer(i, jerseyColor, {
         position: pos,
         nation: homeNation,
-        qualityShift: baseShift,
+        qualityShift: sq.median,
       });
       pool.push(p);
     }
@@ -5865,6 +5868,11 @@ class FootballSimulator {
         fn: () => this._initStockYouth(ctx),
       },
       {
+        id: "wonderkids",
+        label: "Placing world wonderkids",
+        fn: () => this._initPlaceWorldGeniuses(ctx),
+      },
+      {
         id: "free-agent",
         label: "Building free-agent market",
         fn: () => this._initFreeAgents(ctx),
@@ -6250,6 +6258,19 @@ class FootballSimulator {
   }
 
   _initStockYouth(ctx) {
+    if (typeof Team === "undefined" || !Team.generateYouthSquad || !ctx.league) {
+      this._setInitStepNote("youth", "skipped — no youth generator");
+      return;
+    }
+    const result = this._ensureLeagueYouthSquads(ctx.league, ctx.nation);
+    if (typeof GameStorage !== "undefined") GameStorage.saveLeague(ctx.league);
+    this._setInitStepNote(
+      "youth",
+      `${result.clubs} academies · ${result.players} youth players`,
+    );
+  }
+
+  _initPlaceWorldGeniuses(ctx) {
     if (typeof Team === "undefined" || !Team.generateWorldGeniuses) return;
 
     // Wonderkids belong in BACKGROUND world clubs — Real Madrid, Bayern,
@@ -6263,7 +6284,7 @@ class FootballSimulator {
         ? GameStorage.loadWorldClubs() || []
         : [];
     if (!worldClubs.length) {
-      this._setInitStepNote("youth", "skipped — no world clubs available");
+      this._setInitStepNote("wonderkids", "skipped — no world clubs available");
       return;
     }
 
@@ -6281,7 +6302,7 @@ class FootballSimulator {
       GameStorage.saveWorldClubs(worldClubs);
     }
     this._setInitStepNote(
-      "youth",
+      "wonderkids",
       `${added} wonderkid${added === 1 ? "" : "s"} placed at world clubs`,
     );
   }
@@ -6394,7 +6415,11 @@ class FootballSimulator {
       const lg = GameStorage.loadLeague();
       const uc = lg?.find((c) => c.isUserClub);
       if (uc) {
+        this.playerTeam.youthPlayers = Array.isArray(uc.youthPlayers)
+          ? uc.youthPlayers
+          : this.playerTeam.youthPlayers || [];
         uc.players = this.playerTeam.players;
+        uc.youthPlayers = this.playerTeam.youthPlayers;
         this._initialiseClubFinance(lg);
         GameStorage.saveLeague(lg);
       }
@@ -10205,6 +10230,64 @@ class FootballSimulator {
     });
   }
 
+  _ensureLeagueYouthSquads(league, homeNation = null) {
+    const result = { clubs: 0, players: 0, changed: false };
+    if (
+      !Array.isArray(league) ||
+      typeof Team === "undefined" ||
+      !Team.generateYouthSquad
+    ) {
+      return result;
+    }
+    for (const club of league) {
+      if (!club) continue;
+      if (!club.homeNation && homeNation) club.homeNation = homeNation;
+      const before = Array.isArray(club.youthPlayers)
+        ? club.youthPlayers.length
+        : 0;
+      this._ensureYouthSquad(club);
+      const after = Array.isArray(club.youthPlayers)
+        ? club.youthPlayers.length
+        : 0;
+      if (after) {
+        result.clubs++;
+        result.players += after;
+      }
+      if (!before && after) result.changed = true;
+    }
+    return result;
+  }
+
+  _ensurePlayerTeamYouthBackfill() {
+    if (typeof GameStorage === "undefined" || !this.playerTeam) return;
+    const current = Array.isArray(this.playerTeam.youthPlayers)
+      ? this.playerTeam.youthPlayers
+      : [];
+    if (current.length) return;
+
+    const league = GameStorage.loadLeague?.();
+    if (!Array.isArray(league) || !league.length) return;
+    const userClub = league.find((c) => c.isUserClub);
+    if (!userClub) return;
+
+    const manager = GameStorage.loadManager?.();
+    const homeNation =
+      userClub.homeNation ||
+      this.playerTeam.homeNation ||
+      (manager?.nation && typeof getNationByCode === "function"
+        ? getNationByCode(manager.nation)
+        : null);
+    const result = this._ensureLeagueYouthSquads(league, homeNation);
+
+    this.playerTeam.youthPlayers = Array.isArray(userClub.youthPlayers)
+      ? userClub.youthPlayers
+      : [];
+    if (result.changed) {
+      GameStorage.saveLeague?.(league);
+      GameStorage.savePlayerTeam?.(this.playerTeam.serialize());
+    }
+  }
+
   // Compute weekly wage bill — sum of contract wages across the
   // user squad. Falls back to estimateWage for unsigned players
   // (defensive; _ensureSquadContracts should have filled them).
@@ -10796,8 +10879,10 @@ class FootballSimulator {
       // New intake — refill to the academy target. New recruits
       // start at 15-16, low OVR, high potential.
       const target = Team.youthSquadSize(club.reputation || 3);
-      const repShiftMap = { 5: +4, 4: +2, 3: 0, 2: -2, 1: -4 };
-      const baseShift = repShiftMap[club.reputation || 3] || 0;
+      const clubSeeds = Team.seedsForClub(
+        club.homeNation?.code || club.country || null,
+        club.seeds || null,
+      );
       const positions = [
         "GK",
         "CB",
@@ -10818,10 +10903,14 @@ class FootballSimulator {
       const needed = Math.max(0, target - stayers.length);
       for (let i = 0; i < needed; i++) {
         const pos = positions[Math.floor(Math.random() * positions.length)];
+        const seedKey = Team.positionSeedKey(pos);
+        const seedLevel = clubSeeds[seedKey] || "professional";
+        const sq =
+          Team.SEED_QUALITY[seedLevel] || Team.SEED_QUALITY.professional;
         const fresh = Team.createYouthPlayer(stayers.length + i, club.jerseyColor || "#888888", {
           position: pos,
           nation: club.homeNation,
-          qualityShift: baseShift,
+          qualityShift: sq.median,
           age: 15 + Math.floor(Math.random() * 2),
         });
         stayers.push(fresh);
@@ -13078,6 +13167,7 @@ class FootballSimulator {
   _renderClubhouseYouth() {
     const body = document.getElementById("chYouthBody");
     if (!body || !this.playerTeam) return;
+    this._ensurePlayerTeamYouthBackfill();
     this.playerTeam.youthPlayers = this.playerTeam.youthPlayers || [];
     const yp = this.playerTeam.youthPlayers.slice();
     // Default sort: OVR desc, tie-break by potential desc.
@@ -13128,13 +13218,13 @@ class FootballSimulator {
         const pot = Math.round(p.potential || 0);
         const gap = Math.max(0, pot - ovr);
         return `
-          <div class="cy-row" data-player-id="${p.id}">
-            <span class="cy-pos">${p.position || "?"}</span>
-            <span class="cy-name">${p.flag || ""} ${p.name}</span>
-            <span class="cy-age">${p.age || "—"}</span>
-            <span class="cy-ovr">${ovr}</span>
-            <span class="cy-pot">${pot}<span style="opacity:0.6;font-size:10px;"> ${gap ? "(+" + gap + ")" : ""}</span></span>
-            <button class="cy-promote" data-player-id="${p.id}">Promote</button>
+          <div class="ch-youth-row" data-player-id="${p.id}">
+            <span class="ch-youth-pos">${p.position || "?"}</span>
+            <span class="ch-youth-name player-link" data-player-id="${p.id}"><span class="csc-flag">${p.flag || ""}</span>${p.name}</span>
+            <span class="ch-youth-age">${p.age || "—"}</span>
+            <span class="ch-youth-ovr">${ovr}</span>
+            <span class="ch-youth-pot">${pot}<span class="ch-youth-gap">${gap ? "+" + gap : ""}</span></span>
+            <button class="ch-youth-promote" data-player-id="${p.id}" type="button">Promote</button>
           </div>`;
       })
       .join("");
@@ -13143,61 +13233,42 @@ class FootballSimulator {
       ? recentYouth
           .map(
             (r) =>
-              `<div class="cy-result cy-result-${r.verdict.toLowerCase()}">
-                <span class="cy-result-verdict">${r.verdict}</span>
-                <span class="cy-result-score">${r.us} - ${r.them}</span>
-                <span class="cy-result-opp">${r.isHome ? "vs" : "@"} ${r.opp}</span>
-                <span class="cy-result-date">${r.date || ""}</span>
+              `<div class="ch-youth-result ch-youth-result-${r.verdict.toLowerCase()}">
+                <span class="ch-youth-result-verdict">${r.verdict}</span>
+                <span class="ch-youth-result-score">${r.us} - ${r.them}</span>
+                <span class="ch-youth-result-opp">${r.isHome ? "vs" : "@"} ${r.opp}</span>
+                <span class="ch-youth-result-date">${r.date || ""}</span>
               </div>`,
           )
           .join("")
       : `<div class="tm-hist-empty" style="padding:12px;">No youth fixtures played yet — play through a league round.</div>`;
 
     body.innerHTML = `
-      <style>
-        .cy-stats { display:flex; gap:16px; padding: 12px; background: rgba(0,0,0,0.25); border-bottom: 1px solid rgba(255,215,0,0.3); }
-        .cy-stat { color: #FFD700; }
-        .cy-stat b { color: white; }
-        .cy-section-head { background: rgba(255,215,0,0.15); padding: 6px 12px; font-size: 11px; font-weight: bold; color: #FFD700; letter-spacing: 1px; text-transform: uppercase; }
-        .cy-row { display: grid; grid-template-columns: 40px 1fr 36px 36px 56px 80px; gap: 8px; align-items: center; padding: 6px 12px; border-bottom: 1px solid rgba(255,255,255,0.05); }
-        .cy-row:hover { background: rgba(255,255,255,0.04); }
-        .cy-pos { color:#FFD700; font-weight:bold; font-size:11px; }
-        .cy-name { font-size:13px; cursor:pointer; }
-        .cy-name:hover { text-decoration: underline; }
-        .cy-age, .cy-ovr, .cy-pot { font-size:12px; text-align:center; }
-        .cy-promote { padding: 4px 8px; font-size: 10px; font-weight: bold; background: #2A8B2A; color: white; border: none; border-radius: 4px; cursor: pointer; }
-        .cy-promote:hover { background: #3DAB3D; }
-        .cy-row-head { font-weight: bold; color: #FFD700; font-size: 10px; text-transform: uppercase; letter-spacing: 1px; }
-        .cy-row-head .cy-promote { visibility: hidden; }
-        .cy-result { display:grid; grid-template-columns: 28px 60px 1fr 90px; gap:8px; align-items:center; padding: 6px 12px; border-bottom:1px solid rgba(255,255,255,0.05); }
-        .cy-result-verdict { width: 22px; height:22px; border-radius:50%; text-align:center; font-weight:bold; font-size:11px; line-height:22px; }
-        .cy-result-w .cy-result-verdict { background:#2A8B2A; color:white; }
-        .cy-result-l .cy-result-verdict { background:#9B2222; color:white; }
-        .cy-result-d .cy-result-verdict { background:#888; color:white; }
-        .cy-result-score { font-weight:bold; }
-        .cy-result-date { font-size:10px; color:#FFD700; text-align:right; }
-      </style>
-      <div class="cy-stats">
-        <span class="cy-stat">Players <b>${yp.length}</b></span>
-        <span class="cy-stat">Avg OVR <b>${avgOvr}</b></span>
-        <span class="cy-stat">Avg Potential <b>${avgPot}</b></span>
+      <div class="ch-youth-shell">
+      <div class="ch-youth-stats">
+        <span class="ch-youth-stat">Players <b>${yp.length}</b></span>
+        <span class="ch-youth-stat">Avg OVR <b>${avgOvr}</b></span>
+        <span class="ch-youth-stat">Avg Potential <b>${avgPot}</b></span>
       </div>
-      <div class="cy-section-head">Roster (sorted by OVR)</div>
-      <div class="cy-row cy-row-head">
-        <span class="cy-pos">POS</span>
-        <span>Name</span>
-        <span class="cy-age">Age</span>
-        <span class="cy-ovr">OVR</span>
-        <span class="cy-pot">PA</span>
-        <button class="cy-promote"></button>
+      <div class="ch-search-section">Roster (sorted by OVR)</div>
+      <div class="ch-youth-list">
+      <div class="ch-youth-row ch-youth-head">
+        <span>Pos</span>
+        <span class="ch-youth-name-head">Name</span>
+        <span>Age</span>
+        <span>OVR</span>
+        <span>PA</span>
+        <span></span>
       </div>
       ${rosterRows || `<div class="tm-hist-empty" style="padding:12px;">Academy empty — wait for season-end intake.</div>`}
-      <div class="cy-section-head">Recent youth fixtures</div>
+      </div>
+      <div class="ch-search-section">Recent youth fixtures</div>
       ${resultsBlock}
+      </div>
     `;
 
     // Wire promote buttons.
-    body.querySelectorAll(".cy-promote").forEach((btn) => {
+    body.querySelectorAll(".ch-youth-promote").forEach((btn) => {
       const pid = parseInt(btn.dataset.playerId, 10);
       if (!pid) return;
       btn.addEventListener("click", (e) => {
@@ -13205,14 +13276,13 @@ class FootballSimulator {
         if (this._promoteFromYouth(pid)) this._renderClubhouseYouth();
       });
     });
-    // Click name → open player detail overlay (reuses Squad's detail).
-    body.querySelectorAll(".cy-name").forEach((el) => {
-      const row = el.closest(".cy-row");
-      if (!row) return;
-      const pid = parseInt(row.dataset.playerId, 10);
-      const p = (this.playerTeam.youthPlayers || []).find((x) => x.id === pid);
-      if (!p) return;
-      el.addEventListener("click", () => this._showSquadDetail(p));
+    this._wirePlayerLinks(body, (id) => {
+      const idStr = String(id);
+      return (
+        (this.playerTeam.youthPlayers || []).find(
+          (p) => String(p.id) === idStr,
+        ) || null
+      );
     });
   }
 
@@ -13607,27 +13677,15 @@ class FootballSimulator {
         ? `<div class="ch-squad-section-head">${label} (${group.length})</div>${group.map(rowHtml).join("")}`
         : "";
 
-    // Youth squad — own-team only. Sort by OVR desc so the next
-    // candidates for promotion land at the top.
-    const youth =
-      isOwnTeam && Array.isArray(team.youthPlayers)
-        ? team.youthPlayers
-            .slice()
-            .sort((a, b) => (b.overall || 0) - (a.overall || 0))
-        : [];
-
     listEl.innerHTML = isOwnTeam
-      ? headerHtml +
-        section("Starting 11", xi) +
-        section("Reserve", reserve) +
-        section("Youth Squad", youth)
+      ? headerHtml + section("Starting 11", xi) + section("Reserve", reserve)
       : headerHtml + section("Squads", allSquad);
 
     // Persist the displayed ordering so the detail panel's Prev /
     // Next buttons walk through players in the same visual order
-    // (Starting 11 → Reserve → Youth; or all squad for visits).
+    // (Starting 11 → Reserve; or all squad for visits).
     this._squadOrder = isOwnTeam
-      ? [...xi, ...reserve, ...youth].map((p) => p.id)
+      ? [...xi, ...reserve].map((p) => p.id)
       : allSquad.map((p) => p.id);
 
     listEl.querySelectorAll(".ch-squad-row").forEach((row) => {
@@ -13635,13 +13693,10 @@ class FootballSimulator {
         // Use the team that's currently being viewed — visiting
         // a rival club means `this.playerTeam` is still the
         // user's own squad, NOT the squad in the list. Look up
-        // by id against the rendered team across both senior +
-        // youth pools so Youth rows resolve too.
+        // by id against the rendered senior team.
         const pid = parseInt(row.dataset.playerId, 10);
         const club = this._currentClubhouseClub?.() || this.playerTeam;
-        const p =
-          (club?.players || []).find((x) => x.id === pid) ||
-          (club?.youthPlayers || []).find((x) => x.id === pid);
+        const p = (club?.players || []).find((x) => x.id === pid);
         if (!p) return;
         this._showSquadDetail(p);
       });
@@ -15584,6 +15639,8 @@ class FootballSimulator {
       if (this.matchFlow) this.matchFlow.stop();
       this.matchFlow = new MatchFlow(this.pitchRenderer, this.animationEngine);
       this.matchFlow.init(playerPositions, cpuPositions);
+      // V4 carrier autonomy was removed from the engine entirely so
+      // generateEvent is the only event source — no override needed.
       // Push the current speed multiplier so animations are
       // already in sync from the very first tick.
       if (this.matchFlow.setSpeed) {
@@ -15823,27 +15880,41 @@ class FootballSimulator {
     // Recursive setTimeout so changes to matchSpeed take effect on the next tick.
     const mult = () => ({ slow: 3, normal: 2.8, fast: 1 })[this.matchSpeed] || 1;
 
-    const tickEvent = () => {
+    // Phase B sync — tickEvent is async and awaits the engine's
+    // animation chain (via the Promise returned from generateEvent's
+    // dispatched event) before scheduling the next tick. Each event
+    // handler returns a Promise that resolves when its animation
+    // finishes. `_nextTickDelay` is the legacy fallback for events
+    // that didn't (yet) return a duration — applied only when no
+    // Promise was awaited, so we never double-count.
+    const tickEvent = async () => {
       if (!this.isRunning) return;
+      let awaitedAnim = false;
       if (!this.isPaused) {
-        this.generateEvent();
+        try {
+          const p = this.generateEvent();
+          if (p && typeof p.then === 'function') {
+            awaitedAnim = true;
+            await p;
+          }
+        } catch (e) {
+          console.error("generateEvent failed:", e);
+        }
         this.updateStats();
         this.updateUI();
         // Auto-sub policies — stamina/performance evaluation
         // (internally throttled to every ~5 in-game minutes).
         this._evaluateAutoSubs();
       }
-      // If a set-piece (corner / free kick / penalty / etc.)
-      // just fired, push the next tick out by the extra delay
-      // it requested so players can walk into position and a
-      // beat of tension lands before the kick is taken.
-      // Both the base 500 ms cadence and the extra wait scale
-      // with matchSpeed.
+      // If we awaited the animation Promise, the engine already
+      // told us exactly how long the chain took — no extra delay
+      // needed. Otherwise fall back to the legacy _nextTickDelay
+      // (still set by chain events that need cross-phase tension).
       let nextMs = 500 * mult();
-      if (this._nextTickDelay > 0) {
+      if (!awaitedAnim && this._nextTickDelay > 0) {
         nextMs += this._nextTickDelay * mult();
-        this._nextTickDelay = 0;
       }
+      this._nextTickDelay = 0;
       setTimeout(tickEvent, nextMs);
     };
     const tickTimer = () => {
@@ -15940,61 +16011,77 @@ class FootballSimulator {
   // Single relay to matchFlow.onEvent: automatically annotates the payload with the
   // current zone coords unless the caller already supplied x/y (e.g. corner, freekick,
   // throw-in have their own fixed coords).
+  // Returns a Promise that resolves when the engine's animation chain
+  // for this event finishes (Phase B sync). Callers can `await` it to
+  // block the next event tick until the animation is visually done —
+  // replaces the old `_nextTickDelay` guess-the-duration approach.
+  //
+  // Side-effect: stashes the resulting Promise on `this._lastEmitPromise`
+  // so a non-async event handler that doesn't explicitly `return` the
+  // emit's Promise still propagates animation timing up to generateEvent
+  // / tickEvent. Chain events (penalty / freekick / header / one-on-one)
+  // override this by being `async` and `await`-ing both setup and
+  // outcome emits.
   _emitMatchEvent(type, payload = {}) {
-    if (!this.matchFlow) return;
+    if (!this.matchFlow) {
+      this._lastEmitPromise = Promise.resolve();
+      return this._lastEmitPromise;
+    }
     const hasCoords = payload.x != null && payload.y != null;
     const final = hasCoords
       ? { ...payload, band: this._attackBand, lane: this._attackLane }
       : { ...this._eventPayload(payload), ...payload, ...this._eventCoords(8) };
-    this.matchFlow.onEvent(type, final);
+    const p = this.matchFlow.onEvent(type, final) || Promise.resolve();
+    this._lastEmitPromise = p;
+    return p;
   }
 
+  // Returns a Promise (when an event handler animated something) or
+  // undefined (flavor / log-only events). The async tickEvent awaits
+  // this so the next tick doesn't fire mid-animation.
+  // Per-call we reset _lastEmitPromise; non-async handlers that just
+  // emit at the end have their Promise picked up via that field, so
+  // the return value covers async- and sync-emitting handlers alike.
   generateEvent() {
+    this._lastEmitPromise = null;
     // Hold off while the kickoff is being set up — the matchFlow is animating players
     // into their halves and the ball hasn't been kicked yet.
     if (this.matchFlow?._kickoffMode) return;
 
-    // Rare: late-game special events interrupt any phase
-    if (this.timeRemaining < 35 && Math.random() < 0.03) {
-      this._attackPhase = null;
-      this.substitutionEvent();
-      return;
-    }
-    if (this.timeRemaining < 45 && Math.random() < 0.02) {
-      this._attackPhase = null;
-      this.injuryEvent();
-      return;
-    }
+    // Walk down the phase dispatcher. Handlers may return their own
+    // Promise (async chain events) or rely on _lastEmitPromise.
+    const result = (() => {
+      // Rare: late-game special events interrupt any phase
+      if (this.timeRemaining < 35 && Math.random() < 0.03) {
+        this._attackPhase = null;
+        return this.substitutionEvent();
+      }
+      if (this.timeRemaining < 45 && Math.random() < 0.02) {
+        this._attackPhase = null;
+        return this.injuryEvent();
+      }
 
-    // Flavor events: atmosphere, weather, oddities. Don't reset attack phase.
-    const fr = Math.random();
-    if (fr < 0.006) {
-      this.streakerEvent();
-      return;
-    } else if (fr < 0.012) {
-      this.pitchInvaderEvent();
-      return;
-    } else if (fr < 0.02) {
-      this.floodlightEvent();
-      return;
-    } else if (fr < 0.03) {
-      this.weatherEvent();
-      return;
-    } else if (fr < 0.045) {
-      this.ballBoyEvent();
-      return;
-    } else if (fr < 0.065) {
-      this.crowdChantEvent();
-      return;
-    } else if (fr < 0.08) {
-      this.managerArguesEvent(Math.random() < 0.5 ? "player" : "cpu");
-      return;
-    }
+      // Flavor events: atmosphere, weather, oddities. Don't reset attack phase.
+      const fr = Math.random();
+      if (fr < 0.006) return this.streakerEvent();
+      if (fr < 0.012) return this.pitchInvaderEvent();
+      if (fr < 0.02)  return this.floodlightEvent();
+      if (fr < 0.03)  return this.weatherEvent();
+      if (fr < 0.045) return this.ballBoyEvent();
+      if (fr < 0.065) return this.crowdChantEvent();
+      if (fr < 0.08)  return this.managerArguesEvent(Math.random() < 0.5 ? "player" : "cpu");
 
-    if (!this._attackPhase) this._beginPossession();
-    else if (this._attackPhase === "buildup") this._doBuildup();
-    else if (this._attackPhase === "progression") this._doProgression();
-    else this._doDanger();
+      if (!this._attackPhase) return this._beginPossession();
+      if (this._attackPhase === "buildup") return this._doBuildup();
+      if (this._attackPhase === "progression") return this._doProgression();
+      return this._doDanger();
+    })();
+
+    // If the handler returned a Promise (async path), use that;
+    // otherwise fall back to whatever _emitMatchEvent stashed.
+    return (result && typeof result.then === 'function')
+      ? result
+      : this._lastEmitPromise;
   }
 
   // ── Midfield battle: determines who wins possession, starts an attack ────
@@ -16794,6 +16881,10 @@ class FootballSimulator {
   }
 
   tackleEvent(team) {
+    // _evTackle animates a defender + ball-carrier converging on
+    // the same spot, then a ball-clear pass to a teammate.
+    // Full chain ~1.2 s base.
+    this._nextTickDelay = 700;
     const teamObj = team === "player" ? this.playerTeam : this.cpuTeam;
     const attTeam = team === "player" ? "cpu" : "player";
     // Prefer CDM/CB/LB/RB as tacklers
@@ -17213,28 +17304,40 @@ class FootballSimulator {
   }
 
   barEvent(team) {
-    // Bar animation (shot → rebound → scramble ≈ 1.3 s base).
+    // Woodwork — 50/50 split between crossbar (rebounds down into
+    // the box) and a side post (deflects across or out for a corner).
+    // Engine animates each branch differently per `kind`.
     this._nextTickDelay = 850;
     const teamObj = team === "player" ? this.playerTeam : this.cpuTeam;
     const player = teamObj.getRandomPlayer(true);
 
+    const isPost = Math.random() < 0.5;
+    // For posts pick which side — top (y≈46) or bottom (y≈54). The
+    // engine uses this to anchor the impact + rebound geometry.
+    const postSide = isPost ? (Math.random() < 0.5 ? "top" : "bottom") : null;
+
     this.audio?.woodwork();
-    if (team === "player") {
-      this.stats.playerShots++;
-      this.addEvent(
-        `🔴 <b class="ev-name">${player.name}</b> hits the crossbar!`,
-        "save",
-        team,
-      );
-    } else {
-      this.stats.cpuShots++;
-      this.addEvent(
-        `🔴 <b class="ev-name">${player.name}</b> strikes the bar!`,
-        "save",
-        team,
-      );
-    }
-    this._emitMatchEvent("bar", { team });
+    if (team === "player") this.stats.playerShots++;
+    else this.stats.cpuShots++;
+    this._addStat(player, "shots");
+
+    const verb = isPost
+      ? Math.random() < 0.5
+        ? "smashes the post"
+        : "rattles the upright"
+      : Math.random() < 0.5
+        ? "hits the crossbar"
+        : "thunders against the bar";
+    this.addEvent(
+      `🔴 <b class="ev-name">${player.name}</b> ${verb}!`,
+      "save",
+      team,
+    );
+    this._emitMatchEvent("bar", {
+      team,
+      kind: isPost ? "post" : "bar",
+      postSide,
+    });
   }
 
   cornerEvent(team) {
@@ -17772,7 +17875,7 @@ class FootballSimulator {
 
   // ─── CM 01/02-style additional events ─────────────────────────────────────
 
-  penaltyEvent(team) {
+  async penaltyEvent(team) {
     const teamObj = team === "player" ? this.playerTeam : this.cpuTeam;
     const defTeamObj = team === "player" ? this.cpuTeam : this.playerTeam;
     if (teamObj.onField.length === 0) return;
@@ -17794,7 +17897,9 @@ class FootballSimulator {
     this.audio?.crowdCheer();
     // Trigger the live pitch setup: ball on the spot, taker ready,
     // keeper on the line, players waiting outside the area.
-    this._emitMatchEvent("penalty", { team, taker });
+    // AWAIT the setup animation — its Promise resolves when the
+    // engine has finished moving everyone into place. No more
+    // setTimeout-based "wait and hope" guess.
     this.dramatic?.play("penalty", {
       name: fouler.name,
       minute,
@@ -17810,10 +17915,12 @@ class FootballSimulator {
       "card",
       team,
     );
-    // Stall the next tick — the dramatic penalty scene takes
-    // its own ~2 s, but we want the engine to be silent past
-    // that so the tension lands cleanly.
-    this._nextTickDelay = 2200;
+    await this._emitMatchEvent("penalty", { team, taker });
+
+    // Tension beat — taker stands over the ball before striking.
+    const _speedMult =
+      ({ slow: 3, normal: 2.8, fast: 1 })[this.matchSpeed] || 1;
+    await new Promise((r) => setTimeout(r, 1000 * _speedMult));
 
     const finish =
       ((taker.finishing || 70) * 0.5 + (taker.composure || 70) * 0.5) / 100;
@@ -17827,6 +17934,7 @@ class FootballSimulator {
     else this.stats.cpuShots++;
     this._addStat(taker, "shots");
 
+    {
     if (r < goalP) {
       if (team === "player") {
         this.playerScore++;
@@ -17856,7 +17964,7 @@ class FootballSimulator {
         "goal",
         team,
       );
-      this._emitMatchEvent("goal", { team });
+      await this._emitMatchEvent("goal", { team });
       this.showCelebration(taker, team);
     } else if (r < goalP + (1 - goalP) * 0.55 && gk) {
       this._addStat(gk, "saves");
@@ -17865,7 +17973,7 @@ class FootballSimulator {
         "save",
         team === "player" ? "cpu" : "player",
       );
-      this._emitMatchEvent("save", {
+      await this._emitMatchEvent("save", {
         team: team === "player" ? "cpu" : "player",
       });
     } else {
@@ -17874,11 +17982,12 @@ class FootballSimulator {
         "chance",
         team,
       );
-      this._emitMatchEvent("miss", { team });
+      await this._emitMatchEvent("miss", { team });
+    }
     }
   }
 
-  freeKickEvent(team) {
+  async freeKickEvent(team) {
     const teamObj = team === "player" ? this.playerTeam : this.cpuTeam;
     const defTeamObj = team === "player" ? this.cpuTeam : this.playerTeam;
     if (teamObj.onField.length === 0) return;
@@ -17903,12 +18012,6 @@ class FootballSimulator {
       team,
       "medium",
     );
-    // Trigger the visual setup (wall + taker + runners) on the pitch.
-    this._emitMatchEvent("freekick", { team });
-    // Stall the next tick — defenders need to form a wall, the
-    // taker steps over the ball, attackers find pockets. A long
-    // beat of tension before the kick is taken.
-    this._nextTickDelay = 2500;
     // Dramatic SVG scene — taker over the ball, wall + GK ahead.
     this.dramatic?.play("freekick", {
       takerColor: teamObj.jerseyColor,
@@ -17916,8 +18019,12 @@ class FootballSimulator {
       gkColor: this._gkJerseyColor(defTeamObj.jerseyColor),
       attackTeam: teamObj.onField || [],
       defendTeam: defTeamObj.onField || [],
-      taker, // pass the chosen specialist so the scene can stand them on the correct side of the ball
+      taker,
     });
+    // Trigger the visual setup (wall + taker + runners) and AWAIT
+    // its animation chain. Phase B sync — no more setTimeout-based
+    // wait-and-hope.
+    await this._emitMatchEvent("freekick", { team });
 
     const skill = ((taker.finishing || 60) + (taker.crossing || 60)) / 2 / 100;
     const r = Math.random();
@@ -17926,6 +18033,7 @@ class FootballSimulator {
     this._addStat(taker, "shots");
     this._addStat(taker, "freeKicksTaken");
 
+    {
     if (r < skill * 0.18) {
       // Direct free kick goal
       const minute = this.rules.getMatchMinute(this.timeRemaining);
@@ -17954,7 +18062,7 @@ class FootballSimulator {
         "goal",
         team,
       );
-      this._emitMatchEvent("goal", { team });
+      await this._emitMatchEvent("goal", { team });
       this.showCelebration(taker, team);
     } else if (r < 0.32) {
       this.addEvent(
@@ -17969,13 +18077,14 @@ class FootballSimulator {
         "save",
         team === "player" ? "cpu" : "player",
       );
-      this.cornerEvent(team);
+      await this.cornerEvent(team);
     } else {
       this.addEvent(
         `❌ <b class="ev-name">${taker.name}</b> launches the free kick high over the bar`,
         "chance",
         team,
       );
+    }
     }
   }
 
@@ -18048,33 +18157,38 @@ class FootballSimulator {
       );
       this._emitMatchEvent("goal", { team });
       this.showCelebration(shooter, team);
+      // Long-shot goal — same animation budget as goalEvent.
+      this._nextTickDelay = 1500;
     } else if (r < 0.55) {
       this.addEvent(
         `🧤 <b class="ev-name">${shooter.name}</b>'s long-range effort is gathered by <b class="ev-name">${gk?.name || "the keeper"}</b>`,
         "save",
         team === "player" ? "cpu" : "player",
       );
+      this._nextTickDelay = 800;
     } else if (r < 0.75) {
       this.addEvent(
         `❌ <b class="ev-name">${shooter.name}</b> drags the long shot wide`,
         "chance",
         team,
       );
+      this._nextTickDelay = 700;
     } else {
       this.addEvent(
         `💨 <b class="ev-name">${shooter.name}</b> tries his luck from distance — sails over the crossbar`,
         "chance",
         team,
       );
+      this._nextTickDelay = 700;
     }
   }
 
-  headerEvent(team, attacking = true) {
+  async headerEvent(team, attacking = true) {
     const teamObj = team === "player" ? this.playerTeam : this.cpuTeam;
     if (teamObj.onField.length === 0) return;
     if (attacking) {
-      // Cross-and-header animation (~1.3 s base) + outcome event.
-      this._nextTickDelay = 1100;
+      // Phase B sync — await the cross+jump animation, then await
+      // the outcome. No more setTimeout-based outcome firing.
       // Pick a crosser — wide players with the highest crossing
       // — and credit them with crosses/crossesCompleted whether
       // or not the header finds the target. The header that
@@ -18106,14 +18220,11 @@ class FootballSimulator {
         minute: this.rules.getMatchMinute(this.timeRemaining),
       };
 
-      // Fire the cross + jump animation FIRST so the user sees the
-      // ball travel and the headerer rise — outcome (goal/save/wide)
-      // is delayed by 900 ms so the new `_evHeader` animation has
-      // time to play before the result lands.
+      // Fire the cross + jump animation, then resolve the outcome.
       const crosserSlot = teamObj.onField.findIndex((p) => p.id === crosser?.id);
       const headererSlot = teamObj.onField.findIndex((p) => p.id === headerer?.id);
       const slotIdOf = (idx) => idx >= 0 ? (team === "player" ? idx : 100 + idx) : null;
-      this._emitMatchEvent("header", {
+      await this._emitMatchEvent("header", {
         crosser: slotIdOf(crosserSlot),
         headerer: slotIdOf(headererSlot),
         attacking: true,
@@ -18121,10 +18232,9 @@ class FootballSimulator {
 
       const r = Math.random();
       const head = (headerer.heading || 60) / 100;
-      const fireOutcome = () => {
       if (r < head * 0.25) {
         // Headed goal — goalEvent owns the team shot counter.
-        this.goalEvent(team);
+        await this.goalEvent(team);
       } else if (r < 0.55) {
         // Saved by the keeper — counts as a shot on target.
         if (team === "player") {
@@ -18145,6 +18255,7 @@ class FootballSimulator {
           "save",
           team === "player" ? "cpu" : "player",
         );
+        await this._emitMatchEvent("save", { team: team === "player" ? "cpu" : "player" });
       } else {
         // Over the bar — shot, but off target.
         if (team === "player") this.stats.playerShots++;
@@ -18155,13 +18266,8 @@ class FootballSimulator {
           "chance",
           team,
         );
+        await this._emitMatchEvent("miss", { team });
       }
-      };
-      // Let _evHeader's cross + jump play out before the outcome
-      // animation kicks in. 900 ms × matchSpeed mult lines up with
-      // the cross arc + headerer jump duration inside _evHeader.
-      const speedMult = ({ slow: 3, normal: 2.8, fast: 1 }[this.matchSpeed] || 1);
-      setTimeout(fireOutcome, 900 * speedMult);
     } else {
       const cbs = teamObj.onField.filter((p) =>
         ["CB", "CDM"].includes(p.position),
@@ -18183,6 +18289,9 @@ class FootballSimulator {
   }
 
   throughBallEvent(team) {
+    // Through ball emits a `pass` MatchFlow event — same animation
+    // budget as a regular pass.
+    this._nextTickDelay = 350;
     const teamObj = team === "player" ? this.playerTeam : this.cpuTeam;
     // Players told to play through balls 'often' are heavily preferred as the passer.
     const playmakers = teamObj.onField.filter((p) =>
@@ -18289,7 +18398,7 @@ class FootballSimulator {
     return false;
   }
 
-  oneOnOneEvent(team) {
+  async oneOnOneEvent(team) {
     const teamObj = team === "player" ? this.playerTeam : this.cpuTeam;
     const defTeamObj = team === "player" ? this.cpuTeam : this.playerTeam;
     const fwds = teamObj.onField.filter((p) =>
@@ -18311,21 +18420,13 @@ class FootballSimulator {
     this._addStat(striker, "shots");
 
     // MatchFlow choreography — GK rushes out, striker beats him.
-    // Plays over ~420 ms base (~1.2 s at Normal speed).
+    // AWAIT the setup; outcome fires immediately after with its own
+    // await. No more setTimeout-based outcome firing.
     const slot = teamObj.onField.findIndex((p) => p.id === striker.id);
     const strikerSlotId =
       slot >= 0 ? (team === "player" ? slot : 100 + slot) : null;
-    this._emitMatchEvent("one-on-one", { striker: strikerSlotId, team });
+    await this._emitMatchEvent("one-on-one", { striker: strikerSlotId, team });
 
-    // Stall the next event tick so the outcome resolves cleanly inside
-    // the 1-on-1's tension beat instead of colliding with the next event.
-    this._nextTickDelay = 1600;
-
-    // Pre-decide the outcome but DON'T fire it synchronously — the
-    // previous code did, which meant goalEvent's snap-to-scorer
-    // animation cancelled _evOneOnOne's ball-juggle and striker-swerve
-    // mid-flight. Delay until ~900 ms (base), letting the GK rush and
-    // the striker's swerve actually play out, THEN the goal/save fires.
     const composure = (striker.composure || 70) / 100;
     const gkRating = gk
       ? ((gk.reflexes || 70) + (gk.positioning || 70)) / 200
@@ -18336,17 +18437,9 @@ class FootballSimulator {
     );
     const willGoal = Math.random() < goalP;
 
-    // Scale the delay by the active match speed so the outcome lands
-    // at the right beat at slow / normal / fast.
-    const speedMult =
-      { slow: 3, normal: 2.8, fast: 1 }[this.matchSpeed] || 1;
-    const outcomeDelay = 900 * speedMult;
-
-    setTimeout(() => {
-      if (willGoal) {
-        this.goalEvent(team);
-        return;
-      }
+    if (willGoal) {
+      await this.goalEvent(team);
+    } else {
       // GK SMOTHERS — credit the save + fire the save animation so
       // there's a visible "keeper holds on to it" beat instead of just
       // a text line. Without _emitMatchEvent('save'), MatchFlow's
@@ -18362,11 +18455,15 @@ class FootballSimulator {
         "save",
         teamSaved,
       );
-      this._emitMatchEvent("save", { team: teamSaved });
-    }, outcomeDelay);
+      await this._emitMatchEvent("save", { team: teamSaved });
+    }
   }
 
   ownGoalEvent(team) {
+    // Emits a `goal` MatchFlow event — same animation budget as
+    // goalEvent (shot wind-up + ball + scorer follow-through +
+    // celebration runs).
+    this._nextTickDelay = 1500;
     // `team` benefits; the own goal is scored by a defender on the opposing team
     const benefits = team;
     const losing = team === "player" ? this.cpuTeam : this.playerTeam;
@@ -18405,6 +18502,9 @@ class FootballSimulator {
   }
 
   goalDisallowedEvent(team) {
+    // Emits an `offside` MatchFlow event — ball flag + retreat run
+    // animation ~700 ms base.
+    this._nextTickDelay = 500;
     const teamObj = team === "player" ? this.playerTeam : this.cpuTeam;
     const scorer = teamObj.getRandomPlayer(true);
     const reason = Math.random() < 0.6 ? "offside" : "foul in the build-up";
@@ -18477,12 +18577,15 @@ class FootballSimulator {
       );
       this._emitMatchEvent("goal", { team });
       this.showCelebration(acrobat, team);
+      // Spectacular goal — full goal animation budget.
+      this._nextTickDelay = 1500;
     } else {
       this.addEvent(
         `🤸 <b class="ev-name">${acrobat.name}</b> attempts an audacious ${move} — ${gk?.name || "the keeper"} watches it sail wide!`,
         "chance",
         team,
       );
+      this._nextTickDelay = 700;
     }
   }
 
@@ -18499,6 +18602,8 @@ class FootballSimulator {
   }
 
   offsideTrapEvent(team) {
+    // Emits an `offside` MatchFlow event — same as goalDisallowed.
+    this._nextTickDelay = 500;
     // `team` is the defending team that sprung the trap
     const attTeam = team === "player" ? "cpu" : "player";
     const attObj = attTeam === "player" ? this.playerTeam : this.cpuTeam;

@@ -450,10 +450,13 @@ class MatchFlow {
         // reloads.
         this.engineVersion = this._loadEngineVersion();
 
-        // V4 ball-carrier AI — when true, the player with the ball makes
-        // a decision each drift tick based on surroundings + profile.
-        // Outer sims that drive their own event loop can flip this off.
-        this._carrierAutonomy   = true;
+        // V4 ball-carrier autonomy is OFF. Both the real match and
+        // the test harness drive every carrier decision through an
+        // outer event source (football-sim.js's generateEvent in
+        // production, test-match.html's autoTickFire in the harness).
+        // The legacy `_carrierActV4` helper is kept around for future
+        // AI experiments but isn't called from `_driftTickV4`.
+        this._carrierAutonomy   = false;
         this._lastCarrierActMs  = 0;
 
         // Scripted scenarios (test-match.html) add IDs here so their
@@ -720,8 +723,15 @@ class MatchFlow {
         });
     }
 
+    // Dispatches an event to its `_ev*` handler. Each handler now
+    // returns the total real-ms duration of its animation chain, OR
+    // a Promise that resolves when the chain completes. onEvent wraps
+    // that in a Promise so callers can `await` the animation finish
+    // — replaces the old `_nextTickDelay` polling guess with actual
+    // synchronization. Handlers that return undefined (legacy / no
+    // animation) resolve immediately.
     onEvent(type, data = {}) {
-        ({
+        const handler = {
             goal:        () => this._evGoal(data),
             chance:      () => this._evChance(data),
             miss:        () => this._evMiss(data),
@@ -739,7 +749,14 @@ class MatchFlow {
             'one-on-one':() => this._evOneOnOne(data),
             header:      () => this._evHeader(data),
             carry:       () => this._evCarry(data),
-        }[type] || (() => {}))();
+        }[type];
+        if (!handler) return Promise.resolve();
+        const result = handler();
+        if (result && typeof result.then === 'function') return result;
+        if (typeof result === 'number' && result > 0) {
+            return new Promise(r => setTimeout(r, result));
+        }
+        return Promise.resolve();
     }
 
     // ─── Public: offside checking ────────────────────────────────────────────────
@@ -1423,11 +1440,11 @@ class MatchFlow {
         // V4 inherits V3's vision-cone overlay for the debug toggle.
         this._renderVisionCones();
 
-        // V4-only — ball-carrier decision tick. The player with the ball
-        // assesses surroundings + their own profile + team push, then picks
-        // between shoot / through-ball / pass / dribble / carry. Pacing is
-        // gated internally so animations land before the next decision.
-        this._carrierActV4();
+        // Carrier autonomy removed — `_carrierActV4` is no longer
+        // invoked here so V4 doesn't race the outer event source
+        // (football-sim.js's generateEvent in production, the test
+        // harness's autoTickFire in the test page). The method is
+        // kept around for future AI experiments only.
     }
 
     // Heatmap-driven target picker for V4. Each role has a per-phase
@@ -2013,6 +2030,11 @@ class MatchFlow {
         this._scheduleSupportRuns(team, { kind: 'pass', anchor: rv, dir: team === 'player' ? 1 : -1 });
 
         this._applyPush(team, 2.5);
+
+        // Total real-ms duration so the caller can await completion:
+        // 100 ms raw setTimeout + max(ball travel, receiver move).
+        // Both are scaled by _ms() inside _animBall/_ballTo/_move.
+        return 100 + Math.max(this._ms(passMs), this._ms(370)) + 60;
     }
 
     // Schedule 2-3 short off-ball runs for non-ball-carrying teammates
@@ -2143,6 +2165,20 @@ class MatchFlow {
 
         // Conceding team kicks off
         setTimeout(() => this._doKickoff(team === 'player' ? 'cpu' : 'player'), 5200);
+
+        // Total real-ms: 220 raw setTimeout + ball travel + scorer
+        // follow-through + 580 ms delayed teammate runs. Cover the
+        // longest chain so the next event ticks fires after the
+        // celebration runs land.
+        if (scorer != null && this._vis(scorer)) {
+            const sv = this._vis(scorer);
+            const shotDist = Math.hypot(goalX - sv.pitchX, goalY - sv.pitchY);
+            const shotMs   = this._ballDurationMs(shotDist, MatchFlow.BALL_SHOT_MPS);
+            return 220 + Math.max(this._ms(shotMs), this._ms(680))
+                  + 580 + this._ms(1300) + 60;
+        }
+        return 220 + this._ms(this._ballDurationMs(30, MatchFlow.BALL_SHOT_MPS))
+             + 580 + this._ms(1300) + 60;
     }
 
     // CM 03/04-style take-on. The carrier looks into their vision cone, picks
@@ -2286,6 +2322,9 @@ class MatchFlow {
         }, this._ms(120));
 
         this._applyPush(team, 2.0);
+
+        // Control touch (120) + swerve (360) + burst (380), all scaled.
+        return this._ms(120) + this._ms(360) + this._ms(380) + 60;
     }
 
     // 1-on-1 with the keeper. The GK steps out toward the striker; the
@@ -2350,17 +2389,23 @@ class MatchFlow {
 
         // Header strike — small upward "jump" jiggle + ball departs
         // toward goal mouth. Outcome is owned by the sim (goal/save/miss).
+        const headDist = Math.hypot(goalX - meetX, goalY - meetY);
+        const headMs   = this._ballDurationMs(headDist, MatchFlow.BALL_SHOT_MPS);
         setTimeout(() => {
             this._move(hdId, meetX, meetY - 1.5, 110);   // jump up
             setTimeout(() => this._move(hdId, meetX, meetY, 120), 130); // land
             // Ball flies toward goal — outcome event will redirect it.
             this._ballOwner = null;
-            const headDist = Math.hypot(goalX - meetX, goalY - meetY);
-            const headMs   = this._ballDurationMs(headDist, MatchFlow.BALL_SHOT_MPS);
             this._animBall(goalX, goalY + (Math.random() - 0.5) * 14, headMs, true);
         }, 660);
 
         if (attacking) this._applyPush(team, 1.5);
+
+        // 660 raw setTimeout + jump (110+130+120 = 360) scaled + ball
+        // travel to goal. We don't include the outcome ball-to-goal
+        // here because the SIM owns that emit; total covers the
+        // header-strike visual ending.
+        return 660 + this._ms(360) + this._ms(headMs) + 60;
     }
 
     // Carry forward — the carrier runs the ball into space (or turns,
@@ -2378,6 +2423,10 @@ class MatchFlow {
             this._carrierCarryV4(carrier, team, dir, facingFwd);
         }
         this._applyPush(team, 1);
+        // Carry duration = run distance / paceSpeed; bound to ≥ 280
+        // raw inside _carrierCarryV4. ~7-11 unit advance / pace 70 →
+        // ~280 ms raw → scaled.
+        return this._ms(420) + 60;
     }
 
     // striker takes a touch around them (one swerve), then ball goes to
@@ -2420,6 +2469,9 @@ class MatchFlow {
         this._animBallJuggle(beatX, beatY, 420);
 
         this._applyPush(team, 3.0);
+
+        // GK rush (420) + striker swerve (420), scaled. Take the max.
+        return this._ms(420) + 60;
     }
 
     // Carry-the-ball animation: the ball moves at the same pace as the
@@ -2564,6 +2616,9 @@ class MatchFlow {
         }, 250);
 
         this._applyPush(team, 5);
+
+        // 250 + 280 + 460 raw setTimeouts + 300 bounce-out (scaled).
+        return 250 + 280 + 460 + this._ms(300) + 60;
     }
 
     _evMiss({ team, x, y }) {
@@ -2596,33 +2651,82 @@ class MatchFlow {
 
         this._snapFwdsOnside(team);
         this._applyPush(team, -3);
+
+        // 230 raw setTimeout + 410 ball-wide travel (scaled).
+        return 230 + this._ms(410) + 60;
     }
 
-    _evBar({ team, x, y }) {
+    // Bar / Post hit. `kind` selects which:
+    //   'bar'  — crossbar, ball strikes near the top of the goal
+    //            mouth (y ≈ 50) and rebounds DOWN-AND-OUT into the
+    //            penalty area. Current default behaviour.
+    //   'post' — side upright, ball strikes at the post line
+    //            (y ≈ 46 or 54, picked via `postSide`) and deflects
+    //            SIDEWAYS across the face of goal, ending up out
+    //            wide (sometimes for a corner / goal kick).
+    _evBar({ team, x, y, kind = 'bar', postSide }) {
         if (!team) return;
         const attId = this._pickNearTeamId(team, x, y) ?? this._randOf(team);
         if (attId != null) this._ballTo(attId, 180);
 
         const shotX = x ?? (team === 'player' ? 88 : 12);
         const shotY = y ?? 50;
-        setTimeout(() => {
-            this._ballOwner = null;
-            // Ball strikes the bar near (shotX, shotY) then rebounds back toward midfield/box.
-            this._animBall(team === 'player' ? 100 : 0, shotY + (Math.random()-0.5)*10, 390, true);
-        }, 200);
-        setTimeout(() => {
-            this._animBall(
-                team === 'player' ? shotX - 4 - Math.random()*8 : shotX + 4 + Math.random()*8,
-                shotY + (Math.random()-0.5)*30, 330);
-        }, 640);
+        const goalLineX = team === 'player' ? 100 : 0;
+        const dir = team === 'player' ? -1 : 1;   // back into the box
 
-        // Bar hits scramble — both teams chase the rebound.
+        if (kind === 'post') {
+            // Post strike — y is anchored on the post line. Top post
+            // sits at y ≈ 46, bottom post at y ≈ 54 (the goal is
+            // 7.32 m wide on a 68 m pitch).
+            const isTop = postSide ? postSide === 'top' : Math.random() < 0.5;
+            const postY = isTop ? 46 : 54;
+
+            // 1) Ball travels from shot origin to the post.
+            setTimeout(() => {
+                this._ballOwner = null;
+                this._animBall(goalLineX, postY, 360, true);
+            }, 200);
+            // 2) Deflects ACROSS the face of goal — final Y on the
+            //    OPPOSITE side of the goal mouth, X just outside.
+            //    Half the time the ball deflects all the way out
+            //    of play; half the time it stays inside for a
+            //    rebound chance.
+            const goesOut = Math.random() < 0.5;
+            setTimeout(() => {
+                const finalY = isTop ? 56 + Math.random() * 4 : 44 - Math.random() * 4;
+                const finalX = goesOut
+                    ? (team === 'player' ? 100.5 : -0.5)    // just out behind line
+                    : shotX + dir * (6 + Math.random() * 6); // back into box
+                this._animBall(finalX, this._clamp(finalY, 4, 96), 360);
+            }, 580);
+        } else {
+            // Crossbar — original behaviour. Ball strikes near
+            // y=50 (with ±5 jitter) and rebounds DOWN into the box.
+            setTimeout(() => {
+                this._ballOwner = null;
+                this._animBall(goalLineX, shotY + (Math.random() - 0.5) * 10, 390, true);
+            }, 200);
+            setTimeout(() => {
+                this._animBall(
+                    shotX + dir * (4 + Math.random() * 8),
+                    shotY + (Math.random() - 0.5) * 30,
+                    330,
+                );
+            }, 640);
+        }
+
+        // Both flavours trigger the same off-ball scramble.
         const oppBar = team === 'player' ? 'cpu' : 'player';
         this._scheduleSupportRuns(team,   { kind: 'shot', anchor: { pitchX: shotX, pitchY: shotY } });
         this._scheduleSupportRuns(oppBar, { kind: 'turnover', anchor: { pitchX: shotX, pitchY: shotY } });
 
         this._snapFwdsOnside(team);
         this._applyPush(team, -2);
+
+        // Post chain ends earlier (580 + 360) than crossbar
+        // (640 + 330). Use the longer one as the await timer so
+        // either branch finishes before the next event fires.
+        return Math.max(640 + this._ms(330), 580 + this._ms(360)) + 60;
     }
 
     // Find the player on `team` whose pitch position is nearest to (x, y). Returns null if no
@@ -2703,6 +2807,9 @@ class MatchFlow {
                 this._applyPush(team, 1);
             }
         }, 470);
+
+        // 470 raw + 360 ball-deflect (scaled, parry case is the longest).
+        return 470 + this._ms(360) + 60;
     }
 
     _evTackle({ team, x, y }) {
@@ -2740,6 +2847,9 @@ class MatchFlow {
         // Tackled team lost possession — their FWDs check run and drop back onside
         this._snapFwdsOnside(opp);
         this._applyPush(team, 4);
+
+        // 350 + 360 raw setTimeouts + 270 ball-to-receiver (scaled).
+        return 350 + 360 + this._ms(270) + 60;
     }
 
     // ─── Corner kick ──────────────────────────────────────────────────────────────
@@ -3059,6 +3169,14 @@ class MatchFlow {
                 cornerX, cornerY, isTopFlag, sign,
             });
         }, this._ms(1700));
+
+        // 1700 base tension beat + ~540 cross flight + ~560 contest +
+        // ~1500 outcome animation, all scaled. The contest can chain
+        // into goal/save/scramble which adds its own time on top, but
+        // the SIM owns those outcome emits — caller awaits the cross
+        // visual only; outcome emits are awaited separately by the
+        // outer chain.
+        return this._ms(1700) + this._ms(540) + this._ms(560) + 100;
     }
 
     // Cross delivery — picks target by variation, plays the ball flight,
@@ -3422,6 +3540,14 @@ class MatchFlow {
                 this._applyPush(team, isLong ? 2.5 : 1.5);
             }, ballMs + 30);
         }, setupDelay);
+
+        // setupDelay (raw) + ball flight (scaled) + 30 ms + 220 ms
+        // ball-to-receiver (scaled). Long throws sit ~5 ms longer due
+        // to the higher arc; the ball duration captures that.
+        // ballMs is computed at setup time (~150-400 ms base), but a
+        // rough upper bound suffices for the await:
+        const estMs = isLong ? 600 : 320;
+        return setupDelay + this._ms(estMs) + 30 + this._ms(220) + 60;
     }
 
     // ─── Free kick ────────────────────────────────────────────────────────────────
@@ -3513,6 +3639,10 @@ class MatchFlow {
                 if (recvId != null) this._ballTo(recvId, 280);
             }, 580);
         }, 1200);
+
+        // 1200 raw + 540 ball-arc (scaled) + 580 raw + 280 ball-to-recv
+        // (scaled). Total covers the full setup + delivery visual.
+        return 1200 + this._ms(540) + 580 + this._ms(280) + 60;
     }
 
     // ─── Penalty ────────────────────────────────────────────────────────────────
@@ -3524,7 +3654,12 @@ class MatchFlow {
         if (!team) return;
         const defTeam = team === 'player' ? 'cpu' : 'player';
         const spotX = team === 'player' ? 89 : 11;
-        const goalLineX = team === 'player' ? 97 : 3;
+        // GK stands ON the goal line until the ball is struck.
+        // pitchX=100/0 IS the goal line — the SVG's pitch rect ends
+        // there, the goal-mouth net is drawn beyond it. We use the
+        // unclamped `anim.animateMove` so the GK reaches the line
+        // (the `_move` helper would clamp the target back to 97).
+        const goalLineX = team === 'player' ? 100 : 0;
         const dir = team === 'player' ? -1 : 1;
 
         this._ballOwner = null;
@@ -3577,6 +3712,13 @@ class MatchFlow {
         defEdge.forEach((id, i) => {
             this._move(id, edgeX + dir * -3, edgeYs[i] || 50, 640 + i * 55);
         });
+
+        // Setup-only — taker + GK + rebound runners in place. The
+        // SIM owns the kick outcome and awaits the setup separately.
+        // 640 + 5*55 = 915 longest setup move, scaled. The outer sim
+        // adds its own 2200 ms tension beat via setTimeout before the
+        // outcome event.
+        return this._ms(915) + 60;
     }
 
     // ─── Offside ──────────────────────────────────────────────────────────────────
@@ -3605,6 +3747,8 @@ class MatchFlow {
                 this._applyPush(defTeam, 2);
             }
         }, 900);
+        // 900 raw + 380 ball-to-receiver (scaled).
+        return 900 + this._ms(380) + 60;
     }
 
     _evPossession({ team, x, y } = {}) {
@@ -3617,6 +3761,7 @@ class MatchFlow {
             this._ballTo(id, 380);
             this._applyPush(team, 2);
         }
+        return this._ms(380) + 60;
     }
 
     // ─── Kickoff reset ────────────────────────────────────────────────────────────

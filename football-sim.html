@@ -4032,6 +4032,166 @@
         }
         .ch-squad-section-head:first-child { border-top: none; }
 
+        /* Youth Academy view — same dense Clubhouse table language as Squad/Search. */
+        .ch-view-youth { padding: 18px 24px; flex-direction: column; }
+        .ch-view-youth .ch-view-body {
+            flex: 1;
+            min-height: 0;
+            display: flex;
+            flex-direction: column;
+        }
+        .ch-youth-shell {
+            flex: 1;
+            min-height: 0;
+            display: flex;
+            flex-direction: column;
+            background: #0e0e0e;
+            border: 1px solid #333;
+            border-radius: 6px;
+            overflow: hidden;
+        }
+        .ch-youth-stats {
+            display: flex;
+            align-items: center;
+            gap: 18px;
+            padding: 10px 12px;
+            border-bottom: 1px solid rgba(255,215,0,0.20);
+            background: rgba(0,0,0,0.25);
+            flex-wrap: wrap;
+        }
+        .ch-youth-stat {
+            color: #FFD700;
+            font-size: 11px;
+            font-weight: 800;
+            letter-spacing: 0.5px;
+            text-transform: uppercase;
+        }
+        .ch-youth-stat b {
+            color: #eee;
+            font-variant-numeric: tabular-nums;
+        }
+        .ch-youth-list {
+            min-height: 0;
+            max-height: 55%;
+            overflow: auto;
+            border-bottom: 1px solid rgba(255,255,255,0.05);
+        }
+        .ch-youth-row {
+            display: grid;
+            grid-template-columns: 46px 180px 38px 42px 58px 86px;
+            align-items: center;
+            gap: 0;
+            min-width: max-content;
+            padding: 5px 8px;
+            color: #ddd;
+            font-size: 11px;
+            border-bottom: 1px solid rgba(255,255,255,0.04);
+        }
+        .ch-youth-row:not(.ch-youth-head):hover { background: rgba(255,255,255,0.04); }
+        .ch-youth-head {
+            position: sticky;
+            top: 0;
+            z-index: 2;
+            background: linear-gradient(180deg, #181818 0%, #0e0e0e 100%);
+            color: #FFD700;
+            font-size: 10px;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            border-bottom: 1px solid rgba(255,215,0,0.30);
+        }
+        .ch-youth-head span,
+        .ch-youth-pos,
+        .ch-youth-age,
+        .ch-youth-ovr,
+        .ch-youth-pot { text-align: center; }
+        .ch-youth-name,
+        .ch-youth-name-head {
+            text-align: left !important;
+            padding-left: 4px;
+        }
+        .ch-youth-name {
+            color: #eee;
+            font-weight: 600;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .ch-youth-name.player-link:hover {
+            color: #FFD700;
+            text-decoration: underline;
+        }
+        .ch-youth-pos,
+        .ch-youth-age { color: #aaa; }
+        .ch-youth-ovr,
+        .ch-youth-pot {
+            color: #FFD700;
+            font-weight: 800;
+            font-variant-numeric: tabular-nums;
+        }
+        .ch-youth-gap {
+            display: inline-block;
+            min-width: 18px;
+            margin-left: 3px;
+            color: #888;
+            font-size: 10px;
+            font-weight: 700;
+        }
+        .ch-youth-promote {
+            width: calc(100% - 8px);
+            margin: 0 4px;
+            padding: 4px 8px;
+            border: 1px solid rgba(34,197,94,0.45);
+            border-radius: 4px;
+            background: rgba(34,197,94,0.14);
+            color: #86EFAC;
+            font: inherit;
+            font-size: 10px;
+            font-weight: 800;
+            letter-spacing: 0.4px;
+            text-transform: uppercase;
+            cursor: pointer;
+        }
+        .ch-youth-promote:hover { background: rgba(34,197,94,0.24); }
+        .ch-youth-result {
+            display: grid;
+            grid-template-columns: 34px 60px 1fr 90px;
+            align-items: center;
+            gap: 8px;
+            min-width: max-content;
+            padding: 6px 12px;
+            color: #ddd;
+            font-size: 11px;
+            border-bottom: 1px solid rgba(255,255,255,0.04);
+        }
+        .ch-youth-result-verdict {
+            width: 22px;
+            height: 22px;
+            border-radius: 50%;
+            text-align: center;
+            font-weight: 800;
+            font-size: 11px;
+            line-height: 22px;
+        }
+        .ch-youth-result-w .ch-youth-result-verdict { background: rgba(34,197,94,0.80); color: white; }
+        .ch-youth-result-l .ch-youth-result-verdict { background: rgba(239,68,68,0.82); color: white; }
+        .ch-youth-result-d .ch-youth-result-verdict { background: rgba(160,160,160,0.65); color: white; }
+        .ch-youth-result-score {
+            color: #eee;
+            font-weight: 800;
+            font-variant-numeric: tabular-nums;
+        }
+        .ch-youth-result-opp {
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .ch-youth-result-date {
+            color: #FFD700;
+            font-size: 10px;
+            text-align: right;
+        }
+
         /* Training view — same dense Clubhouse table language as Squad/Search. */
         .ch-view-training { padding: 18px 24px; flex-direction: column; }
         .ch-view-training .ch-view-body {
@@ -4302,7 +4462,7 @@
          the [data-screen] placeholders below. football-sim.js's bootstrap
          waits for the 'screensReady' event before calling getElementById on
          injected nodes. -->
-    <script src="screens/screen-loader.js?v=190"></script>
+    <script src="screens/screen-loader.js?v=197"></script>
 </head>
 <body>
     <!-- Top floating menu bar (always visible) -->
@@ -4705,33 +4865,33 @@
     <!-- SVG.js — programmatic SVG drawing / manipulation (used by AvatarGenerator). Exposes global `SVG`. -->
     <script src="https://cdn.jsdelivr.net/npm/@svgdotjs/svg.js@3.2.4/dist/svg.min.js"></script>
 
-    <script src="audio.js?v=190"></script>
-    <script src="dramatic.js?v=190"></script>
+    <script src="audio.js?v=197"></script>
+    <script src="dramatic.js?v=197"></script>
     <!-- DramaticScenes — namespace + helpers must load before any individual scene file -->
-    <script src="dramatic-scenes/_helpers.js?v=190"></script>
-    <script src="dramatic-scenes/goal.js?v=190"></script>
-    <script src="dramatic-scenes/freekick.js?v=190"></script>
-    <script src="dramatic-scenes/kickoff.js?v=190"></script>
-    <script src="dramatic-scenes/corner.js?v=190"></script>
-    <script src="dramatic-scenes/redCard.js?v=190"></script>
-    <script src="dramatic-scenes/disallowed.js?v=190"></script>
-    <script src="dramatic-scenes/penalty.js?v=190"></script>
-    <script src="dramatic-scenes/injury.js?v=190"></script>
-    <script src="random.js?v=190"></script>
-    <script src="storage.js?v=190"></script>
+    <script src="dramatic-scenes/_helpers.js?v=197"></script>
+    <script src="dramatic-scenes/goal.js?v=197"></script>
+    <script src="dramatic-scenes/freekick.js?v=197"></script>
+    <script src="dramatic-scenes/kickoff.js?v=197"></script>
+    <script src="dramatic-scenes/corner.js?v=197"></script>
+    <script src="dramatic-scenes/redCard.js?v=197"></script>
+    <script src="dramatic-scenes/disallowed.js?v=197"></script>
+    <script src="dramatic-scenes/penalty.js?v=197"></script>
+    <script src="dramatic-scenes/injury.js?v=197"></script>
+    <script src="random.js?v=197"></script>
+    <script src="storage.js?v=197"></script>
     <!-- seed-data.js MUST load before onboarding-data.js — the
          hydrateSEANamesFromSeedData() pass at the bottom of
          onboarding-data.js reads SEED_DATA.NATIONS to replace each
          SEA_NATIONS entry's inline fallback name pool. -->
-    <script src="seed-data.js?v=190"></script>
-    <script src="screens/onboarding-data.js?v=190"></script>
-    <script src="league-generator.js?v=190"></script>
-    <script src="intl-engine.js?v=190"></script>
-    <script src="mgmt-components.js?v=190"></script>
-    <script src="game-flow.js?v=190"></script>
-    <script src="zone-strength.js?v=190"></script>
-    <script src="personality-system.js?v=190"></script>
-    <script src="social-events.js?v=190"></script>
-    <script src="football-sim.js?v=190"></script>
+    <script src="seed-data.js?v=197"></script>
+    <script src="screens/onboarding-data.js?v=197"></script>
+    <script src="league-generator.js?v=197"></script>
+    <script src="intl-engine.js?v=197"></script>
+    <script src="mgmt-components.js?v=197"></script>
+    <script src="game-flow.js?v=197"></script>
+    <script src="zone-strength.js?v=197"></script>
+    <script src="personality-system.js?v=197"></script>
+    <script src="social-events.js?v=197"></script>
+    <script src="football-sim.js?v=197"></script>
 </body>
 </html>

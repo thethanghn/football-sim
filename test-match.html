@@ -188,6 +188,9 @@
             <div class="row">
                 <button id="scenarioCornerHeader" class="full">🎬 Corner → cross → header goal</button>
             </div>
+            <div class="row">
+                <button id="scenarioPenalty" class="full">🎬 Penalty kick vs GK</button>
+            </div>
             <h2>Trigger events</h2>
             <div class="row">
                 <button data-ev="pass">Random pass</button>
@@ -1021,6 +1024,157 @@
             });
         }
 
+        // ─────────────────── Scripted scenario 4 ────────────────
+        // Penalty kick. Demonstrates: ball placed on the spot (no
+        // flight in), tension beat with the taker over the ball,
+        // explicit run-up animation, and a randomised outcome
+        // (~60 % goal / ~40 % save) so the GK dive direction varies
+        // across runs.
+        function runScenarioPenalty() {
+            const m = flow._speedMult || 1;
+            const at = (ms, fn) => setTimeout(fn, ms * m);
+
+            const wasAutoOn = autoTickHandle != null;
+            stopAutoTick();
+            if (flow._ballCancel) flow._ballCancel();
+
+            // Players involved: home 9 (penalty taker / striker),
+            // 100 (CPU GK) + 4 attackers and 4 defenders waiting at
+            // the edge of the D. Everyone else keeps drifting.
+            const SCRIPTED = [9, 6, 7, 8, 10, 100, 102, 103, 104, 105];
+            flow._scriptedIds = new Set(SCRIPTED);
+
+            // Reset positions; place ball on the penalty spot.
+            const homePos = pitch.calculatePositions(parseFormation(FORMATION), 1);
+            const awayPos = pitch.calculatePositions(parseFormation(FORMATION), 2);
+            for (let i = 0; i < 11; i++) {
+                flow._move(i,       homePos[i].x, homePos[i].y, 500);
+                flow._move(100 + i, awayPos[i].x, awayPos[i].y, 500);
+            }
+            const SPOT_X = 89, SPOT_Y = 50, GOAL_X = 97;
+            flow._ballOwner = null;
+            state.homeScore = 0; state.awayScore = 0; renderScore();
+            log('🎬 SCENARIO 4 — penalty kick vs GK', 'sys');
+
+            // ① Penalty awarded — referee places ball on the spot
+            // at the whistle moment so the placement reads as an
+            // explicit beat (was happening silently at t=0 before).
+            at(700, () => {
+                log('① Whistle — penalty awarded!', 'sys');
+                flow._placeBall(SPOT_X, SPOT_Y);
+                // Taker walks to behind the ball
+                flow._move(9, SPOT_X - 3, SPOT_Y, 1100);
+                // GK adjusts ON the goal line and HOLDS there until
+                // the ball is kicked. pitchX=100 IS the goal line —
+                // the pitch rect ends there and the goal-mouth net
+                // is drawn behind it. We use `flow.anim.animateMove`
+                // directly because `_move` would clamp 100 → 97
+                // (clamp range 3..97), leaving the GK well in front
+                // of the line.
+                {
+                    const gkV = flow._vis(100);
+                    if (gkV) {
+                        flow.anim.animateMove(
+                            100, gkV.pitchX, gkV.pitchY,
+                            100, SPOT_Y,
+                            900 * m,
+                        );
+                    }
+                }
+                // Attackers wait at the edge of the D, ready for the rebound
+                flow._move(6,  73, 38, 1100);
+                flow._move(7,  73, 62, 1100);
+                flow._move(8,  76, 44, 1100);
+                flow._move(10, 76, 56, 1100);
+                // Defenders mirror them just behind
+                flow._move(102, 75, 50, 1100);
+                flow._move(103, 74, 40, 1100);
+                flow._move(104, 74, 60, 1100);
+                flow._move(105, 76, 50, 1100);
+            });
+
+            // ② Tension beat — taker stands over the ball, GK eyes him
+            at(2100, () => {
+                log('② Taker stands over the ball…', 'home');
+            });
+
+            // ③ Run-up — small step back, then a quick step forward
+            at(2900, () => {
+                log('③ Run-up…', 'home');
+                flow._move(9, SPOT_X - 6, SPOT_Y, 320);
+            });
+            at(3260, () => {
+                flow._move(9, SPOT_X - 1, SPOT_Y, 240);
+            });
+
+            // ④ Decide outcome + strike. Geometry notes:
+            //    Goal mouth is 7.32 m wide on a 68 m pitch ≈ ±5.4
+            //    units around Y=50, so a corner strike tucks the
+            //    ball at SPOT_Y ± 4. The net is rendered in the
+            //    margin BEHIND pitchX=100 — to put the ball visibly
+            //    inside the net we animate to x≈102.
+            const willGoal = Math.random() < 0.60;
+            const sideUp   = Math.random() < 0.5;   // top corner vs bottom corner
+            const targetY  = sideUp ? SPOT_Y - 4 : SPOT_Y + 4;
+            // GK guesses a side — 50 % chance of guessing right.
+            const gkRight  = Math.random() < 0.5;
+            const gkDiveY  = gkRight ? targetY : (sideUp ? SPOT_Y + 10 : SPOT_Y - 10);
+
+            at(3520, () => {
+                log(willGoal ? '④ STRIKE! 🎯' : '④ Saved by the keeper!', willGoal ? 'home' : 'away');
+                // Dive direction depends on outcome. Both cases keep
+                // the GK ON the goal line (x=100); only Y changes.
+                // Use animateMove directly to bypass `_move`'s
+                // 3..97 clamp.
+                const diveY = willGoal ? gkDiveY : targetY;
+                const gkV = flow._vis(100);
+                if (gkV) {
+                    flow.anim.animateMove(
+                        100, gkV.pitchX, gkV.pitchY,
+                        100, diveY,
+                        (willGoal ? 380 : 400) * m,
+                    );
+                }
+                if (willGoal) {
+                    // Ball into the corner of the net (x≈102 sits
+                    // visibly inside the net rect drawn behind the
+                    // goal line).
+                    flow._animBall(102, targetY, 360, true);
+                } else {
+                    // Save — ball stops at GK's hands on the goal
+                    // line at the targeted corner; GK reaches the
+                    // right corner just in time.
+                    flow._animBall(GOAL_X, targetY, 380, true);
+                }
+            });
+
+            // ⑤ Outcome resolution
+            at(3900, () => {
+                if (willGoal) {
+                    state.homeScore++;
+                    renderScore();
+                    log('⚽ GOAL — buried into the corner!', 'home');
+                    flow._move(9, GOAL_X - 6, SPOT_Y - 14, 900);
+                } else {
+                    // GK parries the ball back into play
+                    log('🧤 Parried away — loose ball in the box!', 'away');
+                    const bounceX = 80 + Math.random() * 6;
+                    const bounceY = 40 + Math.random() * 20;
+                    flow._animBall(bounceX, bounceY, 360);
+                }
+            });
+
+            // Cleanup — release the locks, restore auto-tick if it was on
+            at(6500, () => {
+                flow._scriptedIds.clear();
+                if (wasAutoOn) {
+                    startAutoTick();
+                    refreshAutoLabel();
+                }
+                log('🎬 Scenario complete — engine resumes', 'sys');
+            });
+        }
+
         // ─────────────────── Control panel ────────────────────
         function syncEngineButtons() {
             document.querySelectorAll('.engine-btn').forEach(b => {
@@ -1113,6 +1267,9 @@
         });
         document.getElementById('scenarioCornerHeader').addEventListener('click', () => {
             runScenarioCornerHeader();
+        });
+        document.getElementById('scenarioPenalty').addEventListener('click', () => {
+            runScenarioPenalty();
         });
 
         document.getElementById('newSquads').addEventListener('click', () => {
