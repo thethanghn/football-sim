@@ -921,6 +921,30 @@ class MatchFlow {
         return Math.abs(py - v.pitchY) <= maxY;
     }
 
+    // Wide-angle "what can the player see" check, used by _evPass to
+    // decide whether the passer needs to turn before striking. The
+    // VISION half-angle is 75° (= 150° total cone), centred on the
+    // player's facing direction (attacking direction when facing
+    // forward, or the reverse when facingGoal() says they're
+    // back-to-goal — e.g. just received a long ball). Range is the
+    // full pitch length so even a long pass to a teammate just inside
+    // the cone counts as "already in view → no turn needed".
+    _isInVisionCone(observerId, targetId, team) {
+        const ov = this._vis(observerId);
+        const tv = this._vis(targetId);
+        if (!ov || !tv) return false;
+        const dir = team === 'player' ? 1 : -1;
+        // facingGoal returns true / false / null. null → unknown, treat
+        // as forward (the common case).
+        const facingForward = this.facingGoal(observerId, team) !== false;
+        const facingDir = facingForward ? dir : -dir;
+        const dxFacing = (tv.pitchX - ov.pitchX) * facingDir;
+        if (dxFacing <= 0) return false;   // target is behind the observer
+        const dy = tv.pitchY - ov.pitchY;
+        // 150° cone → half-angle 75°; tan(75°) ≈ 3.732.
+        return Math.abs(dy) <= dxFacing * 3.732;
+    }
+
     // Draw / refresh the per-player vision-cone overlay. No-op unless
     // localStorage.fsim_debug === '1'. Rebuilt each drift tick so the
     // cones follow the players. Cheap — ~22 SVG polygons per refresh.
@@ -2001,8 +2025,23 @@ class MatchFlow {
         const recvIsFwd = rh && (team === 'player' ? rh.x >= 60 : rh.x <= 40);
         if (recvIsFwd) this._triggerRun(team, 1800);
 
+        // The ball might be ANYWHERE when this fires (wherever the
+        // last event left it). Snap it to the passer's feet first so
+        // every subsequent phase starts from a consistent anchor —
+        // otherwise the juggle/strike trajectories drag the ball
+        // diagonally across the pitch from the previous spot.
+        const passDist = Math.hypot(rv.pitchX - pv.pitchX, rv.pitchY - pv.pitchY);
+        const recvInVision = this._isInVisionCone(passId, recvId, team);
+        const needsTurn = !recvInVision && passDist > 1;
+
+        // ── PHASE 0: Control touch ─────────────────────────────
+        // Ball arcs to passer's feet over ~90 ms base. _animBall
+        // cancels any in-flight ball animation (e.g. a lingering
+        // travel from the previous event), so this is a clean start.
+        const TOUCH_MS = 90;
         this._ballOwner = passId;
-        this._animBall(pv.pitchX, pv.pitchY, 90);
+        this._animBall(pv.pitchX, pv.pitchY, TOUCH_MS);
+
         // Record the receiver's pass-receipt context so facingGoal()
         // can classify their orientation (back-to-goal vs facing forward).
         // Captured from the passer's CURRENT position at pass time so the
@@ -2010,16 +2049,37 @@ class MatchFlow {
         this._lastReceivedFrom[recvId] = {
             fromX: pv.pitchX, fromY: pv.pitchY, ts: performance.now(),
         };
-        // Ball travel duration computed from distance × real-world pass
-        // speed (~13 m/s). A 25-unit pass lands in ~225 ms instead of the
-        // old fixed 340 ms, so the ball/player speed ratio matches real
-        // football (~2.4× faster).
-        const passDist = Math.hypot(rv.pitchX - pv.pitchX, rv.pitchY - pv.pitchY);
-        const passMs   = this._ballDurationMs(passDist, MatchFlow.BALL_AVG_MPS);
+
+        // ── PHASE 1: Turn (only when receiver is out of vision) ─
+        // Player dots don't carry an explicit orientation, so the
+        // turn reads as a small "plant the feet" step in the
+        // receiver's direction. Ball juggles along with the step.
+        // Skipped when the receiver is in the passer's 150° cone or
+        // the pair is essentially co-located.
+        const TURN_MS = 180;
+        const turnEndBase = needsTurn ? TOUCH_MS + TURN_MS : TOUCH_MS;
+        if (needsTurn) {
+            const ux = (rv.pitchX - pv.pitchX) / passDist;   // unit vector
+            const uy = (rv.pitchY - pv.pitchY) / passDist;
+            const turnX = this._clamp(pv.pitchX + ux * 1.5);
+            const turnY = this._clamp(pv.pitchY + uy * 1.5);
+            setTimeout(() => {
+                this._move(passId, turnX, turnY, TURN_MS);
+                this._animBallJuggle(turnX, turnY, TURN_MS);
+            }, this._ms(TOUCH_MS));
+        }
+
+        // ── PHASE 2: Strike the pass ──────────────────────────
+        // Ball travel duration computed from distance × real-world
+        // pass speed (~13 m/s). A 25-unit pass lands in ~225 ms.
+        // Fires once the touch (and optional turn) have landed so
+        // the strike starts from the passer's feet, not mid-flight.
+        const passMs = this._ballDurationMs(passDist, MatchFlow.BALL_AVG_MPS);
+        const fireDelay = this._ms(turnEndBase) + 30;
         setTimeout(() => {
             this._ballTo(recvId, passMs);
             this._move(recvId, rv.pitchX + (Math.random()-0.5)*5, rv.pitchY + (Math.random()-0.5)*4, 370);
-        }, 100);
+        }, fireDelay);
 
         // Off-ball support runs — without these, every pass moves only
         // two players and the other nine look frozen. Pick 2 teammates
@@ -2031,10 +2091,9 @@ class MatchFlow {
 
         this._applyPush(team, 2.5);
 
-        // Total real-ms duration so the caller can await completion:
-        // 100 ms raw setTimeout + max(ball travel, receiver move).
-        // Both are scaled by _ms() inside _animBall/_ballTo/_move.
-        return 100 + Math.max(this._ms(passMs), this._ms(370)) + 60;
+        // Total real-ms duration: turn-and-plant (this._ms(turnMs))
+        // + tiny gap + ball travel + receiver move.
+        return fireDelay + Math.max(this._ms(passMs), this._ms(370)) + 60;
     }
 
     // Schedule 2-3 short off-ball runs for non-ball-carrying teammates

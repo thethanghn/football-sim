@@ -4744,20 +4744,29 @@ class FootballRules {
 }
 
 class FootballSimulator {
-  constructor() {
+  constructor(opts = {}) {
     console.log("FootballSimulator constructor starting...");
 
-    // Verify that all required classes exist
-    if (typeof PitchRenderer === "undefined") {
-      throw new Error("PitchRenderer class not found");
-    }
-    if (typeof AnimationEngine === "undefined") {
-      throw new Error("AnimationEngine class not found");
-    }
-    if (typeof MatchFlow === "undefined") {
-      throw new Error(
-        "MatchFlow class not found — ensure game-flow.js is loaded before football-sim.js",
-      );
+    // NonLive mode runs the same match-event logic as Live but with
+    // animation + timing bypassed. Caller is `LeagueGenerator` (or a
+    // future bulk simulator) using `simulateNonLive(...)`; it skips
+    // the UI/DOM setup since none of it is needed for stat output.
+    this._nonLive = !!opts.nonLive;
+
+    // Verify that all required classes exist (skipped under nonLive
+    // since neither PitchRenderer nor MatchFlow is used in headless mode).
+    if (!this._nonLive) {
+      if (typeof PitchRenderer === "undefined") {
+        throw new Error("PitchRenderer class not found");
+      }
+      if (typeof AnimationEngine === "undefined") {
+        throw new Error("AnimationEngine class not found");
+      }
+      if (typeof MatchFlow === "undefined") {
+        throw new Error(
+          "MatchFlow class not found — ensure game-flow.js is loaded before football-sim.js",
+        );
+      }
     }
 
     this.isPreMatch = true;
@@ -4840,6 +4849,22 @@ class FootballSimulator {
     // overrides this default.
     this.matchSpeed = "normal"; // 'slow' | 'normal' | 'fast'
     this._cpuLastFormationChangeMinute = 0; // CPU AI cooldown tracker
+
+    // NonLive shortcut: skip every UI/DOM/audio dependency. Audio,
+    // dramatic overlay, pitch renderer, animation engine, saved
+    // settings, and the saved-team load are all no-ops in headless
+    // mode. The caller (simulateNonLive) wires teams directly.
+    if (this._nonLive) {
+      this.audio = null;
+      this.dramatic = null;
+      this.pitchRenderer = null;
+      this.animationEngine = null;
+      this.matchFlow = null;
+      this.rules = new FootballRules();
+      this._eventLog = [];
+      return;
+    }
+
     this.audio = typeof AudioFx !== "undefined" ? new AudioFx() : null;
     this.dramatic =
       typeof DramaticOverlay !== "undefined" ? new DramaticOverlay(this) : null;
@@ -6806,7 +6831,11 @@ class FootballSimulator {
           ? lookup(id, el.dataset)
           : this._lookupPlayerById(id);
         if (!player) return;
-        this._openPlayerDetail(player, opts);
+        const dynamicOpts =
+          typeof opts.resolveOptions === "function"
+            ? opts.resolveOptions(id, el.dataset, player) || {}
+            : {};
+        this._openPlayerDetail(player, { ...opts, ...dynamicOpts });
       });
       // Visually mark as clickable.
       el.style.cursor = "pointer";
@@ -8390,6 +8419,18 @@ class FootballSimulator {
     };
     const headline = wrapPlayerLink(socialEvent.headline);
     const bodyText = wrapPlayerLink(socialEvent.body);
+    const bulletinPlayer = this._resolveBulletinPlayer(socialEvent);
+    const bulletinAvatar = this._bulletinPlayerAvatarHTML(bulletinPlayer);
+    const avatarLinkAttrs =
+      bulletinPlayer?.id != null
+        ? ` player-link" data-player-id="${bulletinPlayer.id}`
+        : "";
+    const bodyHTML = bulletinAvatar
+      ? `<div class="se-content se-content-player">
+            <div class="se-player-avatar${avatarLinkAttrs}">${bulletinAvatar}</div>
+            <div class="se-copy"><p class="se-body">${bodyText}</p></div>
+         </div>`
+      : `<p class="se-body">${bodyText}</p>`;
 
     // Debug panel — full delta breakdown so the system is auditable.
     let debugPanel = "";
@@ -8450,7 +8491,7 @@ class FootballSimulator {
                         <div class="se-kicker">${socialEvent.category}</div>
                         <h2 class="se-headline">${headline}</h2>
                         <div class="se-byline">${this._socialEventByline(socialEvent)}</div>
-                        <p class="se-body">${bodyText}</p>
+                        ${bodyHTML}
                         ${debugPanel}
                         ${navHTML}
                     </article>
@@ -8496,15 +8537,9 @@ class FootballSimulator {
       a.addEventListener("click", (e) => {
         e.preventDefault();
         const pid = parseInt(a.dataset.playerId, 10);
-        const player = (this.playerTeam?.players || []).find(
-          (p) => p.id === pid,
-        );
+        const player = this._lookupPlayerById(pid);
         if (!player) return;
-        this._navigateTo("👥 Squad", () => {
-          this._setClubhouseView("squad");
-          this._renderClubhouseSquad();
-          this._showSquadDetail?.(player);
-        });
+        this._openPlayerDetail(player);
       });
     });
 
@@ -8515,6 +8550,46 @@ class FootballSimulator {
 
     // (Bulletin history append happens earlier so the Prev/Next
     // buttons can resolve the new entry's index before render.)
+  }
+
+  _resolveBulletinPlayer(event) {
+    if (!event) return null;
+    const direct = event.player || null;
+    if (direct?.avatar) return direct;
+    const id = direct?.id ?? event.playerId ?? null;
+    if (id != null) {
+      const found = this._lookupPlayerById(id);
+      if (found) return found;
+    }
+    const name = direct?.name || event.playerName || null;
+    if (!name) return direct;
+    const pools = [];
+    pools.push(this.playerTeam?.players || []);
+    pools.push(this.playerTeam?.youthPlayers || []);
+    if (typeof GameStorage !== "undefined") {
+      const league = GameStorage.loadLeague?.() || [];
+      league.forEach((c) => {
+        pools.push(c.players || []);
+        pools.push(c.youthPlayers || []);
+      });
+      (GameStorage.loadWorldClubs?.() || []).forEach((c) =>
+        pools.push(c.players || []),
+      );
+      pools.push(GameStorage.loadFreeAgents?.() || []);
+    }
+    for (const pool of pools) {
+      const found = (pool || []).find((p) => p?.name === name);
+      if (found) return found;
+    }
+    return direct;
+  }
+
+  _bulletinPlayerAvatarHTML(player) {
+    if (!player?.avatar || typeof AvatarGenerator === "undefined") return "";
+    const clubInfo = this._resolvePlayerClub(player);
+    const club = clubInfo?.name ? this._lookupClubByName(clubInfo.name) : null;
+    const jersey = club?.jerseyColor || this.playerTeam?.jerseyColor || "#888888";
+    return AvatarGenerator.createSVG(player.avatar, 76, this._jerseyFor(player, jersey));
   }
 
   // Apply a bulletin's morale effects to its scoped player(s) and
@@ -8637,6 +8712,10 @@ class FootballSimulator {
       scope: socialEvent.scope,
       playerId: socialEvent.player?.id ?? null,
       playerName: socialEvent.player?.name || null,
+      playerAvatar: socialEvent.player?.avatar || null,
+      playerPosition: socialEvent.player?.position || null,
+      playerNationality: socialEvent.player?.nationality || null,
+      playerFlag: socialEvent.player?.flag || null,
       when: Date.now(),
       gameDate:
         typeof GameStorage !== "undefined"
@@ -8731,7 +8810,7 @@ class FootballSimulator {
     const hist = this._loadBulletinHistory();
     const b = hist[idx];
     if (!b) return;
-    const player =
+    const foundPlayer =
       b.playerId != null
         ? (this.playerTeam?.players || []).find((p) => p.id === b.playerId)
         : b.playerName
@@ -8739,12 +8818,26 @@ class FootballSimulator {
               (p) => p.name === b.playerName,
             )
           : null;
+    const player =
+      foundPlayer ||
+      (b.playerId != null || b.playerName
+        ? {
+            id: b.playerId,
+            name: b.playerName,
+            avatar: b.playerAvatar,
+            position: b.playerPosition,
+            nationality: b.playerNationality,
+            flag: b.playerFlag,
+          }
+        : null);
     const ev = {
       id: b.id,
       category: b.category,
       icon: b.icon,
       scope: b.scope,
       player,
+      playerId: b.playerId,
+      playerName: b.playerName,
       headline: b.headline,
       body: b.body,
     };
@@ -8786,26 +8879,215 @@ class FootballSimulator {
     else this._renderSearchNations(body);
   }
 
-  // Free-agent pool — full CM-style attribute grid, identical
-  // layout to the Squad view's Attributes tab. Last column is
-  // Form (last 5 match ratings, "-" if none). Sorted by OVR desc.
-  // Lazily seeds the pool for older saves that pre-date this feature.
+  // Transfer-list helpers used by Search → Players and the match-day
+  // CPU market. Listed players stay on their current club until a
+  // bid completes, so every row carries both player and seller club.
+  _collectTransferListedPlayers() {
+    if (typeof GameStorage === "undefined") return [];
+    const league = GameStorage.loadLeague() || [];
+    const pending = new Set(
+      (GameStorage.loadPendingOffers?.() || [])
+        .filter((o) => o?.bidType === "inter-club")
+        .map((o) => `${o.sellingClubName || ""}:${o.playerId}`),
+    );
+    const out = [];
+    const pushClub = (club, scope) => {
+      if (!club || club.isUserClub || !Array.isArray(club.players)) return;
+      for (const player of club.players) {
+        if (!player || player.isGhost) continue;
+        if (player.transferListed?.status !== "listed") continue;
+        const key = `${club.clubName || ""}:${player.id}`;
+        if (pending.has(key)) continue;
+        out.push({ player, club, scope });
+      }
+    };
+    league.forEach((club) => pushClub(club, "league"));
+    (GameStorage.loadWorldClubs?.() || []).forEach((club) =>
+      pushClub(club, "world"),
+    );
+    return out;
+  }
+
+  _seedTransferListedMarket(limit = 12) {
+    if (typeof GameStorage === "undefined") return [];
+    const league = GameStorage.loadLeague() || [];
+    const world = GameStorage.loadWorldClubs?.() || [];
+    const candidates = [];
+    const pushClub = (club, scope) => {
+      if (!club || club.isUserClub || !Array.isArray(club.players)) return;
+      const existing = club.players.filter(
+        (p) => p?.transferListed?.status === "listed",
+      ).length;
+      if (existing >= 2 || club.players.length <= 16) return;
+      club.players
+        .filter((p) => p && !p.isGhost && !p.transferListed)
+        .forEach((player) => {
+          const age = player.age || 24;
+          const ovr = Math.round(player.overall || this.calculateOverall(player) || 60);
+          const wage = player.contract?.wage || 0;
+          const score =
+            (age >= 29 ? 22 : age >= 26 ? 10 : 0) +
+            (wage > 25000 ? 14 : wage > 10000 ? 8 : 0) +
+            Math.max(0, 70 - ovr) +
+            Math.random() * 18;
+          candidates.push({ club, scope, player, score });
+        });
+    };
+    league.forEach((club) => pushClub(club, "league"));
+    world.slice(0, 80).forEach((club) => pushClub(club, "world"));
+    candidates.sort((a, b) => b.score - a.score);
+    let changedLeague = false;
+    let changedWorld = false;
+    for (const rec of candidates.slice(0, limit)) {
+      const value = this._estimatePlayerValue(rec.player);
+      const askMult = 0.85 + Math.random() * 0.35;
+      rec.player.transferListed = {
+        status: "listed",
+        askingPrice: Math.max(
+          100_000,
+          Math.round((value * askMult) / 25_000) * 25_000,
+        ),
+        listedDate:
+          GameStorage.loadCurrentDate?.() ||
+          new Date().toISOString().slice(0, 10),
+        reason: "squad-trim",
+      };
+      if (rec.scope === "world") changedWorld = true;
+      else changedLeague = true;
+    }
+    if (changedLeague) GameStorage.saveLeague(league);
+    if (changedWorld && GameStorage.saveWorldClubs) GameStorage.saveWorldClubs(world);
+    return this._collectTransferListedPlayers();
+  }
+
+  _ensureTransferListedMarket() {
+    const listed = this._collectTransferListedPlayers();
+    return listed.length ? listed : this._seedTransferListedMarket(12);
+  }
+
+  _processCpuTransferListings(league) {
+    if (typeof GameStorage === "undefined") return;
+    const world = GameStorage.loadWorldClubs?.() || [];
+    const countListed = (clubs) =>
+      (clubs || []).reduce(
+        (sum, club) =>
+          sum +
+          (club?.players || []).filter(
+            (p) => p?.transferListed?.status === "listed",
+          ).length,
+        0,
+      );
+    const existing = countListed(league) + countListed(world);
+    if (existing >= 18) return;
+    const addCount = Math.max(2, Math.min(6, 18 - existing));
+    const candidates = [];
+    const pushClub = (club, scope) => {
+      if (!club || club.isUserClub || !Array.isArray(club.players)) return;
+      const listed = club.players.filter(
+        (p) => p?.transferListed?.status === "listed",
+      ).length;
+      if (listed >= 2 || club.players.length <= 16) return;
+      club.players
+        .filter((p) => p && !p.isGhost && !p.transferListed)
+        .forEach((player) => {
+          const age = player.age || 24;
+          const ovr = Math.round(player.overall || this.calculateOverall(player) || 60);
+          const wage = player.contract?.wage || 0;
+          candidates.push({
+            club,
+            scope,
+            player,
+            score:
+              (age >= 29 ? 22 : age >= 26 ? 10 : 0) +
+              (wage > 25000 ? 14 : wage > 10000 ? 8 : 0) +
+              Math.max(0, 70 - ovr) +
+              Math.random() * 18,
+          });
+        });
+    };
+    (league || []).forEach((club) => pushClub(club, "league"));
+    world.slice(0, 80).forEach((club) => pushClub(club, "world"));
+    candidates.sort((a, b) => b.score - a.score);
+    let changedWorld = false;
+    for (const rec of candidates.slice(0, addCount)) {
+      const value = this._estimatePlayerValue(rec.player);
+      const askMult = 0.85 + Math.random() * 0.35;
+      rec.player.transferListed = {
+        status: "listed",
+        askingPrice: Math.max(
+          100_000,
+          Math.round((value * askMult) / 25_000) * 25_000,
+        ),
+        listedDate:
+          GameStorage.loadCurrentDate?.() ||
+          new Date().toISOString().slice(0, 10),
+        reason: "squad-trim",
+      };
+      if (rec.scope === "world") changedWorld = true;
+    }
+    if (changedWorld && GameStorage.saveWorldClubs) GameStorage.saveWorldClubs(world);
+  }
+
+  // Search → Players — full CM-style attribute grid, matching the
+  // Squad view's Attributes tab. Supports all/free/listed market
+  // modes while carrying seller context for transfer-listed rows.
   _renderSearchPlayers(body) {
-    let pool =
-      typeof GameStorage !== "undefined" ? GameStorage.loadFreeAgents() : [];
+    const mode = this._searchPlayersMode || "all";
+    let listedRecords = [];
+    let freePool =
+      mode === "listed"
+        ? []
+        : typeof GameStorage !== "undefined"
+          ? GameStorage.loadFreeAgents()
+          : [];
+    if (mode === "listed" || mode === "all") {
+      listedRecords = this._ensureTransferListedMarket();
+    }
     if (
-      (!pool || !pool.length) &&
+      mode !== "listed" &&
+      (!freePool || !freePool.length) &&
       typeof Team !== "undefined" &&
       Team.createFreeAgentsPool
     ) {
       const mgr =
         typeof GameStorage !== "undefined" ? GameStorage.loadManager() : null;
       const nation = mgr?.nation ? getNationByCode(mgr.nation) : null;
-      pool = Team.createFreeAgentsPool(nation, 60);
-      if (typeof GameStorage !== "undefined") GameStorage.saveFreeAgents(pool);
+      freePool = Team.createFreeAgentsPool(nation, 60);
+      if (typeof GameStorage !== "undefined") GameStorage.saveFreeAgents(freePool);
     }
+    const listedPool = listedRecords.map((rec) => ({
+      ...rec.player,
+      _marketType: "listed",
+      _sellingClubName: rec.club?.clubName || "",
+      _sellingClubScope: rec.scope || "league",
+      _askingPrice:
+        rec.player.transferListed?.askingPrice ||
+        this._estimatePlayerValue(rec.player),
+    }));
+    const freeDisplayPool = (freePool || []).map((p) => ({
+      ...p,
+      _marketType: "free",
+    }));
+    const pool =
+      mode === "listed"
+        ? listedPool
+        : mode === "all"
+          ? freeDisplayPool.concat(listedPool)
+          : freeDisplayPool;
     if (!pool || !pool.length) {
-      body.innerHTML = `<div class="tm-hist-empty">No free agents available.</div>`;
+      body.innerHTML = `
+        <div class="ch-search-player-filter ch-squad-tabs">
+          <button class="ch-squad-tab ${mode === "all" ? "active" : ""}" data-player-filter="all">All</button>
+          <button class="ch-squad-tab ${mode === "free" ? "active" : ""}" data-player-filter="free">Free Agents</button>
+          <button class="ch-squad-tab ${mode === "listed" ? "active" : ""}" data-player-filter="listed">Transfer Listed</button>
+        </div>
+        <div class="tm-hist-empty">${mode === "listed" ? "No transfer-listed players available." : mode === "all" ? "No market players available." : "No free agents available."}</div>`;
+      body.querySelectorAll("[data-player-filter]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          this._searchPlayersMode = btn.dataset.playerFilter || "free";
+          this._renderSearchPlayers(body);
+        });
+      });
       return;
     }
     // Match the Squad-view Attributes column set so cells align
@@ -8860,11 +9142,14 @@ class FootballSimulator {
     const cellHtml = (p, [key, _lbl, group]) => {
       if (group === "id") {
         if (key === "num")
-          return `<span class="csc-num">${p.number ?? "-"}</span>`;
+          return `<span class="csc-num">${p._marketType === "listed" ? "TL" : (p.number ?? "-")}</span>`;
         if (key === "name") {
           const flag = p.flag ? `<span class="csc-flag">${p.flag}</span>` : "";
           const status = this._playerStatusIcons(p);
-          return `<span class="csc-name player-link" data-player-id="${p.id}">${flag}${p.name}${status}</span>`;
+          const club = p._marketType === "listed" && p._sellingClubName
+            ? `<span class="csc-sub">${p._sellingClubName} · Asking £${this._fmtMoney(p._askingPrice || 0)}</span>`
+            : "";
+          return `<span class="csc-name player-link" data-player-id="${p.id}" data-market-type="${p._marketType || "free"}" data-club-name="${p._sellingClubName || ""}" data-club-scope="${p._sellingClubScope || ""}">${flag}${p.name}${status}${club}</span>`;
         }
         if (key === "pos")
           return `<span class="csc-pos">${this._positionDisplay(p)}</span>`;
@@ -8876,6 +9161,9 @@ class FootballSimulator {
         return `<span class="csc-att csc-ovr ${attTone(ovr)}">${ovr}</span>`;
       }
       if (group === "form") {
+        if (p._marketType === "listed") {
+          return `<span class="csc-att csc-form att-good" title="Asking price">£${this._fmtMoney(p._askingPrice || 0)}</span>`;
+        }
         // Free agents have no match history; show "-" until
         // (one day) we track scout reports / trial matches.
         const list = Array.isArray(p.formRatings)
@@ -8911,6 +9199,7 @@ class FootballSimulator {
       if (sortKey === "ovr")
         return Math.round(p.overall || this.calculateOverall(p) || 60);
       if (sortKey === "form") {
+        if (p._marketType === "listed") return p._askingPrice || -Infinity;
         const list = Array.isArray(p.formRatings) ? p.formRatings : [];
         return list.length ? list[list.length - 1] : -Infinity;
       }
@@ -8943,7 +9232,20 @@ class FootballSimulator {
       );
     };
 
-    body.innerHTML = `<div class="ch-squad-list">${headerHtml}${sorted.map(rowHtml).join("")}</div>`;
+    body.innerHTML = `
+      <div class="ch-search-player-filter ch-squad-tabs">
+        <button class="ch-squad-tab ${mode === "all" ? "active" : ""}" data-player-filter="all">All</button>
+        <button class="ch-squad-tab ${mode === "free" ? "active" : ""}" data-player-filter="free">Free Agents</button>
+        <button class="ch-squad-tab ${mode === "listed" ? "active" : ""}" data-player-filter="listed">Transfer Listed</button>
+      </div>
+      <div class="ch-squad-list">${headerHtml}${sorted.map(rowHtml).join("")}</div>`;
+
+    body.querySelectorAll("[data-player-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._searchPlayersMode = btn.dataset.playerFilter || "free";
+        this._renderSearchPlayers(body);
+      });
+    });
 
     // Wire column-header click → toggle sort. First click on a new
     // column starts ascending; clicking the active column flips.
@@ -8966,11 +9268,34 @@ class FootballSimulator {
     // is opened.
     this._wirePlayerLinks(
       body,
-      (id) => {
+      (id, dataset) => {
         const idStr = String(id);
-        return pool.find((x) => String(x.id) === idStr) || null;
+        if (dataset.marketType === "listed") {
+          const rec = listedRecords.find(
+            (x) =>
+              String(x.player.id) === idStr &&
+              (x.club?.clubName || "") === (dataset.clubName || ""),
+          );
+          return rec?.player || null;
+        }
+        return (freePool || []).find((x) => String(x.id) === idStr) || null;
       },
-      { canOfferContract: true },
+      {
+        canOfferContract: mode === "free",
+        resolveOptions: (_id, dataset) => {
+          if (dataset.marketType !== "listed") {
+            return { canOfferContract: true };
+          }
+          const rec = listedRecords.find(
+            (x) =>
+              String(x.player.id) === String(_id) &&
+              (x.club?.clubName || "") === (dataset.clubName || ""),
+          );
+          return rec
+            ? { sellingClub: rec.club, sellingClubScope: rec.scope || "league" }
+            : {};
+        },
+      },
     );
   }
 
@@ -9007,6 +9332,21 @@ class FootballSimulator {
         this._openContractOfferView(player),
       );
     }
+    if (!opts.canOfferContract && !opts.sellingClub) {
+      this._appendOwnSeniorPlayerActions(body, player, {
+        onTransferList: () => {
+          this._renderPlayerDetailView(player, opts);
+        },
+        onRelease: () => {
+          this._navBack();
+        },
+      });
+    }
+    if (opts.sellingClub) {
+      this._appendTransferBidAction(body, player, opts.sellingClub, {
+        sellingClubScope: opts.sellingClubScope || "league",
+      });
+    }
     const back = document.getElementById("chPlayerDetailBackBtn");
     if (back) {
       const fresh = back.cloneNode(true);
@@ -9016,6 +9356,21 @@ class FootballSimulator {
     // Nation name + "Plays for <club>" are both links.
     this._wireNationLinks(body);
     this._wireClubLinks(body);
+  }
+
+  _appendTransferBidAction(body, player, sellingClub, opts = {}) {
+    if (!body || !player || !sellingClub) return;
+    const asking = player.transferListed?.askingPrice || this._estimatePlayerValue(player);
+    const actionBar = document.createElement("div");
+    actionBar.className = "ch-contract-actions";
+    actionBar.innerHTML = `
+      <button type="button" class="ch-cta-btn ch-cta-secondary" id="chTransferBidBtn">
+        Make Bid · £${this._fmtMoney(asking)}
+      </button>`;
+    body.appendChild(actionBar);
+    actionBar.querySelector("#chTransferBidBtn")?.addEventListener("click", () => {
+      this._openTransferBidView(player, sellingClub, opts.sellingClubScope || "league");
+    });
   }
 
   // Tiny inline status badges shown at the end of a player's name
@@ -9039,6 +9394,12 @@ class FootballSimulator {
       const m = p.suspension.matchesRemaining;
       parts.push(
         `<span class="csc-stat stat-suspended" title="Suspended · ${m} match${m === 1 ? "" : "es"}">🟥 ${m}m</span>`,
+      );
+    }
+    if (p.transferListed?.status === "listed") {
+      const asking = p.transferListed.askingPrice || this._estimatePlayerValue(p);
+      parts.push(
+        `<span class="csc-stat stat-warn" title="Transfer listed · £${this._fmtMoney(asking)}">TL</span>`,
       );
     }
     const yellows = p.career?.yellowCards || 0;
@@ -9541,9 +9902,9 @@ class FootballSimulator {
   // submit dispatches through _submitTransferBid which evaluates
   // both the selling-club's fee response AND the player's personal
   // terms response (Phase 3b).
-  _openTransferBidView(player, sellingClub) {
+  _openTransferBidView(player, sellingClub, sellingClubScope = "league") {
     if (!player || !sellingClub) return;
-    this._openContractOfferView(player, { sellingClub });
+    this._openContractOfferView(player, { sellingClub, sellingClubScope });
   }
 
   // opts.startingWage — pre-fill the wage slider with a specific
@@ -9570,6 +9931,7 @@ class FootballSimulator {
     // so skip the free-agent guard and add a fee slider below.
     const sellingClub = opts.sellingClub || null;
     const isInterClub = !!sellingClub;
+    const sellingClubScope = opts.sellingClubScope || "league";
 
     // Guard: free-agent bids require the player to still be a free
     // agent. Inter-club bids require the player to still be on the
@@ -9598,7 +9960,7 @@ class FootballSimulator {
                             </div>
                             <div class="ch-contract-response rejected">
                                 <div class="cr-head">✗ No longer available</div>
-                                <div class="cr-body">${player.name} is not in the free-agent pool — they've signed elsewhere or are already on a roster. No offer can be made.</div>
+                                <div class="cr-body">${isInterClub ? `${player.name} is no longer at ${sellingClub.clubName}.` : `${player.name} is not in the free-agent pool — they've signed elsewhere or are already on a roster.`} No offer can be made.</div>
                             </div>
                             <div class="ch-contract-actions">
                                 <button id="chContractUnavailableBackBtn" class="ch-cta-btn ch-cta-secondary">← Back</button>
@@ -9631,12 +9993,16 @@ class FootballSimulator {
     // expected ask. Default to the bare estimate so the user has
     // to bump up if the selling club holds out.
     const estValue = isInterClub ? this._estimatePlayerValue(player) : 0;
+    const listedAsk =
+      isInterClub && player.transferListed?.status === "listed"
+        ? Math.round(player.transferListed.askingPrice || 0)
+        : 0;
     const startingFee =
       isInterClub && opts.startingFee && opts.startingFee > 0
         ? Math.round(opts.startingFee)
-        : estValue;
+        : listedAsk || estValue;
     const feeMax = isInterClub
-      ? Math.max(1_000_000, Math.ceil((estValue * 2.5) / 100_000) * 100_000)
+      ? Math.max(1_000_000, Math.ceil((Math.max(estValue, listedAsk) * 2.5) / 100_000) * 100_000)
       : 0;
     const feeStep = feeMax > 20_000_000 ? 250_000 : feeMax > 5_000_000 ? 100_000 : 25_000;
 
@@ -9660,7 +10026,7 @@ class FootballSimulator {
                 : "ovr-40";
 
     const interClubMetaLine = isInterClub
-      ? `<div class="cm-sub" style="margin-top:4px;">Currently at <b>${sellingClub.clubName}</b> · Est. value <b style="color:#FFD700;">£${this._fmtMoney(estValue)}</b></div>`
+      ? `<div class="cm-sub" style="margin-top:4px;">Currently at <b>${sellingClub.clubName}</b> · ${listedAsk ? `Asking <b style="color:#FFD700;">£${this._fmtMoney(listedAsk)}</b> · ` : ""}Est. value <b style="color:#FFD700;">£${this._fmtMoney(estValue)}</b></div>`
       : "";
 
     const feeRow = isInterClub
@@ -9851,6 +10217,7 @@ class FootballSimulator {
           this._submitTransferBid(
             player,
             sellingClub,
+            sellingClubScope,
             fee,
             terms,
             demandedWage,
@@ -9949,7 +10316,7 @@ class FootballSimulator {
   // The offer is then stored exactly like a free-agent offer with an
   // added `bidType: 'inter-club'`, `sellingClubName`, `fee` so the
   // pending-offer renderer and Sign Player handler can dispatch.
-  _submitTransferBid(player, sellingClub, fee, terms, demandedWage) {
+  _submitTransferBid(player, sellingClub, sellingClubScope, fee, terms, demandedWage) {
     // Affordability gate — Phase 1 logic, but the fee is folded into
     // the sign-on portion since both are upfront cash outflows.
     const checkTerms = { ...terms, signOnFee: terms.signOnFee + fee };
@@ -9977,7 +10344,11 @@ class FootballSimulator {
       if ((player.age || 0) >= 30) m *= 0.8;
       return m;
     })();
-    const asking = Math.round(value * askingMult);
+    const listedAsk =
+      player.transferListed?.status === "listed"
+        ? Math.round(player.transferListed.askingPrice || 0)
+        : 0;
+    const asking = listedAsk || Math.round(value * askingMult);
 
     let outcome,
       headline,
@@ -10056,6 +10427,7 @@ class FootballSimulator {
       id: "icbid_" + Date.now() + "_" + Math.floor(Math.random() * 1000),
       bidType: "inter-club",
       sellingClubName: sellingClub.clubName,
+      sellingClubScope: sellingClubScope || "league",
       fee,
       playerId: player.id,
       playerName: player.name,
@@ -10507,6 +10879,7 @@ class FootballSimulator {
     // clubs probe each other's squads for plausible transfers.
     // Adds news/movement so the world feels alive rather than the
     // free-agent pool being the only source of player churn.
+    this._processCpuTransferListings(league);
     this._simulateInterClubTransfers(league);
 
     // If this was the final round of the season, distribute prize
@@ -10968,7 +11341,12 @@ class FootballSimulator {
     if (idx < 0) return false;
     const [player] = yp.splice(idx, 1);
     this.playerTeam.players = this.playerTeam.players || [];
+    player.number = this._pickAvailableSquadNumber(player, this.playerTeam.players);
     this.playerTeam.players.push(player);
+    this.playerTeam.bench = (this.playerTeam.bench || []).filter(
+      (p) => p.id !== player.id,
+    );
+    this.playerTeam.bench.push(player);
     // New contract on promotion — fresh senior terms.
     this._ensureSquadContracts(this.playerTeam);
     // Persist to both stores.
@@ -10989,6 +11367,8 @@ class FootballSimulator {
     if (idx < 0) return false;
     const [player] = players.splice(idx, 1);
     delete player.contract;
+    delete player.transferListed;
+    player.number = null;
     // Remove from onField/bench if present so the formation re-picks.
     this.playerTeam.onField = (this.playerTeam.onField || []).filter(
       (p) => p.id !== playerId,
@@ -11003,6 +11383,284 @@ class FootballSimulator {
     } catch (e) {}
     this._syncUserClubInLeague();
     return true;
+  }
+
+  _pickAvailableSquadNumber(player, squad) {
+    const taken = new Set(
+      (squad || [])
+        .filter((p) => p && p.id !== player?.id)
+        .map((p) => p.number)
+        .filter((n) => n != null),
+    );
+    if (player?.position === "GK" && !taken.has(1)) return 1;
+    const pool = [];
+    for (let n = 2; n <= 99; n++) {
+      if (!taken.has(n)) pool.push(n);
+    }
+    if (!pool.length) return null;
+    const totalWeight = pool.reduce((sum, n) => sum + (n <= 23 ? 4 : 1), 0);
+    let roll = Math.random() * totalWeight;
+    for (const n of pool) {
+      roll -= n <= 23 ? 4 : 1;
+      if (roll <= 0) return n;
+    }
+    return pool[0];
+  }
+
+  _applySeniorTransferListed(playerId, fee) {
+    if (!this.playerTeam || typeof GameStorage === "undefined") return false;
+    const player = (this.playerTeam.players || []).find((p) => p.id === playerId);
+    if (!player) return false;
+    if (!Number.isFinite(fee) || fee <= 0) {
+      return false;
+    }
+    player.transferListed = {
+      status: "listed",
+      askingPrice: Math.max(100_000, Math.round(fee / 25_000) * 25_000),
+      listedDate:
+        GameStorage.loadCurrentDate?.() || new Date().toISOString().slice(0, 10),
+      reason: "manager-listed",
+    };
+    try {
+      GameStorage.savePlayerTeam?.(this.playerTeam.serialize());
+    } catch (e) {}
+    this._syncUserClubInLeague();
+    return true;
+  }
+
+  _openTransferListDialog(playerId, onDone = null) {
+    if (!this.playerTeam || typeof GameStorage === "undefined") return;
+    const player = (this.playerTeam.players || []).find((p) => p.id === playerId);
+    if (!player) return;
+    const estimate = this._estimatePlayerValue(player);
+    const current = player.transferListed?.askingPrice || estimate;
+    let modal = document.getElementById("transferListModal");
+    if (!modal) {
+      modal = document.createElement("div");
+      modal.id = "transferListModal";
+      modal.className = "modal-overlay";
+      document.body.appendChild(modal);
+    }
+    const ovr = Math.round(player.overall || this.calculateOverall(player) || 60);
+    modal.innerHTML = `
+      <div class="modal-card tl-dialog" role="dialog" aria-modal="true" aria-labelledby="tlDialogTitle">
+        <div class="modal-head">
+          <span id="tlDialogTitle">Transfer List Player</span>
+          <button class="modal-close" aria-label="Close">×</button>
+        </div>
+        <div class="modal-body">
+          <div class="ch-contract-meta">
+            <div>
+              <div class="cm-name">${player.flag ? player.flag + " " : ""}${player.name}</div>
+              <div class="cm-sub">${this._positionDisplay(player)} · Age ${player.age || "—"} · OVR ${ovr}</div>
+              <div class="cm-sub">Estimated value <b style="color:#FFD700;">£${this._fmtMoney(estimate)}</b></div>
+            </div>
+          </div>
+          <label class="tl-field" for="tlAskingPrice">
+            <span>Asking price</span>
+            <input id="tlAskingPrice" type="text" inputmode="numeric" value="${Math.round(current).toLocaleString()}" autocomplete="off">
+          </label>
+          <div class="tl-error" id="tlError" aria-live="polite"></div>
+          <div class="ch-contract-actions">
+            <button type="button" class="ch-cta-btn ch-cta-secondary" id="tlCancelBtn">Cancel</button>
+            <button type="button" class="ch-cta-btn" id="tlConfirmBtn">List Player</button>
+          </div>
+        </div>
+      </div>`;
+    const close = () => {
+      modal.classList.remove("active");
+      modal.setAttribute("aria-hidden", "true");
+    };
+    const input = modal.querySelector("#tlAskingPrice");
+    const error = modal.querySelector("#tlError");
+    const parseFee = () =>
+      parseInt(String(input?.value || "").replace(/[^\d]/g, ""), 10);
+    const formatInput = () => {
+      const fee = parseFee();
+      if (Number.isFinite(fee)) input.value = fee.toLocaleString();
+    };
+    modal.querySelector(".modal-close")?.addEventListener("click", close);
+    modal.querySelector("#tlCancelBtn")?.addEventListener("click", close);
+    modal.onclick = (e) => {
+      if (e.target === modal) close();
+    };
+    input?.addEventListener("blur", formatInput);
+    input?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") modal.querySelector("#tlConfirmBtn")?.click();
+      if (e.key === "Escape") close();
+    });
+    modal.querySelector("#tlConfirmBtn")?.addEventListener("click", () => {
+      const fee = parseFee();
+      if (!Number.isFinite(fee) || fee <= 0) {
+        if (error) error.textContent = "Enter a valid asking price.";
+        input?.focus();
+        return;
+      }
+      if (this._applySeniorTransferListed(playerId, fee)) {
+        close();
+        onDone?.();
+      }
+    });
+    modal.classList.add("active");
+    modal.setAttribute("aria-hidden", "false");
+    setTimeout(() => {
+      input?.focus();
+      input?.select();
+    }, 0);
+  }
+
+  _clearSeniorTransferListed(playerId) {
+    if (!this.playerTeam) return false;
+    const player = (this.playerTeam.players || []).find((p) => p.id === playerId);
+    if (!player?.transferListed) return false;
+    delete player.transferListed;
+    try {
+      GameStorage.savePlayerTeam?.(this.playerTeam.serialize());
+    } catch (e) {}
+    this._syncUserClubInLeague();
+    return true;
+  }
+
+  _releaseSeverance(player) {
+    if (!player) return 0;
+    const c = player.contract || {};
+    const wage =
+      c.wage ?? Team.estimateWage(player, this.playerTeam?.budget || 60);
+    let years = c.lengthYears || 1;
+    if (c.signedDate && c.lengthYears) {
+      try {
+        const start = new Date(c.signedDate);
+        const end = new Date(start);
+        end.setFullYear(end.getFullYear() + c.lengthYears);
+        const todayISO =
+          typeof GameStorage !== "undefined" && GameStorage.loadCurrentDate
+            ? GameStorage.loadCurrentDate()
+            : new Date().toISOString().slice(0, 10);
+        const today = new Date(todayISO);
+        const days = Math.max(0, (end - today) / 86400000);
+        years = Math.max(0.25, days / 365);
+      } catch (e) {}
+    }
+    return Math.round(wage * 52 * years * 0.35);
+  }
+
+  _releaseSeniorPlayer(playerId) {
+    if (this.isRunning || this._inMatch) return false;
+    if (!this.playerTeam || typeof GameStorage === "undefined") return false;
+    const players = this.playerTeam.players || [];
+    if (players.length <= 16) {
+      alert("You need at least 16 senior players before releasing anyone.");
+      return false;
+    }
+    const idx = players.findIndex((p) => p.id === playerId);
+    if (idx < 0) return false;
+    const player = players[idx];
+    const severance = this._releaseSeverance(player);
+    const ok = confirm(
+      `Release ${player.name} from contract?\n\nSeverance: £${this._fmtMoney(severance)}\nThey will become a free agent.`,
+    );
+    if (!ok) return false;
+
+    players.splice(idx, 1);
+    this.playerTeam.onField = (this.playerTeam.onField || []).filter(
+      (p) => p.id !== playerId,
+    );
+    this.playerTeam.bench = (this.playerTeam.bench || []).filter(
+      (p) => p.id !== playerId,
+    );
+    this.playerTeam.startingXI = (this.playerTeam.startingXI || []).filter(
+      (p) => p.id !== playerId,
+    );
+
+    delete player.contract;
+    player.number = null;
+    player.isOnField = false;
+    player.releasedBy = this.playerTeam.clubName;
+    player.releaseDate =
+      GameStorage.loadCurrentDate?.() || new Date().toISOString().slice(0, 10);
+
+    const freeAgents = GameStorage.loadFreeAgents?.() || [];
+    if (!freeAgents.some((p) => p.id === player.id)) freeAgents.push(player);
+
+    const league = GameStorage.loadLeague?.() || [];
+    const userClub = league.find((c) => c.isUserClub);
+    if (userClub) {
+      userClub.players = this.playerTeam.players;
+      userClub.youthPlayers = this.playerTeam.youthPlayers;
+      if (userClub.finance) {
+        userClub.finance.cash = (userClub.finance.cash || 0) - severance;
+        userClub.finance.totals = userClub.finance.totals || {};
+        userClub.finance.totals.operations =
+          (userClub.finance.totals.operations || 0) + severance;
+        if (Array.isArray(userClub.finance.history)) {
+          userClub.finance.history.push({
+            date: player.releaseDate,
+            type: "contract-release",
+            amount: -severance,
+            note: `${player.name} severance`,
+          });
+        }
+      }
+      GameStorage.saveLeague?.(league);
+    }
+    GameStorage.saveFreeAgents?.(freeAgents);
+    GameStorage.savePlayerTeam?.(this.playerTeam.serialize());
+    return true;
+  }
+
+  _appendOwnSeniorPlayerActions(container, player, opts = {}) {
+    if (!container || !player || this.isRunning || this._inMatch) return;
+    const inSenior = (this.playerTeam?.players || []).some(
+      (p) => p.id === player.id,
+    );
+    if (!inSenior) return;
+    const actionBar = document.createElement("div");
+    actionBar.className = "ch-contract-actions";
+    actionBar.style.justifyContent = "stretch";
+
+    const demoteBtn = document.createElement("button");
+    demoteBtn.className = "ch-cta-btn ch-cta-secondary";
+    demoteBtn.type = "button";
+    demoteBtn.textContent = "Demote to Youth";
+    demoteBtn.addEventListener("click", () => {
+      if (this._demoteToYouth(player.id)) {
+        this.playerTeam.setupSquad(this.playerFormation);
+        opts.onDemote?.();
+      }
+    });
+    actionBar.appendChild(demoteBtn);
+
+    const listBtn = document.createElement("button");
+    listBtn.className = "ch-cta-btn ch-cta-secondary";
+    listBtn.type = "button";
+    const isListed = player.transferListed?.status === "listed";
+    listBtn.textContent = isListed
+      ? "Remove from Transfer List"
+      : `Transfer List · £${this._fmtMoney(this._estimatePlayerValue(player))}`;
+    listBtn.addEventListener("click", () => {
+      if (isListed) {
+        if (this._clearSeniorTransferListed(player.id)) opts.onTransferList?.();
+        return;
+      }
+      this._openTransferListDialog(player.id, () => opts.onTransferList?.());
+    });
+    actionBar.appendChild(listBtn);
+
+    const releaseBtn = document.createElement("button");
+    releaseBtn.className = "ch-cta-btn";
+    releaseBtn.type = "button";
+    releaseBtn.style.background = "linear-gradient(180deg, #9B2222 0%, #6F1717 100%)";
+    releaseBtn.style.color = "#fff";
+    releaseBtn.textContent = `Release · £${this._fmtMoney(this._releaseSeverance(player))}`;
+    releaseBtn.addEventListener("click", () => {
+      if (this._releaseSeniorPlayer(player.id)) {
+        this.playerTeam.setupSquad(this.playerFormation);
+        opts.onRelease?.();
+      }
+    });
+    actionBar.appendChild(releaseBtn);
+
+    container.appendChild(actionBar);
   }
 
   // Keep the league-stored user club in sync with the in-memory
@@ -11225,6 +11883,12 @@ class FootballSimulator {
   // players are easier to offload (selling club happy to clear
   // wages off the books).
   _sellerAcceptsBid(seller, player, fee) {
+    if (player?.transferListed?.status === "listed") {
+      const asking = Math.round(
+        player.transferListed.askingPrice || this._estimatePlayerValue(player),
+      );
+      return fee >= Math.round(asking * 0.9);
+    }
     const value = this._estimatePlayerValue(player);
     const sameDepth = (seller?.players || []).filter(
       (p) => p.position === player.position,
@@ -11335,6 +11999,7 @@ class FootballSimulator {
       yearlyRise: terms.yearlyRise,
       signedDate: today,
     };
+    delete player.transferListed;
     // Take a free shirt number (lowest unused 1-30, else 30+).
     const taken = new Set(
       (buyer.players || []).map((p) => p.number).filter((n) => n != null),
@@ -11920,10 +12585,18 @@ class FootballSimulator {
             typeof GameStorage !== "undefined"
               ? GameStorage.loadLeague() || []
               : [];
-          const sellingClub = league.find(
+          const worldClubs =
+            typeof GameStorage !== "undefined"
+              ? GameStorage.loadWorldClubs?.() || []
+              : [];
+          const pool = offer.sellingClubScope === "world" ? worldClubs : league;
+          const sellingClub = pool.find(
             (c) => c.clubName === offer.sellingClubName,
           );
-          if (sellingClub) opts.sellingClub = sellingClub;
+          if (sellingClub) {
+            opts.sellingClub = sellingClub;
+            opts.sellingClubScope = offer.sellingClubScope || "league";
+          }
         }
         this._clearPendingOffer(player.id);
         this._renderContractOfferView(player, opts);
@@ -12002,6 +12675,7 @@ class FootballSimulator {
         goals: 0,
         assists: 0,
       };
+      delete signed.transferListed;
 
       // Add to user squad. New signings land in Reserve (the
       // squad-view section that holds anyone not in the
@@ -12073,7 +12747,10 @@ class FootballSimulator {
     this._signingInProgress = true;
     try {
       const league = GameStorage.loadLeague() || [];
-      const sellingClub = league.find(
+      const scope = offer.sellingClubScope || "league";
+      const worldClubs = GameStorage.loadWorldClubs?.() || [];
+      const sellingPool = scope === "world" ? worldClubs : league;
+      const sellingClub = sellingPool.find(
         (c) => c.clubName === offer.sellingClubName,
       );
       if (!sellingClub) {
@@ -12122,6 +12799,7 @@ class FootballSimulator {
         goals: 0,
         assists: 0,
       };
+      delete signed.transferListed;
 
       // Move player.
       sellerPlayers.splice(idx, 1);
@@ -12160,6 +12838,9 @@ class FootballSimulator {
 
       // Persist both rosters + finances.
       GameStorage.saveLeague(league);
+      if (scope === "world" && GameStorage.saveWorldClubs) {
+        GameStorage.saveWorldClubs(worldClubs);
+      }
       try {
         GameStorage.savePlayerTeam(this.playerTeam.serialize());
       } catch (e) {}
@@ -12742,6 +13423,37 @@ class FootballSimulator {
           })
           .join("")
       : `<div class="ch-office-empty">No transactions yet — play a match to start the ledger.</div>`;
+    const transferTypes = new Set([
+      "signing",
+      "transfer-in",
+      "transfer-out",
+      "sale",
+      "contract-release",
+    ]);
+    const transfers = (fin.history || [])
+      .filter((h) => transferTypes.has(h.type))
+      .slice(-20)
+      .reverse();
+    const transferHtml = transfers.length
+      ? transfers
+          .map((h) => {
+            const cls = h.amount >= 0 ? "pos" : "neg";
+            const label =
+              h.type === "transfer-in"
+                ? "Bought"
+                : h.type === "signing"
+                  ? "Signed"
+                  : h.type === "contract-release"
+                    ? "Released"
+                    : "Sold";
+            return `<div class="ol-row">
+                            <span class="ol-date">${this._formatDate(h.date)}</span>
+                            <span class="ol-note"><b>${label}</b> · ${h.note || h.type}</span>
+                            <span class="ol-amt ${cls}">${fmtSigned(h.amount)}</span>
+                        </div>`;
+          })
+          .join("")
+      : `<div class="ch-office-empty">No manager transfer activity yet.</div>`;
 
     body.innerHTML = `
                     <div class="ch-office">
@@ -12788,6 +13500,10 @@ class FootballSimulator {
                         <div class="ch-office-ledger">
                             <div class="olh">Recent transactions</div>
                             ${ledgerHtml}
+                        </div>
+                        <div class="ch-office-ledger">
+                            <div class="olh">Transfers by this manager</div>
+                            ${transferHtml}
                         </div>
                     </div>
                 `;
@@ -13851,7 +14567,10 @@ class FootballSimulator {
       btn.addEventListener("click", () => {
         if (this._promoteFromYouth(player.id)) {
           this._renderClubhouseSquad();
-          this._showSquadDetail(player);
+          const promoted = (this.playerTeam.players || []).find(
+            (p) => p.id === player.id,
+          );
+          this._showSquadDetail(promoted || player);
         }
       });
       actionBar.appendChild(btn);
@@ -13872,6 +14591,41 @@ class FootballSimulator {
         }
       });
       actionBar.appendChild(btn);
+      const listBtn = document.createElement("button");
+      const isListed = player.transferListed?.status === "listed";
+      listBtn.textContent = isListed
+        ? "Remove from Transfer List"
+        : `Transfer List · £${this._fmtMoney(this._estimatePlayerValue(player))}`;
+      listBtn.style.cssText =
+        "flex:1; padding: 8px; font-size: 12px; font-weight: bold; background: #2E5E88; color: white; border: none; border-radius: 4px; cursor: pointer;";
+      listBtn.addEventListener("click", () => {
+        const refresh = () => {
+          this._renderClubhouseSquad();
+          const fresh = (this.playerTeam.players || []).find(
+            (p) => p.id === player.id,
+          );
+          this._showSquadDetail(fresh || player);
+        };
+        if (isListed) {
+          if (this._clearSeniorTransferListed(player.id)) refresh();
+          return;
+        }
+        this._openTransferListDialog(player.id, refresh);
+      });
+      actionBar.appendChild(listBtn);
+      const releaseBtn = document.createElement("button");
+      const severance = this._releaseSeverance(player);
+      releaseBtn.textContent = `Release · £${this._fmtMoney(severance)}`;
+      releaseBtn.style.cssText =
+        "flex:1; padding: 8px; font-size: 12px; font-weight: bold; background: #8B1E1E; color: white; border: none; border-radius: 4px; cursor: pointer;";
+      releaseBtn.addEventListener("click", () => {
+        if (this._releaseSeniorPlayer(player.id)) {
+          this.playerTeam.setupSquad(this.playerFormation);
+          this._renderClubhouseSquad();
+          this._hideSquadDetail();
+        }
+      });
+      actionBar.appendChild(releaseBtn);
     } else if (!isOwnTeam && inSenior) {
       // Rival club's senior player → Make Bid. Skip ghost-tier
       // players (no attributes, just depth-fillers) so the bid
@@ -15934,6 +16688,94 @@ class FootballSimulator {
     setTimeout(tickTimer, 1000 * mult());
   }
 
+  // ─── NonLive engine ──────────────────────────────────────────
+  // Runs the same `generateEvent` → `*Event` chain as runMatch but
+  // synchronously with no animations / no setTimeout-paced cadence.
+  // Stats accumulate via the exact same code path as Live, so the
+  // resulting per-player + team stats are identical in shape to a
+  // Live match. Used by `simulateNonLive` (and ultimately by
+  // `LeagueGenerator.simulateMatch`) for CPU-vs-CPU rounds.
+  //
+  // `opts.autoSubs` (default false) — when true, calls
+  // `_evaluateAutoSubs` after each event. This is the ONE thing the
+  // Live engine does that headless NonLive skips by default, so
+  // toggling it gives a "Live-style headless" path you can A/B
+  // against pure NonLive. The stamina/performance triggers will only
+  // actually fire when the team's tactics enable them
+  // (`autoSubs: { onStamina: 'low' | 'critical', ... }`).
+  async runMatchNonLive(opts = {}) {
+    const includeAutoSubs = !!opts.autoSubs;
+    this.isRunning = true;
+    this.isPaused = false;
+    // Mirror Live's 2-events-per-second pacing (tickEvent at 500ms,
+    // tickTimer at 1000ms). Decrement timeRemaining by 0.5 per event.
+    //
+    // No await in this hot loop. Under NonLive `_emitMatchEvent`
+    // returns an immediately-resolved Promise and every chain event
+    // (penalty / freekick / header / one-on-one) skips its inner
+    // awaits via the `if (!this._nonLive) await ...` guard — so the
+    // returned Promise's body is already done synchronously. Awaiting
+    // it would just add microtask overhead (one per event = 120 per
+    // match × 100k matches = 12M microtasks).
+    let guard = 5000; // safety cap — should never hit
+    while (this.timeRemaining > 0 && this.isRunning && guard-- > 0) {
+      try {
+        this.generateEvent();
+        if (includeAutoSubs) this._evaluateAutoSubs?.();
+      } catch (e) {
+        console.error("NonLive generateEvent failed:", e);
+      }
+      this.timeRemaining = Math.max(0, this.timeRemaining - 0.5);
+    }
+    this.isRunning = false;
+    this._finalizePlayerStats?.();
+  }
+
+  // Static factory — spin up a headless FootballSimulator instance
+  // for one CPU-vs-CPU match. Returns { homeScore, awayScore, stats,
+  // events } so callers don't need to know about the instance.
+  // Caller is responsible for `home` + `away` being well-formed
+  // Team-shaped objects (with `players`, `jerseyColor`, etc.).
+  static async simulateNonLive({
+    home,
+    away,
+    homeFormation = "442",
+    awayFormation = "442",
+    homeTactics = null,
+    awayTactics = null,
+    autoSubs = false,
+  }) {
+    const sim = new FootballSimulator({ nonLive: true });
+    sim.playerTeam = home;
+    sim.cpuTeam = away;
+    sim.playerFormation = homeFormation;
+    sim.cpuFormation = awayFormation;
+    if (homeTactics) sim.tactics = { ...sim.tactics, ...homeTactics };
+    sim.cpuTactics = awayTactics || sim.tactics;
+    // Ensure each team has a valid onField XI for stat attribution.
+    if (typeof home.setupSquad === "function" && (!home.onField || !home.onField.length)) {
+      home.setupSquad(homeFormation);
+    }
+    if (typeof away.setupSquad === "function" && (!away.onField || !away.onField.length)) {
+      away.setupSquad(awayFormation);
+    }
+    sim.timeRemaining = 60;
+    sim._matchStartedAt = Date.now();
+    await sim.runMatchNonLive({ autoSubs });
+    // Return a populated Match — symmetric "home"/"away" schema,
+    // typed container, supports `.diff(other)` for comparison.
+    if (typeof Match !== "undefined" && Match.fromSimulator) {
+      return Match.fromSimulator(sim, { engine: "NonLive" });
+    }
+    // Fallback if match.js wasn't loaded (legacy shape).
+    return {
+      homeScore: sim.playerScore,
+      awayScore: sim.cpuScore,
+      stats: sim.stats,
+      events: sim.eventLog || [],
+    };
+  }
+
   setMatchSpeed(speed) {
     if (!["slow", "normal", "fast"].includes(speed)) return;
     this.matchSpeed = speed;
@@ -16013,17 +16855,20 @@ class FootballSimulator {
   // throw-in have their own fixed coords).
   // Returns a Promise that resolves when the engine's animation chain
   // for this event finishes (Phase B sync). Callers can `await` it to
-  // block the next event tick until the animation is visually done —
-  // replaces the old `_nextTickDelay` guess-the-duration approach.
+  // block the next event tick until the animation is visually done.
+  //
+  // NonLive mode: returns an immediately-resolved Promise without
+  // calling MatchFlow.onEvent. Stats + side effects still fire from
+  // the calling event handler (passEvent, goalEvent, etc.) — only
+  // the visual animation is skipped. This is how the headless engine
+  // produces identical stats to the live engine.
   //
   // Side-effect: stashes the resulting Promise on `this._lastEmitPromise`
   // so a non-async event handler that doesn't explicitly `return` the
   // emit's Promise still propagates animation timing up to generateEvent
-  // / tickEvent. Chain events (penalty / freekick / header / one-on-one)
-  // override this by being `async` and `await`-ing both setup and
-  // outcome emits.
+  // / tickEvent.
   _emitMatchEvent(type, payload = {}) {
-    if (!this.matchFlow) {
+    if (this._nonLive || !this.matchFlow) {
       this._lastEmitPromise = Promise.resolve();
       return this._lastEmitPromise;
     }
@@ -17915,12 +18760,16 @@ class FootballSimulator {
       "card",
       team,
     );
-    await this._emitMatchEvent("penalty", { team, taker });
+    { const _p = this._emitMatchEvent("penalty", { team, taker });
+      if (!this._nonLive) await _p; }
 
     // Tension beat — taker stands over the ball before striking.
-    const _speedMult =
-      ({ slow: 3, normal: 2.8, fast: 1 })[this.matchSpeed] || 1;
-    await new Promise((r) => setTimeout(r, 1000 * _speedMult));
+    // Skipped under NonLive (no animation, no need to wait for visual).
+    if (!this._nonLive) {
+      const _speedMult =
+        ({ slow: 3, normal: 2.8, fast: 1 })[this.matchSpeed] || 1;
+      await new Promise((r) => setTimeout(r, 1000 * _speedMult));
+    }
 
     const finish =
       ((taker.finishing || 70) * 0.5 + (taker.composure || 70) * 0.5) / 100;
@@ -17964,7 +18813,8 @@ class FootballSimulator {
         "goal",
         team,
       );
-      await this._emitMatchEvent("goal", { team });
+      { const _p = this._emitMatchEvent("goal", { team });
+        if (!this._nonLive) await _p; }
       this.showCelebration(taker, team);
     } else if (r < goalP + (1 - goalP) * 0.55 && gk) {
       this._addStat(gk, "saves");
@@ -17973,16 +18823,18 @@ class FootballSimulator {
         "save",
         team === "player" ? "cpu" : "player",
       );
-      await this._emitMatchEvent("save", {
-        team: team === "player" ? "cpu" : "player",
-      });
+      { const _p = this._emitMatchEvent("save", {
+          team: team === "player" ? "cpu" : "player",
+        });
+        if (!this._nonLive) await _p; }
     } else {
       this.addEvent(
         `❌ <b class="ev-name">${taker.name}</b> blazes the penalty over the bar!`,
         "chance",
         team,
       );
-      await this._emitMatchEvent("miss", { team });
+      { const _p = this._emitMatchEvent("miss", { team });
+        if (!this._nonLive) await _p; }
     }
     }
   }
@@ -18023,8 +18875,9 @@ class FootballSimulator {
     });
     // Trigger the visual setup (wall + taker + runners) and AWAIT
     // its animation chain. Phase B sync — no more setTimeout-based
-    // wait-and-hope.
-    await this._emitMatchEvent("freekick", { team });
+    // wait-and-hope. NonLive skips the await (no animation cost).
+    { const _p = this._emitMatchEvent("freekick", { team });
+      if (!this._nonLive) await _p; }
 
     const skill = ((taker.finishing || 60) + (taker.crossing || 60)) / 2 / 100;
     const r = Math.random();
@@ -18062,7 +18915,8 @@ class FootballSimulator {
         "goal",
         team,
       );
-      await this._emitMatchEvent("goal", { team });
+      { const _p = this._emitMatchEvent("goal", { team });
+        if (!this._nonLive) await _p; }
       this.showCelebration(taker, team);
     } else if (r < 0.32) {
       this.addEvent(
@@ -18077,7 +18931,8 @@ class FootballSimulator {
         "save",
         team === "player" ? "cpu" : "player",
       );
-      await this.cornerEvent(team);
+      { const _p = this.cornerEvent(team);
+        if (!this._nonLive && _p && typeof _p.then === "function") await _p; }
     } else {
       this.addEvent(
         `❌ <b class="ev-name">${taker.name}</b> launches the free kick high over the bar`,
@@ -18224,17 +19079,19 @@ class FootballSimulator {
       const crosserSlot = teamObj.onField.findIndex((p) => p.id === crosser?.id);
       const headererSlot = teamObj.onField.findIndex((p) => p.id === headerer?.id);
       const slotIdOf = (idx) => idx >= 0 ? (team === "player" ? idx : 100 + idx) : null;
-      await this._emitMatchEvent("header", {
-        crosser: slotIdOf(crosserSlot),
-        headerer: slotIdOf(headererSlot),
-        attacking: true,
-      });
+      { const _p = this._emitMatchEvent("header", {
+          crosser: slotIdOf(crosserSlot),
+          headerer: slotIdOf(headererSlot),
+          attacking: true,
+        });
+        if (!this._nonLive) await _p; }
 
       const r = Math.random();
       const head = (headerer.heading || 60) / 100;
       if (r < head * 0.25) {
         // Headed goal — goalEvent owns the team shot counter.
-        await this.goalEvent(team);
+        { const _p = this.goalEvent(team);
+          if (!this._nonLive && _p && typeof _p.then === "function") await _p; }
       } else if (r < 0.55) {
         // Saved by the keeper — counts as a shot on target.
         if (team === "player") {
@@ -18255,7 +19112,8 @@ class FootballSimulator {
           "save",
           team === "player" ? "cpu" : "player",
         );
-        await this._emitMatchEvent("save", { team: team === "player" ? "cpu" : "player" });
+        { const _p = this._emitMatchEvent("save", { team: team === "player" ? "cpu" : "player" });
+          if (!this._nonLive) await _p; }
       } else {
         // Over the bar — shot, but off target.
         if (team === "player") this.stats.playerShots++;
@@ -18266,7 +19124,8 @@ class FootballSimulator {
           "chance",
           team,
         );
-        await this._emitMatchEvent("miss", { team });
+        { const _p = this._emitMatchEvent("miss", { team });
+          if (!this._nonLive) await _p; }
       }
     } else {
       const cbs = teamObj.onField.filter((p) =>
@@ -18425,7 +19284,8 @@ class FootballSimulator {
     const slot = teamObj.onField.findIndex((p) => p.id === striker.id);
     const strikerSlotId =
       slot >= 0 ? (team === "player" ? slot : 100 + slot) : null;
-    await this._emitMatchEvent("one-on-one", { striker: strikerSlotId, team });
+    { const _p = this._emitMatchEvent("one-on-one", { striker: strikerSlotId, team });
+      if (!this._nonLive) await _p; }
 
     const composure = (striker.composure || 70) / 100;
     const gkRating = gk
@@ -18438,7 +19298,8 @@ class FootballSimulator {
     const willGoal = Math.random() < goalP;
 
     if (willGoal) {
-      await this.goalEvent(team);
+      { const _p = this.goalEvent(team);
+        if (!this._nonLive && _p && typeof _p.then === "function") await _p; }
     } else {
       // GK SMOTHERS — credit the save + fire the save animation so
       // there's a visible "keeper holds on to it" beat instead of just
@@ -18455,7 +19316,8 @@ class FootballSimulator {
         "save",
         teamSaved,
       );
-      await this._emitMatchEvent("save", { team: teamSaved });
+      { const _p = this._emitMatchEvent("save", { team: teamSaved });
+        if (!this._nonLive) await _p; }
     }
   }
 
@@ -21354,6 +22216,14 @@ class FootballSimulator {
     this._computeAllRatings(); // 1.0–10.0 rating for every featured player
     this._applyMatchResultMorale();
     this._logInMatchEventsToHistory(); // injuries + red cards into Bulletin History
+    // Snapshot the finished match into a typed Match container.
+    // Consumers (result screen, history, A/B comparison) read from
+    // here for stable symmetric naming. The simulator's own fields
+    // (this.stats, player.stats) are left untouched for backwards
+    // compatibility with existing UI code that reads them directly.
+    if (typeof Match !== "undefined" && Match.fromSimulator) {
+      this.match = Match.fromSimulator(this, { engine: "Live" });
+    }
     // Swap the canonical playerTeam back in (it's been sitting
     // untouched since kickoff). Match-day tweaks were all made
     // on the clone and are dropped here. Career stats / injuries

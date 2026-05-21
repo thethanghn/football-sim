@@ -1,0 +1,412 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>A/B Engine Comparison</title>
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      margin: 0; padding: 24px;
+      background: #0e1320;
+      color: #e2e8f0;
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      font-size: 13px;
+      max-width: 1000px;
+      margin-left: auto;
+      margin-right: auto;
+    }
+    h1 { color: #ffd700; margin: 0 0 4px 0; font-size: 22px; }
+    h2 { color: #93c5fd; margin: 24px 0 8px 0; font-size: 16px; border-bottom: 1px solid rgba(255,255,255,0.1); padding-bottom: 6px; }
+    p { line-height: 1.55; color: #cbd5e1; margin: 6px 0; }
+    .muted { color: #94a3b8; font-size: 12px; }
+    button {
+      padding: 10px 16px;
+      font-size: 13px;
+      font-weight: bold;
+      background: #2c5aa0;
+      color: white;
+      border: none;
+      border-radius: 4px;
+      cursor: pointer;
+      margin: 4px 4px 4px 0;
+    }
+    button:hover { background: #3a6bb8; }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+    button.secondary { background: #475569; }
+    .row { display: flex; gap: 8px; align-items: center; margin: 10px 0; flex-wrap: wrap; }
+    .pill {
+      padding: 3px 10px;
+      border-radius: 12px;
+      background: rgba(255, 215, 0, 0.12);
+      border: 1px solid rgba(255, 215, 0, 0.4);
+      color: #ffd700;
+      font-size: 11px;
+      font-weight: bold;
+    }
+    table {
+      border-collapse: collapse;
+      width: 100%;
+      margin: 10px 0;
+      font-size: 12px;
+    }
+    th, td {
+      text-align: right;
+      padding: 6px 10px;
+      border-bottom: 1px solid rgba(255,255,255,0.07);
+    }
+    th { color: #ffd700; text-align: right; }
+    th.label, td.label { text-align: left; color: #cbd5e1; }
+    .agree { color: #6ee7b7; }
+    .disagree { color: #fca5a5; }
+    pre {
+      background: rgba(0,0,0,0.3);
+      padding: 10px;
+      border-radius: 4px;
+      overflow-x: auto;
+      font-size: 11px;
+      max-height: 240px;
+      overflow-y: auto;
+    }
+    .status {
+      font-weight: bold;
+      color: #93c5fd;
+      padding: 4px 0;
+    }
+  </style>
+</head>
+<body>
+
+  <h1>🆚 Engine A/B comparison (Match objects)</h1>
+  <p class="muted">
+    Runs <b>100 trials</b> on the same two teams. Each trial produces
+    two <code>Match</code> objects (full stats — team + per-player +
+    events), and the pair is compared via <code>matchA.diff(matchB)</code>.
+    <br>
+    <b>A:</b> NonLive event engine — headless, no auto-subs.<br>
+    <b>B:</b> Live-headless — same code path as Live, including
+    <code>_evaluateAutoSubs</code> on every tick.
+  </p>
+
+  <h2>Setup</h2>
+  <div class="row">
+    <button id="newTeams">🎲 Generate random teams</button>
+    <button id="run100">▶ Run 100 trials</button>
+    <span id="teamsLabel" class="pill"></span>
+  </div>
+  <div id="status" class="status"></div>
+
+  <h2>Results</h2>
+  <div id="results"></div>
+
+  <h2>First 20 trials (sample)</h2>
+  <pre id="trials"></pre>
+
+  <!-- Pitch container — required by PitchRenderer even though we don't render anything visible. -->
+  <div id="pitch-host" style="position:fixed; visibility:hidden; pointer-events:none; width:1px; height:1px; overflow:hidden;"></div>
+
+  <script src="random.js?v=205"></script>
+  <script src="storage.js?v=205"></script>
+  <script src="seed-data.js?v=205"></script>
+  <script src="screens/onboarding-data.js?v=205"></script>
+  <script src="league-generator.js?v=205"></script>
+  <script src="zone-strength.js?v=205"></script>
+  <script src="personality-system.js?v=205"></script>
+  <script src="game-flow.js?v=205"></script>
+  <script src="match.js?v=205"></script>
+  <script src="football-sim.js?v=205"></script>
+  <script>
+    'use strict';
+
+    // ─── Team factory ────────────────────────────────────────────
+    // Build two random Team-shaped objects using the same code the
+    // real match uses (Team.createRoster + setupSquad).
+    function makeRandomTeams() {
+      const pickNation = () => {
+        const list = (typeof NATIONS !== 'undefined' && NATIONS) || [];
+        return list.length ? list[Math.floor(Math.random() * list.length)] : null;
+      };
+      const home = new Team('HomeTeam', null, null, {
+        homeNation: pickNation(),
+        budget: 40 + Math.floor(Math.random() * 80),
+      });
+      home.clubName = 'FC Home';
+      const away = new Team('AwayTeam', null, null, {
+        homeNation: pickNation(),
+        budget: 40 + Math.floor(Math.random() * 80),
+      });
+      away.clubName = 'FC Away';
+      home.setupSquad('442');
+      away.setupSquad('442');
+      return { home, away };
+    }
+
+    // Fresh-clone a Team for one match — per-match goals/assists
+    // accumulate on the player object, so we copy the relevant
+    // counters into fresh objects before each trial to keep the
+    // trials independent.
+    function snapshotForTrial(team) {
+      const clone = Object.create(Team.prototype);
+      Object.assign(clone, team);
+      // Deep-clone player list so per-trial mutations don't leak
+      // across the 100 trials.
+      clone.players = team.players.map(p => ({ ...p, goals: 0, assists: 0 }));
+      // Rebuild starting XI on the cloned players.
+      if (typeof clone.setupSquad === 'function') {
+        clone.setupSquad('442');
+      }
+      return clone;
+    }
+
+    // ─── 3-way trial ─────────────────────────────────────────────
+    // Tactics applied to all engines so each starts from the same
+    // input. Aggressive auto-sub policy ensures the Live-headless
+    // path (B) actually triggers stamina/performance subs — engine
+    // difference becomes observable. Engine A is the same engine
+    // but with the autosub-evaluator call disabled.
+    const TRIAL_TACTICS = {
+      autoSubs: { onInjury: 'on', onStamina: 'low', onPerformance: 'low' },
+    };
+
+    async function runOneTrial(home, away) {
+      // Engine A — NonLive headless (no autosub evaluator).
+      const matchA = await FootballSimulator.simulateNonLive({
+        home: snapshotForTrial(home),
+        away: snapshotForTrial(away),
+        homeFormation: '442',
+        awayFormation: '442',
+        homeTactics: TRIAL_TACTICS,
+        awayTactics: TRIAL_TACTICS,
+        autoSubs: false,
+      });
+
+      // Engine B — Live-headless (autosub evaluator enabled).
+      const matchB = await FootballSimulator.simulateNonLive({
+        home: snapshotForTrial(home),
+        away: snapshotForTrial(away),
+        homeFormation: '442',
+        awayFormation: '442',
+        homeTactics: TRIAL_TACTICS,
+        awayTactics: TRIAL_TACTICS,
+        autoSubs: true,
+      });
+
+      return { a: matchA, b: matchB, diff: matchA.diff(matchB) };
+    }
+
+    // (Match has its own .winner() method now — no helper needed.)
+
+    // ─── Run N trials + summarise ────────────────────────────────
+    async function runTrials(home, away, N = 100) {
+      const status = document.getElementById('status');
+      const trialsEl = document.getElementById('trials');
+      const out = [];
+      const trialLog = [];
+
+      for (let i = 0; i < N; i++) {
+        if (i % 10 === 0) {
+          status.textContent = `Running trial ${i + 1} / ${N} …`;
+          // Let the browser breathe so progress is visible.
+          await new Promise(r => setTimeout(r, 0));
+        }
+        const r = await runOneTrial(home, away);
+        out.push(r);
+        if (trialLog.length < 20) {
+          const wA = r.a.winner();
+          const wB = r.b.winner();
+          trialLog.push(
+            `#${String(i + 1).padStart(3, '0')}  ` +
+            `A: ${r.a.homeScore}-${r.a.awayScore} (${wA})   ` +
+            `B: ${r.b.homeScore}-${r.b.awayScore} (${wB})   ` +
+            `Δshots H/A: ${r.diff.teamStatDeltas.home.shots >= 0 ? '+' : ''}${r.diff.teamStatDeltas.home.shots}/` +
+            `${r.diff.teamStatDeltas.away.shots >= 0 ? '+' : ''}${r.diff.teamStatDeltas.away.shots}   ` +
+            (r.diff.winnerAgree ? '✓ same winner' : '✗ winner differs'),
+          );
+        }
+      }
+      status.textContent = `Done — ${N} trials complete.`;
+      trialsEl.textContent = trialLog.join('\n');
+      return out;
+    }
+
+    function summarise(trials) {
+      const N = trials.length;
+      const mean = (arr) => arr.reduce((s, x) => s + x, 0) / Math.max(1, arr.length);
+      const std = (arr) => {
+        const m = mean(arr);
+        return Math.sqrt(mean(arr.map(x => (x - m) ** 2)));
+      };
+
+      // Per-engine distribution. Reads Match objects.
+      const stats = (engineKey) => {
+        const matches = trials.map(t => t[engineKey]);
+        const home = matches.map(m => m.homeScore);
+        const away = matches.map(m => m.awayScore);
+        const w = matches.filter(m => m.winner() === 'H').length;
+        const d = matches.filter(m => m.winner() === 'D').length;
+        const l = N - w - d;
+        return {
+          avgHome: mean(home), avgAway: mean(away),
+          stdHome: std(home), stdAway: std(away),
+          win: w, draw: d, lose: l,
+          shotsHome:           mean(matches.map(m => m.teamStats.home.shots)),
+          shotsAway:           mean(matches.map(m => m.teamStats.away.shots)),
+          shotsOnTargetHome:   mean(matches.map(m => m.teamStats.home.shotsOnTarget)),
+          shotsOnTargetAway:   mean(matches.map(m => m.teamStats.away.shotsOnTarget)),
+          passesHome:          mean(matches.map(m => m.teamStats.home.passes)),
+          passesAway:          mean(matches.map(m => m.teamStats.away.passes)),
+          tacklesHome:         mean(matches.map(m => m.teamStats.home.tackles)),
+          tacklesAway:         mean(matches.map(m => m.teamStats.away.tackles)),
+          cornersHome:         mean(matches.map(m => m.teamStats.home.corners)),
+          cornersAway:         mean(matches.map(m => m.teamStats.away.corners)),
+          foulsHome:           mean(matches.map(m => m.teamStats.home.fouls)),
+          foulsAway:           mean(matches.map(m => m.teamStats.away.fouls)),
+          possHome:            mean(matches.map(m => m.teamStats.home.possession)),
+          eventCount:          mean(matches.map(m => m.events.length)),
+        };
+      };
+
+      // Pairwise A↔B agreement using each Match's own diff.
+      let winnerAgree = 0, exactAgree = 0, totalGoalsClose = 0, diffSum = 0;
+      // Aggregate team-stat delta magnitudes (mean |delta| per field).
+      const statDeltaSum = { home: {}, away: {} };
+      const statDeltaKeys = Object.keys(trials[0]?.diff.teamStatDeltas.home || {});
+      for (const k of statDeltaKeys) {
+        statDeltaSum.home[k] = 0;
+        statDeltaSum.away[k] = 0;
+      }
+      for (const t of trials) {
+        const d = t.diff;
+        if (d.winnerAgree) winnerAgree++;
+        if (d.exactScoreMatch) exactAgree++;
+        if (Math.abs(d.scoreDelta.total) <= 1) totalGoalsClose++;
+        diffSum += Math.abs(d.scoreDelta.total);
+        for (const k of statDeltaKeys) {
+          statDeltaSum.home[k] += Math.abs(d.teamStatDeltas.home[k] || 0);
+          statDeltaSum.away[k] += Math.abs(d.teamStatDeltas.away[k] || 0);
+        }
+      }
+      const statDeltaAvg = { home: {}, away: {} };
+      for (const k of statDeltaKeys) {
+        statDeltaAvg.home[k] = statDeltaSum.home[k] / N;
+        statDeltaAvg.away[k] = statDeltaSum.away[k] / N;
+      }
+
+      return {
+        N,
+        a: stats('a'),
+        b: stats('b'),
+        ab: {
+          winnerAgreePct: (winnerAgree / N) * 100,
+          winnerDisagreePct: ((N - winnerAgree) / N) * 100,
+          exactAgreePct: (exactAgree / N) * 100,
+          totalGoalsClosePct: (totalGoalsClose / N) * 100,
+          avgGoalDiff: diffSum / N,
+          statDeltaAvg,
+          statDeltaKeys,
+        },
+      };
+    }
+
+    function renderResults(s) {
+      const pct = (n) => n.toFixed(1) + '%';
+      const num = (n) => (n == null ? '—' : n.toFixed(2));
+      const ab = s.ab;
+      const statRow = (label, hKey) => `
+        <tr>
+          <td class="label">${label}</td>
+          <td>${num(s.a[hKey + 'Home'])}</td>
+          <td>${num(s.b[hKey + 'Home'])}</td>
+          <td class="${Math.abs(ab.statDeltaAvg.home[hKey] || 0) < 0.5 ? 'agree' : 'disagree'}">${num(ab.statDeltaAvg.home[hKey])}</td>
+          <td>${num(s.a[hKey + 'Away'])}</td>
+          <td>${num(s.b[hKey + 'Away'])}</td>
+          <td class="${Math.abs(ab.statDeltaAvg.away[hKey] || 0) < 0.5 ? 'agree' : 'disagree'}">${num(ab.statDeltaAvg.away[hKey])}</td>
+        </tr>`;
+      const html = `
+        <h2 style="margin-top:0;">A↔B agreement (${s.N} trials)</h2>
+        <p class="muted">A = NonLive headless · B = Live-headless (autosubs enabled)</p>
+        <table>
+          <tr><td class="label">Winner agrees</td><td class="agree">${pct(ab.winnerAgreePct)}</td></tr>
+          <tr><td class="label">Winner differs (% of differences)</td><td class="disagree">${pct(ab.winnerDisagreePct)}</td></tr>
+          <tr><td class="label">Exact score matches</td><td>${pct(ab.exactAgreePct)}</td></tr>
+          <tr><td class="label">Total goals within ±1</td><td>${pct(ab.totalGoalsClosePct)}</td></tr>
+          <tr><td class="label">Avg |Δ total goals|</td><td>${num(ab.avgGoalDiff)}</td></tr>
+        </table>
+
+        <h2>Score distribution per engine</h2>
+        <table>
+          <tr><th class="label"></th><th>A · NonLive</th><th>B · Live-headless</th></tr>
+          <tr><td class="label">Avg home goals</td><td>${num(s.a.avgHome)}</td><td>${num(s.b.avgHome)}</td></tr>
+          <tr><td class="label">Avg away goals</td><td>${num(s.a.avgAway)}</td><td>${num(s.b.avgAway)}</td></tr>
+          <tr><td class="label">Home σ</td><td>${num(s.a.stdHome)}</td><td>${num(s.b.stdHome)}</td></tr>
+          <tr><td class="label">Away σ</td><td>${num(s.a.stdAway)}</td><td>${num(s.b.stdAway)}</td></tr>
+          <tr><td class="label">Home wins</td><td>${s.a.win}</td><td>${s.b.win}</td></tr>
+          <tr><td class="label">Draws</td><td>${s.a.draw}</td><td>${s.b.draw}</td></tr>
+          <tr><td class="label">Away wins</td><td>${s.a.lose}</td><td>${s.b.lose}</td></tr>
+          <tr><td class="label">Avg events / match</td><td>${num(s.a.eventCount)}</td><td>${num(s.b.eventCount)}</td></tr>
+        </table>
+
+        <h2>Team stats — avg per match + avg |Δ| between A and B</h2>
+        <table>
+          <tr>
+            <th class="label"></th>
+            <th>A home</th><th>B home</th><th>Δ home</th>
+            <th>A away</th><th>B away</th><th>Δ away</th>
+          </tr>
+          ${statRow('Shots',          'shots')}
+          ${statRow('Shots on tgt',   'shotsOnTarget')}
+          ${statRow('Passes',         'passes')}
+          ${statRow('Tackles',        'tackles')}
+          ${statRow('Corners',        'corners')}
+          ${statRow('Fouls',          'fouls')}
+        </table>
+        <p class="muted">
+          Δ columns show the average absolute difference between A and B
+          per match for that stat. Green = small (&lt;0.5), red = larger.
+          Per-player stats are stored on each Match (<code>match.playerStats</code>)
+          but excluded from this aggregate diff by design — inspect them
+          per-trial via the browser console if needed.
+        </p>
+      `;
+      document.getElementById('results').innerHTML = html;
+    }
+
+    // ─── Bootstrap ───────────────────────────────────────────────
+    let currentHome = null;
+    let currentAway = null;
+
+    function regenerateTeams() {
+      const { home, away } = makeRandomTeams();
+      currentHome = home;
+      currentAway = away;
+      document.getElementById('teamsLabel').textContent =
+        `${home.clubName} (£${home.budget}m, OVR ${
+          Math.round(home.players.reduce((s, p) => s + (p.overall || 0), 0) / home.players.length)
+        }) vs ${away.clubName} (£${away.budget}m, OVR ${
+          Math.round(away.players.reduce((s, p) => s + (p.overall || 0), 0) / away.players.length)
+        })`;
+    }
+
+    document.getElementById('newTeams').addEventListener('click', () => {
+      regenerateTeams();
+      document.getElementById('results').innerHTML = '';
+      document.getElementById('trials').textContent = '';
+      document.getElementById('status').textContent = '';
+    });
+
+    document.getElementById('run100').addEventListener('click', async () => {
+      if (!currentHome) regenerateTeams();
+      const btn = document.getElementById('run100');
+      btn.disabled = true;
+      document.getElementById('results').innerHTML = '';
+      document.getElementById('trials').textContent = '';
+      const trials = await runTrials(currentHome, currentAway, 100);
+      const s = summarise(trials);
+      renderResults(s);
+      btn.disabled = false;
+    });
+
+    // Initial teams.
+    regenerateTeams();
+  </script>
+</body>
+</html>
