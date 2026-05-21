@@ -362,6 +362,7 @@ class MatchFlow {
             corner:      () => this._evCorner(data),
             throwin:     () => this._evThrowin(data),
             freekick:    () => this._evFreekick(data),
+            penalty:     () => this._evPenalty(data),
             offside:     () => this._evOffside(data),
             possession:  () => this._evPossession(data),
             dribble:     () => this._evDribble(data),
@@ -2762,6 +2763,70 @@ class MatchFlow {
                 if (recvId != null) this._ballTo(recvId, 280);
             }, 580);
         }, 1200);
+    }
+
+    // ─── Penalty ────────────────────────────────────────────────────────────────
+    // Setup-only dead-ball scene. The simulator resolves the kick immediately
+    // after awarding it and emits goal/save/miss as separate events, so this
+    // handler only places the ball, taker, goalkeeper, and rebound runners.
+
+    _evPenalty({ team, taker } = {}) {
+        if (!team) return;
+        const defTeam = team === 'player' ? 'cpu' : 'player';
+        const spotX = team === 'player' ? 89 : 11;
+        const goalLineX = team === 'player' ? 97 : 3;
+        const dir = team === 'player' ? -1 : 1;
+
+        this._ballOwner = null;
+        this._placeBall(spotX, 50);
+
+        const lockedIds = [...this._ids(team), ...this._ids(defTeam)];
+        lockedIds.forEach(id => this._scriptedIds.add(id));
+        setTimeout(() => {
+            lockedIds.forEach(id => this._scriptedIds.delete(id));
+        }, this._ms(2600));
+
+        const info = (id) => this._playerInfo?.[id] || {};
+        const atkIds = this._outfield(team);
+        const takerId =
+            taker && atkIds.find(id => info(id)?.id === taker.id) != null
+                ? atkIds.find(id => info(id)?.id === taker.id)
+                : atkIds.slice().sort((a, b) => {
+                    const bp = info(b), ap = info(a);
+                    const bScore = (bp.composure || 60) + (bp.finishing || 60);
+                    const aScore = (ap.composure || 60) + (ap.finishing || 60);
+                    return bScore - aScore;
+                })[0];
+
+        if (takerId != null) {
+            this._move(takerId, spotX + dir * 5, 50, 520);
+        }
+
+        const gkId = defTeam === 'player' ? 0 : 100;
+        const gkV = this._vis(gkId);
+        if (gkV) {
+            this.anim.animateMove(
+                gkId,
+                gkV.pitchX,
+                gkV.pitchY,
+                goalLineX,
+                50,
+                this._ms(560),
+            );
+        }
+
+        // Everyone else waits outside the penalty area, ready for a rebound.
+        const edgeX = team === 'player' ? 73 : 27;
+        const atkEdge = atkIds.filter(id => id !== takerId).slice(0, 4);
+        const defEdge = this._outfield(defTeam).slice(0, 5);
+        const edgeYs = [34, 42, 58, 66, 50];
+
+        atkEdge.forEach((id, i) => {
+            this._move(id, edgeX + dir * (i % 2 ? 2 : 0), edgeYs[i] || 50, 620 + i * 60);
+        });
+        defEdge.forEach((id, i) => {
+            this._move(id, edgeX + dir * -3, edgeYs[i] || 50, 640 + i * 55);
+        });
     }
 
     // ─── Offside ──────────────────────────────────────────────────────────────────

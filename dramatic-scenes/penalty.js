@@ -85,8 +85,8 @@
 
         const atk = (Array.isArray(p.attackTeam) ? p.attackTeam : []).slice().sort(() => 0.5 - Math.random());
         const def = (Array.isArray(p.defendTeam) ? p.defendTeam : []).slice().sort(() => 0.5 - Math.random());
-        const kickerPlayer   = atk[0] || { number: 9 };
-        const otherAttackers = [atk[1] || null, atk[2] || null];
+        const kickerPlayer   = p.taker || atk[0] || { number: 9 };
+        const otherAttackers = atk.filter(q => q !== kickerPlayer).slice(0, 2);
         const gkPlayer       = def.find(q => q?.position === 'GK') || def[0] || { number: 1 };
         const edgeDefenders  = def.filter(q => q !== gkPlayer).slice(0, 2);
 

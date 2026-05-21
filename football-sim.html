@@ -524,9 +524,9 @@
 
         #pitchSVG { width: 100%; height: 100%; display: block; }
 
-        /* DEBUG-only A/B engine badge — pinned top-right of the pitch
+        /* DEBUG-only movement-engine badge — pinned top-right of the pitch
            view. JS toggles `display` based on _isDebug() + sets the label
-           text. Click handler in football-sim.js cycles V1 ↔ V2. */
+           text. Click handler in football-sim.js cycles V1 → V2 → V3 → V4. */
         .engine-ver-badge {
             position: absolute;
             top: 8px; right: 8px;
@@ -930,16 +930,17 @@
             vertical-align: middle;
         }
 
-        /* Unavailable players (suspended / injured) — visually blurred and
-           non-interactive. They still occupy a slot in the bench list so
-           the manager knows who's out, but they can't be selected, dragged,
-           or swapped onto the pitch. */
+        /* Unavailable players (suspended / injured) — visually warned but
+           still editable. Formation View is a planning surface: users can
+           drag/reorder/swap these players, while kickoff validation blocks
+           an illegal XI. */
         .player-item.unavailable {
-            opacity: 0.4;
+            opacity: 0.56;
             filter: blur(0.5px) grayscale(0.4);
-            pointer-events: none;
-            cursor: not-allowed;
+            pointer-events: auto;
+            cursor: grab;
         }
+        .player-item.unavailable:active { cursor: grabbing; }
         .player-item.unavailable .pi-stat { filter: none; }
 
         /* PES-style match-day morale arrow (red ↑ best → purple ↓ worst).
@@ -4031,6 +4032,125 @@
         }
         .ch-squad-section-head:first-child { border-top: none; }
 
+        /* Training view — same dense Clubhouse table language as Squad/Search. */
+        .ch-view-training { padding: 18px 24px; flex-direction: column; }
+        .ch-view-training .ch-view-body {
+            flex: 1;
+            min-height: 0;
+            display: flex;
+            flex-direction: column;
+        }
+        .ch-training-shell {
+            flex: 1;
+            min-height: 0;
+            display: flex;
+            flex-direction: column;
+            background: #0e0e0e;
+            border: 1px solid #333;
+            border-radius: 6px;
+            overflow: hidden;
+        }
+        .ch-training-toolbar {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 10px 12px;
+            border-bottom: 1px solid rgba(255,215,0,0.20);
+            background: rgba(0,0,0,0.25);
+            flex-wrap: wrap;
+        }
+        .ch-training-toolbar-label {
+            color: #FFD700;
+            font-size: 11px;
+            font-weight: 800;
+            letter-spacing: 0.6px;
+            text-transform: uppercase;
+        }
+        .ch-training-list {
+            flex: 1;
+            min-height: 0;
+            overflow: auto;
+        }
+        .ch-training-row {
+            display: grid;
+            grid-template-columns: 28px 180px 46px 38px 42px 120px 120px;
+            align-items: center;
+            gap: 0;
+            min-width: max-content;
+            padding: 5px 8px;
+            color: #ddd;
+            font-size: 11px;
+            border-bottom: 1px solid rgba(255,255,255,0.04);
+        }
+        .ch-training-row:not(.ch-training-head):hover { background: rgba(255,255,255,0.04); }
+        .ch-training-head {
+            position: sticky;
+            top: 0;
+            z-index: 2;
+            background: linear-gradient(180deg, #181818 0%, #0e0e0e 100%);
+            color: #FFD700;
+            font-size: 10px;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            border-bottom: 1px solid rgba(255,215,0,0.30);
+        }
+        .ch-training-head span,
+        .ch-training-num,
+        .ch-training-pos,
+        .ch-training-age,
+        .ch-training-ovr { text-align: center; }
+        .ch-training-name,
+        .ch-training-name-head {
+            text-align: left !important;
+            padding-left: 4px;
+        }
+        .ch-training-num { color: #888; font-weight: 700; }
+        .ch-training-name {
+            color: #eee;
+            font-weight: 600;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .ch-training-pos,
+        .ch-training-age { color: #aaa; }
+        .ch-training-ovr {
+            color: #FFD700;
+            font-weight: 800;
+            font-variant-numeric: tabular-nums;
+        }
+        .ch-training-select {
+            width: calc(100% - 8px);
+            margin: 0 4px;
+            padding: 4px 7px;
+            border: 1px solid rgba(255,215,0,0.25);
+            border-radius: 4px;
+            background: #161620;
+            color: #eee;
+            font: inherit;
+            font-size: 11px;
+        }
+        .ch-training-select:focus {
+            outline: none;
+            border-color: rgba(255,215,0,0.75);
+            box-shadow: 0 0 0 1px rgba(255,215,0,0.18);
+        }
+        .ch-training-apply {
+            padding: 5px 12px;
+            border: 1px solid rgba(255,215,0,0.40);
+            border-radius: 4px;
+            background: rgba(255,215,0,0.14);
+            color: #FFD700;
+            font: inherit;
+            font-size: 11px;
+            font-weight: 800;
+            letter-spacing: 0.4px;
+            text-transform: uppercase;
+            cursor: pointer;
+        }
+        .ch-training-apply:hover { background: rgba(255,215,0,0.22); }
+
         /* Player detail panel — takes the place of the squad list within the
            squad pane (no longer floats over it). Hidden by default; shown
            when .active. Top-right nav (Prev / counter / Next / Close) lets the
@@ -4182,7 +4302,7 @@
          the [data-screen] placeholders below. football-sim.js's bootstrap
          waits for the 'screensReady' event before calling getElementById on
          injected nodes. -->
-    <script src="screens/screen-loader.js?v=176"></script>
+    <script src="screens/screen-loader.js?v=185"></script>
 </head>
 <body>
     <!-- Top floating menu bar (always visible) -->
@@ -4585,33 +4705,33 @@
     <!-- SVG.js — programmatic SVG drawing / manipulation (used by AvatarGenerator). Exposes global `SVG`. -->
     <script src="https://cdn.jsdelivr.net/npm/@svgdotjs/svg.js@3.2.4/dist/svg.min.js"></script>
 
-    <script src="audio.js?v=176"></script>
-    <script src="dramatic.js?v=176"></script>
+    <script src="audio.js?v=185"></script>
+    <script src="dramatic.js?v=185"></script>
     <!-- DramaticScenes — namespace + helpers must load before any individual scene file -->
-    <script src="dramatic-scenes/_helpers.js?v=176"></script>
-    <script src="dramatic-scenes/goal.js?v=176"></script>
-    <script src="dramatic-scenes/freekick.js?v=176"></script>
-    <script src="dramatic-scenes/kickoff.js?v=176"></script>
-    <script src="dramatic-scenes/corner.js?v=176"></script>
-    <script src="dramatic-scenes/redCard.js?v=176"></script>
-    <script src="dramatic-scenes/disallowed.js?v=176"></script>
-    <script src="dramatic-scenes/penalty.js?v=176"></script>
-    <script src="dramatic-scenes/injury.js?v=176"></script>
-    <script src="random.js?v=176"></script>
-    <script src="storage.js?v=176"></script>
+    <script src="dramatic-scenes/_helpers.js?v=185"></script>
+    <script src="dramatic-scenes/goal.js?v=185"></script>
+    <script src="dramatic-scenes/freekick.js?v=185"></script>
+    <script src="dramatic-scenes/kickoff.js?v=185"></script>
+    <script src="dramatic-scenes/corner.js?v=185"></script>
+    <script src="dramatic-scenes/redCard.js?v=185"></script>
+    <script src="dramatic-scenes/disallowed.js?v=185"></script>
+    <script src="dramatic-scenes/penalty.js?v=185"></script>
+    <script src="dramatic-scenes/injury.js?v=185"></script>
+    <script src="random.js?v=185"></script>
+    <script src="storage.js?v=185"></script>
     <!-- seed-data.js MUST load before onboarding-data.js — the
          hydrateSEANamesFromSeedData() pass at the bottom of
          onboarding-data.js reads SEED_DATA.NATIONS to replace each
          SEA_NATIONS entry's inline fallback name pool. -->
-    <script src="seed-data.js?v=176"></script>
-    <script src="screens/onboarding-data.js?v=176"></script>
-    <script src="league-generator.js?v=176"></script>
-    <script src="intl-engine.js?v=176"></script>
-    <script src="mgmt-components.js?v=176"></script>
-    <script src="game-flow.js?v=176"></script>
-    <script src="zone-strength.js?v=176"></script>
-    <script src="personality-system.js?v=176"></script>
-    <script src="social-events.js?v=176"></script>
-    <script src="football-sim.js?v=176"></script>
+    <script src="seed-data.js?v=185"></script>
+    <script src="screens/onboarding-data.js?v=185"></script>
+    <script src="league-generator.js?v=185"></script>
+    <script src="intl-engine.js?v=185"></script>
+    <script src="mgmt-components.js?v=185"></script>
+    <script src="game-flow.js?v=185"></script>
+    <script src="zone-strength.js?v=185"></script>
+    <script src="personality-system.js?v=185"></script>
+    <script src="social-events.js?v=185"></script>
+    <script src="football-sim.js?v=185"></script>
 </body>
 </html>

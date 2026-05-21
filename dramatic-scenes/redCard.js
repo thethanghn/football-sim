@@ -25,12 +25,18 @@
 
         if (p.name) {
             const text = `${p.name}${p.minute ? '  ·  ' + p.minute + "'" : ''}`;
-            const badge = NS._nameBadge(draw, text, 50, 88, {
+            const badge = NS._nameBadge(draw, text, 50, 86, {
                 fontSize: 5,
                 borderColor: '#DC2626',   // match the red-card tone
             });
             badge.opacity(0);
             setTimeout(() => badge.animate(300).opacity(1), 600);
+        }
+
+        const teamBadge = NS._teamBadge?.(draw, p, 50, 95);
+        if (teamBadge) {
+            teamBadge.opacity(0);
+            setTimeout(() => teamBadge.animate(300).opacity(1), 750);
         }
     }
 

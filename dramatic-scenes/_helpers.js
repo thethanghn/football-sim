@@ -51,6 +51,17 @@ window.DramaticScenes = window.DramaticScenes || {};
         return badge;
     };
 
+    NS._teamBadge = function (parent, payload, cx, cy, opts = {}) {
+        if (!payload?.teamName) return null;
+        return NS._nameBadge(parent, payload.teamName, cx, cy, {
+            fontSize: 4,
+            borderColor: payload.teamColor || '#777777',
+            borderWidth: 0.45,
+            bgColor: 'rgba(0,0,0,0.72)',
+            ...opts,
+        });
+    };
+
     // Full-screen white flash that fades out, plus three staggered expanding rings.
     // Used by the goal, free-kick, and kick-off scenes for a high-energy opening beat.
     NS._flashAndRings = function (draw, ringColor = '#FFD700') {

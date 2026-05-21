@@ -1184,122 +1184,69 @@ class CrestGenerator {
     );
   }
 
-  // Pick a heraldic emblem for this crest. Tries to match the team name's noun
-  // (Lions → lion, Eagles → eagle, etc.); falls back to a seeded random from the
-  // full catalog for nouns without a creature match (City / Albion / Dynamo / …).
+  // Pick a heraldic emblem for this crest from a keyword match in the team
+  // name; falls back to a seeded random from the full catalogue.
   static _pickEmblem(seed, name) {
-    const lower = (name || "").toLowerCase();
-    if (lower.includes("lion")) return "lion";
-    if (lower.includes("tiger")) return "lion"; // big-cat silhouette covers both
-    if (lower.includes("eagle")) return "eagle";
-    if (lower.includes("falcon")) return "eagle";
-    if (lower.includes("wolf") || lower.includes("wolves")) return "wolf";
-    if (lower.includes("dragon")) return "dragon";
-    if (lower.includes("knight") || lower.includes("royal")) return "crown";
-    if (
-      lower.includes("fire") ||
-      lower.includes("thunder") ||
-      lower.includes("storm")
-    )
-      return "phoenix";
-    if (lower.includes("rose")) return "rose";
-    const all = [
-      "lion",
-      "eagle",
-      "wolf",
-      "dragon",
-      "phoenix",
-      "rose",
-      "fleur",
-      "crown",
-      "star",
+    const l = (name || "").toLowerCase();
+    const map = [
+      ["lion", "lion"], ["tiger", "lion"], ["leopard", "lion"], ["panther", "lion"],
+      ["eagle", "eagle"], ["falcon", "eagle"], ["hawk", "eagle"], ["raven", "eagle"],
+      ["wolf", "wolf"], ["wolves", "wolf"], ["fox", "wolf"], ["hound", "wolf"],
+      ["dragon", "dragon"], ["serpent", "dragon"], ["viper", "dragon"],
+      ["fire", "phoenix"], ["thunder", "phoenix"], ["storm", "phoenix"],
+      ["flame", "phoenix"], ["phoenix", "phoenix"],
+      ["rose", "rose"], ["bloom", "rose"],
+      ["knight", "crown"], ["royal", "crown"], ["king", "crown"],
+      ["noble", "crown"], ["victoria", "crown"], ["crown", "crown"],
+      ["saint", "fleur"], ["city", "fleur"], ["albion", "fleur"],
+      ["star", "star"], ["comet", "star"], ["united", "star"],
     ];
-    const rng = this._rng(seed + 700);
-    return all[Math.floor(rng() * all.length)];
+    for (const [kw, em] of map) if (l.includes(kw)) return em;
+    const all = ["lion", "eagle", "wolf", "dragon", "phoenix", "rose", "fleur", "crown", "star"];
+    return all[Math.floor(this._rng(seed + 700)() * all.length)];
   }
 
-  // Returns SVG markup for the chosen emblem, sized + positioned to sit in the
-  // upper portion of the shield (centered roughly at (50, 32), fits in ~24×24).
-  // Gold (acc) is the main fill; primaryColor is reused for inner cutouts so
-  // features (eyes / beak / face) show against the surrounding gold and pick up
-  // contrast with the shield's main hue.
-  static _emblemSVG(kind, primaryColor, acc) {
+  // Emblem artwork — a bold silhouette in `F`, with `D`-coloured cut-outs for
+  // small details (eyes, jewels). Each emblem is centred near (50, 24) so it
+  // sits cleanly inside the crest's chief band.
+  static _emblem(kind, F, D) {
+    const f = (n) => n.toFixed(1);
     const E = {
-      lion: `<g fill="${acc}">
-                        <polygon points="50,18 52,22 56,21 56,25 60,26 58,29 62,31 58,33 60,36 56,37 56,41 52,40 50,44 48,40 44,41 44,37 40,36 42,33 38,31 42,29 40,26 44,25 44,21 48,22"/>
-                        <ellipse cx="50" cy="31" rx="5" ry="6" fill="${primaryColor}"/>
-                        <circle cx="44.5" cy="26" r="1.4"/>
-                        <circle cx="55.5" cy="26" r="1.4"/>
-                        <circle cx="47.5" cy="30" r="0.7"/>
-                        <circle cx="52.5" cy="30" r="0.7"/>
-                        <polygon points="49,33 51,33 50,34.5"/>
-                        <path d="M48,35 Q50,37 52,35" fill="none" stroke="${acc}" stroke-width="0.6"/>
-                    </g>`,
-      eagle: `<g fill="${acc}">
-                        <ellipse cx="50" cy="34" rx="2.5" ry="6"/>
-                        <path d="M48,32 Q40,25 36,33 Q44,30 48,35 Z"/>
-                        <path d="M52,32 Q60,25 64,33 Q56,30 52,35 Z"/>
-                        <circle cx="50" cy="25" r="2.5"/>
-                        <polygon points="49,27 51,27 50,28.5" fill="${primaryColor}"/>
-                        <polygon points="48,40 52,40 50,44"/>
-                        <circle cx="50.6" cy="24.5" r="0.4" fill="${primaryColor}"/>
-                    </g>`,
-      wolf: `<g fill="${acc}">
-                        <polygon points="42,22 46,29 49,28 51,28 54,29 58,22 57,30 60,33 58,38 54,40 46,40 42,38 40,33 43,30"/>
-                        <circle cx="47.5" cy="32" r="0.7" fill="${primaryColor}"/>
-                        <circle cx="52.5" cy="32" r="0.7" fill="${primaryColor}"/>
-                        <polygon points="49,35 51,35 50,37" fill="${primaryColor}"/>
-                    </g>`,
-      dragon: `<g fill="${acc}">
-                        <polygon points="42,20 46,26 47,22"/>
-                        <polygon points="58,20 54,26 53,22"/>
-                        <path d="M43,26 L47,25 L53,25 L57,26 L60,30 L60,34 L57,38 L43,38 L40,34 L40,30 Z"/>
-                        <polygon points="46,38 54,38 56,42 44,42"/>
-                        <circle cx="47" cy="30" r="1.1" fill="${primaryColor}"/>
-                        <circle cx="53" cy="30" r="1.1" fill="${primaryColor}"/>
-                        <circle cx="47" cy="30" r="0.4"/>
-                        <circle cx="53" cy="30" r="0.4"/>
-                        <polygon points="48,42 47.5,44 47,42" fill="${primaryColor}"/>
-                        <polygon points="52,42 52.5,44 53,42" fill="${primaryColor}"/>
-                    </g>`,
-      phoenix: `<g fill="${acc}">
-                        <ellipse cx="50" cy="30" rx="2" ry="5"/>
-                        <circle cx="50" cy="23" r="2"/>
-                        <polygon points="49,25 51,25 50,27" fill="${primaryColor}"/>
-                        <path d="M48,27 Q42,18 40,26 Q45,25 48,32 Z"/>
-                        <path d="M52,27 Q58,18 60,26 Q55,25 52,32 Z"/>
-                        <polygon points="46,35 47.5,42 49,36 50,42 51,36 52.5,42 54,35"/>
-                    </g>`,
-      rose: `<g fill="${acc}">
-                        <ellipse cx="50" cy="24" rx="3" ry="5"/>
-                        <ellipse cx="50" cy="40" rx="3" ry="5"/>
-                        <ellipse cx="45" cy="27.5" rx="5" ry="3" transform="rotate(-60 45 27.5)"/>
-                        <ellipse cx="55" cy="27.5" rx="5" ry="3" transform="rotate(60 55 27.5)"/>
-                        <ellipse cx="45" cy="36.5" rx="5" ry="3" transform="rotate(60 45 36.5)"/>
-                        <ellipse cx="55" cy="36.5" rx="5" ry="3" transform="rotate(-60 55 36.5)"/>
-                        <circle cx="50" cy="32" r="3" fill="${primaryColor}"/>
-                        <circle cx="50" cy="32" r="1.4"/>
-                    </g>`,
-      fleur: `<g fill="${acc}">
-                        <path d="M50,20 Q47,28 49,32 L51,32 Q53,28 50,20 Z"/>
-                        <path d="M49,32 Q41,28 41,38 Q47,35 50,32 Z"/>
-                        <path d="M51,32 Q59,28 59,38 Q53,35 50,32 Z"/>
-                        <rect x="42" y="33.5" width="16" height="2.5"/>
-                        <polygon points="47,36 53,36 50,42"/>
-                    </g>`,
-      crown: `<g fill="${acc}">
-                        <polygon points="40,34 40,28 44,30 47,25 50,29 53,25 56,30 60,28 60,34"/>
-                        <rect x="40" y="34" width="20" height="5"/>
-                        <circle cx="47" cy="25.5" r="0.8" fill="${primaryColor}"/>
-                        <circle cx="50" cy="28" r="0.8" fill="${primaryColor}"/>
-                        <circle cx="53" cy="25.5" r="0.8" fill="${primaryColor}"/>
-                        <circle cx="45" cy="36.5" r="0.6" fill="${primaryColor}"/>
-                        <circle cx="50" cy="36.5" r="0.6" fill="${primaryColor}"/>
-                        <circle cx="55" cy="36.5" r="0.6" fill="${primaryColor}"/>
-                    </g>`,
-      star: `<polygon points="50,21 52.4,28.5 60.5,28.5 53.9,33.2 56.4,40.7 50,36 43.6,40.7 46.1,33.2 39.5,28.5 47.6,28.5" fill="${acc}"/>`,
+      star: `<polygon points="50,9 53.5,19.2 64.3,19.4 55.7,25.9 58.8,36.1 50,30 41.2,36.1 44.3,25.9 35.7,19.4 46.5,19.2" fill="${F}"/>`,
+      crown: `<g fill="${F}"><path d="M37,32 L37,22.5 L43,27 L50,15.5 L57,27 L63,22.5 L63,32 Z"/><rect x="35.5" y="31.5" width="29" height="5.2" rx="1.3"/><circle cx="50" cy="14.6" r="2.3"/><circle cx="37" cy="22" r="1.9"/><circle cx="63" cy="22" r="1.9"/></g><circle cx="43" cy="34.1" r="1.5" fill="${D}"/><circle cx="50" cy="34.1" r="1.5" fill="${D}"/><circle cx="57" cy="34.1" r="1.5" fill="${D}"/>`,
+      fleur: `<g fill="${F}"><path d="M50,9 C45.5,16 46.5,26 50,30.5 C53.5,26 54.5,16 50,9 Z"/><path d="M49,24.5 C41.5,21 37.5,28.5 41,34 C45.5,33 48.8,29.5 49,24.5 Z"/><path d="M51,24.5 C58.5,21 62.5,28.5 59,34 C54.5,33 51.2,29.5 51,24.5 Z"/><rect x="41" y="29" width="18" height="3.4" rx="1.6"/><path d="M45.5,32 C46.5,38.5 53.5,38.5 54.5,32 Z"/></g>`,
+      wolf: `<polygon points="38,12.5 44.5,22 47.5,21 50,22.4 52.5,21 55.5,22 62,12.5 60,26 54,35 50,38.5 46,35 40,26" fill="${F}"/><circle cx="45.5" cy="24.5" r="1.5" fill="${D}"/><circle cx="54.5" cy="24.5" r="1.5" fill="${D}"/><polygon points="47.5,31 52.5,31 50,34.5" fill="${D}"/>`,
+      eagle: `<g fill="${F}"><circle cx="50" cy="11.5" r="2.7"/><polygon points="50,11 53.6,12.8 50,14.6"/><path d="M49,16 L51,30 L46,29 Z M51,16 L49,30 L54,29 Z"/><path d="M49,16.5 C42,11 34,11.5 29.5,18 C32.5,17.2 34.5,18.2 34,21 C36.6,20 38.8,21.2 38.2,24 C41,23 43.5,24 43.5,26.5 C46.5,24.5 48.6,21 49,17.5 Z"/><path d="M51,16.5 C58,11 66,11.5 70.5,18 C67.5,17.2 65.5,18.2 66,21 C63.4,20 61.2,21.2 61.8,24 C59,23 56.5,24 56.5,26.5 C53.5,24.5 51.4,21 51,17.5 Z"/><polygon points="45.5,30 50,42 54.5,30 52,31 50,29 48,31"/></g>`,
+      phoenix: `<g fill="${F}"><circle cx="50" cy="13" r="2.4"/><polygon points="50,9 51.6,12 48.4,12"/><path d="M49,17 L51,30 L47,29 Z M51,17 L49,30 L53,29 Z"/><path d="M49,18 C44,12 41,6 37.5,5 C39,10 38,16 41.5,21 C44,19.5 47,19.5 49,19 Z"/><path d="M51,18 C56,12 59,6 62.5,5 C61,10 62,16 58.5,21 C56,19.5 53,19.5 51,19 Z"/><polygon points="44.5,30 43,42 47,33 50,43.5 53,33 57,42 55.5,30"/></g>`,
+      dragon: `<g fill="${F}"><path d="M45,15 C40.5,10.5 36,9.5 32.5,11 C36.5,12.5 39.5,15.5 43,19 Z"/><path d="M55,15 C59.5,10.5 64,9.5 67.5,11 C63.5,12.5 60.5,15.5 57,19 Z"/><polygon points="43,17 39.5,24 43,31.5 50,38.5 57,31.5 60.5,24 57,17 50,20.5"/></g><circle cx="45.5" cy="24" r="1.7" fill="${D}"/><circle cx="54.5" cy="24" r="1.7" fill="${D}"/><circle cx="45.5" cy="24" r="0.7" fill="${F}"/><circle cx="54.5" cy="24" r="0.7" fill="${F}"/><circle cx="48" cy="32.5" r="1" fill="${D}"/><circle cx="52" cy="32.5" r="1" fill="${D}"/>`,
     };
-    return E[kind] || E.star;
+    if (E[kind]) return E[kind];
+    if (kind === "rose") {
+      let s = `<g fill="${F}">`;
+      for (let k = 0; k < 5; k++) {
+        const a = ((-90 + k * 72) * Math.PI) / 180;
+        const dx = Math.cos(a), dy = Math.sin(a), px = -dy, py = dx;
+        const tx = 50 + 13.5 * dx, ty = 24 + 13.5 * dy;
+        const mx = 50 + 6.5 * dx, my = 24 + 6.5 * dy;
+        s += `<path d="M50,24 Q${f(mx + 5.6 * px)},${f(my + 5.6 * py)} ${f(tx)},${f(ty)} Q${f(mx - 5.6 * px)},${f(my - 5.6 * py)} 50,24 Z"/>`;
+      }
+      return s + `</g><circle cx="50" cy="24" r="4.8" fill="${D}"/><circle cx="50" cy="24" r="2.1" fill="${F}"/>`;
+    }
+    // lion — fluffy maned head + cat face
+    const N = 8, cx = 50, cy = 23.5, tip = [], ctl = [];
+    for (let i = 0; i < N; i++) {
+      const a = (i / N) * 2 * Math.PI - Math.PI / 2;
+      tip.push([cx + 14 * Math.cos(a), cy + 14 * Math.sin(a)]);
+      const a2 = a + Math.PI / N;
+      ctl.push([cx + 8.6 * Math.cos(a2), cy + 8.6 * Math.sin(a2)]);
+    }
+    let mane = "M" + f(tip[0][0]) + "," + f(tip[0][1]);
+    for (let i = 0; i < N; i++) {
+      const t = tip[(i + 1) % N];
+      mane += " Q" + f(ctl[i][0]) + "," + f(ctl[i][1]) + " " + f(t[0]) + "," + f(t[1]);
+    }
+    mane += " Z";
+    return `<g fill="${F}"><circle cx="42" cy="14" r="3.3"/><circle cx="58" cy="14" r="3.3"/><path d="${mane}"/></g><ellipse cx="50" cy="24.5" rx="8.4" ry="9" fill="${D}"/><g fill="${F}"><circle cx="46.2" cy="22" r="1.7"/><circle cx="53.8" cy="22" r="1.7"/><path d="M47,26.4 L53,26.4 L50,29.4 Z"/><path d="M50,29.4 Q47.6,32 45,30.8 M50,29.4 Q52.4,32 55,30.8" fill="none" stroke="${F}" stroke-width="1.1" stroke-linecap="round"/></g>`;
   }
 
   static generateName(seed) {
@@ -1348,63 +1295,90 @@ class CrestGenerator {
   static generateSVG(seed, primaryColor, size = 70) {
     const rng = this._rng(seed + 500);
     const h = Math.round(size * 1.2);
-    const sec = this._lum(primaryColor) > 140 ? "#1a1a2e" : "#FFFFFF";
-    const acc = "#FFD700";
+    const light = this._lum(primaryColor) > 148;
+    const ink = "#15182b";
+    const metal = rng() < 0.62 ? "#F2C84B" : "#CBD0DA";
+    const sec = light ? ink : "#FFFFFF";
+    // The chief contrasts with the shield so it always reads as a band; the
+    // emblem in turn contrasts with the chief; the initials carry an
+    // opposite-colour halo so they stay legible on any shield colour.
+    const chiefColor = light ? ink : metal;
+    const emblemColor = light ? metal : ink;
+    const initFill = light ? ink : metal;
+    const initStroke = light ? metal : ink;
+    // Crest silhouettes — a mix of shields and other badge shapes. `sh` is
+    // the outline, `ch` the top "chief" band as an explicit path (no clipping
+    // needed), `mid` the chief's bottom-edge x-range.
+    const shapes = [
+      // pointed shield
+      { sh: "M50,6 L94,20 L94,74 Q94,107 50,117 Q6,107 6,74 L6,20 Z",
+        ch: "M50,6 L94,20 L94,44 L6,44 L6,20 Z", mid: [6, 94] },
+      // flat-topped rounded shield
+      { sh: "M17,9 Q17,6 23,6 L77,6 Q83,6 83,9 L83,74 Q83,104 50,117 Q17,104 17,74 Z",
+        ch: "M17,9 Q17,6 23,6 L77,6 Q83,6 83,9 L83,44 L17,44 Z", mid: [17, 83] },
+      // curved-top shield
+      { sh: "M9,15 Q50,5 91,15 L91,72 Q91,103 50,118 Q9,103 9,72 Z",
+        ch: "M9,15 Q50,5 91,15 L91,44 L9,44 Z", mid: [9, 91] },
+      // circular roundel
+      { sh: "M50,12 A46,46 0 1 1 50,104 A46,46 0 1 1 50,12 Z",
+        ch: "M6.2,44 A46,46 0 0 1 93.8,44 Z", mid: [6.2, 93.8] },
+      // rounded-rectangle badge
+      { sh: "M24,8 L76,8 Q90,8 90,22 L90,100 Q90,114 76,114 L24,114 Q10,114 10,100 L10,22 Q10,8 24,8 Z",
+        ch: "M24,8 L76,8 Q90,8 90,22 L90,44 L10,44 L10,22 Q10,8 24,8 Z", mid: [10, 90] },
+      // octagon
+      { sh: "M30,10 L70,10 L92,32 L92,92 L70,114 L30,114 L8,92 L8,32 Z",
+        ch: "M30,10 L70,10 L92,32 L92,44 L8,44 L8,32 Z", mid: [8, 92] },
+    ];
+    const shapeIdx = Math.floor(rng() * shapes.length);
+    const S = shapes[shapeIdx];
     const designs = [
-      "halves",
-      "quarters",
-      "stripes",
-      "chevron",
-      "diagonal",
-      "cross",
-      "plain",
+      "halves", "quarters", "stripes", "chevron", "diagonal", "cross", "plain",
     ];
     const design = designs[Math.floor(rng() * designs.length)];
     const name = this.generateName(seed);
+    // Initials from the meaningful words only — drop the FC/AFC/SC/CF suffix.
+    const SFX = { FC: 1, AFC: 1, SC: 1, CF: 1 };
     const initials = name
       .split(" ")
-      .filter((w) => /^[A-Z]/.test(w))
+      .filter((w) => !SFX[w])
       .map((w) => w[0])
       .join("")
       .slice(0, 3);
-    const uid = `cr${seed}_${Math.random().toString(36).slice(2, 7)}`;
-    const shield = "M50,5 L95,20 L95,75 Q95,108 50,118 Q5,108 5,75 L5,20 Z";
-    const inner = "M50,12 L88,25 L88,73 Q88,102 50,111 Q12,102 12,73 L12,25 Z";
-    // Everything painted inside the shield (design pattern, inner accent,
-    // star, initials) goes through this clip so nothing can poke past the
-    // shield outline — wide letters in the initials and the gold inner-accent
-    // stroke used to bleed at the curved bottom.
+    // Deterministic id — the same seed always yields identical markup.
+    const uid = `cr${seed}s${shapeIdx}`;
     let s = `<svg width="${size}" height="${h}" viewBox="0 0 100 120" xmlns="http://www.w3.org/2000/svg">`;
-    s += `<defs><clipPath id="${uid}"><path d="${shield}"/></clipPath></defs>`;
-    // Shadow — offset by (2,2) so it stays within the viewBox bottom (y≤120).
-    s += `<path d="${shield}" fill="rgba(0,0,0,0.22)" transform="translate(2,2)"/>`;
-    s += `<path d="${shield}" fill="${primaryColor}"/>`;
+    s += `<defs><clipPath id="${uid}"><path d="${S.sh}"/></clipPath></defs>`;
+    // Soft shadow — two stepped offset copies.
+    s += `<path d="${S.sh}" fill="rgba(0,0,0,0.13)" transform="translate(2.4,3)"/>`;
+    s += `<path d="${S.sh}" fill="rgba(0,0,0,0.16)" transform="translate(1.1,1.6)"/>`;
+    // Shield body.
+    s += `<path d="${S.sh}" fill="${primaryColor}"/>`;
+    // Secondary-colour pattern, clipped to the shield outline.
     s += `<g clip-path="url(#${uid})">`;
     if (design === "halves")
       s += `<rect x="50" y="0" width="50" height="120" fill="${sec}" opacity="0.85"/>`;
-    else if (design === "quarters") {
-      s += `<rect x="50" y="0" width="50" height="62" fill="${sec}" opacity="0.85"/>`;
-      s += `<rect x="0" y="62" width="50" height="58" fill="${sec}" opacity="0.85"/>`;
-    } else if (design === "stripes") {
-      s += `<rect x="20" y="0" width="20" height="120" fill="${sec}" opacity="0.85"/>`;
-      s += `<rect x="60" y="0" width="20" height="120" fill="${sec}" opacity="0.85"/>`;
-    } else if (design === "chevron")
-      s += `<polygon points="0,52 50,88 100,52 100,72 50,108 0,72" fill="${sec}" opacity="0.85"/>`;
+    else if (design === "quarters")
+      s += `<rect x="50" y="0" width="50" height="62" fill="${sec}" opacity="0.85"/><rect x="0" y="62" width="50" height="58" fill="${sec}" opacity="0.85"/>`;
+    else if (design === "stripes")
+      s += `<rect x="20" y="0" width="20" height="120" fill="${sec}" opacity="0.85"/><rect x="60" y="0" width="20" height="120" fill="${sec}" opacity="0.85"/>`;
+    else if (design === "chevron")
+      s += `<polygon points="0,58 50,92 100,58 100,78 50,112 0,78" fill="${sec}" opacity="0.85"/>`;
     else if (design === "diagonal")
-      s += `<polygon points="0,0 65,0 100,50 100,120 35,120 0,70" fill="${sec}" opacity="0.72"/>`;
-    else if (design === "cross") {
-      s += `<rect x="40" y="0" width="20" height="120" fill="${sec}" opacity="0.8"/>`;
-      s += `<rect x="0" y="44" width="100" height="22" fill="${sec}" opacity="0.8"/>`;
-    }
-    s += `<path d="${inner}"  fill="none" stroke="${acc}" stroke-width="1.5" opacity="0.65"/>`;
-    s += this._emblemSVG(this._pickEmblem(seed, name), primaryColor, acc);
-    const fs = initials.length <= 2 ? 27 : 20;
-    s += `<text x="50" y="77" text-anchor="middle" dominant-baseline="middle" font-family="Arial Black,Arial" font-weight="900" font-size="${fs}" fill="${acc}" stroke="rgba(0,0,0,0.55)" stroke-width="2" paint-order="stroke">${initials}</text>`;
+      s += `<polygon points="0,40 70,40 100,75 100,120 30,120 0,85" fill="${sec}" opacity="0.72"/>`;
+    else if (design === "cross")
+      s += `<rect x="42" y="44" width="16" height="76" fill="${sec}" opacity="0.8"/><rect x="0" y="70" width="100" height="16" fill="${sec}" opacity="0.8"/>`;
     s += `</g>`;
-    // Outer stroke is drawn LAST so it crisply outlines the shield over the
-    // clipped contents. Unclipped on purpose — clipping it would shave the
-    // outer half of the stroke and make the outline look thinner.
-    s += `<path d="${shield}" fill="none" stroke="${acc}" stroke-width="3"/>`;
+    // Chief band (explicit path — no clip) + divider line.
+    s += `<path d="${S.ch}" fill="${chiefColor}"/>`;
+    s += `<line x1="${S.mid[0]}" y1="44" x2="${S.mid[1]}" y2="44" stroke="${emblemColor}" stroke-width="1.6"/>`;
+    // Emblem in the chief.
+    s += this._emblem(this._pickEmblem(seed, name), emblemColor, chiefColor);
+    // Initials on the lower shield.
+    const fs = initials.length <= 2 ? 30 : 22;
+    s += `<text x="50" y="83" text-anchor="middle" dominant-baseline="middle" font-family="Arial Black,Arial" font-weight="900" font-size="${fs}" fill="${initFill}" stroke="${initStroke}" stroke-width="3" paint-order="stroke" stroke-linejoin="round">${initials}</text>`;
+    // Border — a dark keyline under a metal stroke so it reads on any colour.
+    s += `<path d="${S.sh}" fill="none" stroke="${ink}" stroke-width="5"/>`;
+    s += `<path d="${S.sh}" fill="none" stroke="${metal}" stroke-width="2.6"/>`;
     s += `</svg>`;
     return s;
   }
@@ -1777,6 +1751,168 @@ class Team {
     return overall; // 29+ : no growth runway
   }
 
+  // ─── Season-end progression (CM 03/04-style growth + decline) ───
+  // Year-on-year change to a player's `overall`, driven by the gap
+  // between their current and potential ability and their age band.
+  //   ≤19 / gap>0 : ~30% of remaining gap (fast teen growth)
+  //   ≤22 / gap>0 : ~20%
+  //   ≤25 / gap>0 : ~10%
+  //   26-29       : flat (peak)
+  //   30-32       : −1 to −2 (slow decline)
+  //   33-35       : −2 to −4
+  //   36+         : −3 to −6 (accelerating drop-off)
+  // Growth never overshoots `potential`; decline floors at 1.
+  static _seasonGrowthDelta(player) {
+    const age = player.age || 25;
+    const ovr = Math.round(player.overall || 60);
+    const pot = Math.round(player.potential || ovr);
+    const gap = pot - ovr;
+    const noise = () => Math.round(Math.random() * 2 - 1);
+    let delta = 0;
+    if (age <= 19 && gap > 0) delta = Math.round(gap * 0.3) + noise();
+    else if (age <= 22 && gap > 0) delta = Math.round(gap * 0.2) + noise();
+    else if (age <= 25 && gap > 0) delta = Math.round(gap * 0.1);
+    else if (age <= 29) delta = 0;
+    else if (age <= 32) delta = -1 - Math.floor(Math.random() * 2);
+    else if (age <= 35) delta = -2 - Math.floor(Math.random() * 3);
+    else delta = -3 - Math.floor(Math.random() * 4);
+    if (delta > 0 && ovr + delta > pot) delta = pot - ovr;
+    return delta;
+  }
+
+  // Apply one season of progression to a player: age +1, attributes
+  // shifted by `delta`, overall recomputed from updated attributes
+  // for consistency. Returns { delta, oldOverall, newOverall } —
+  // delta may differ from _seasonGrowthDelta after computeOverall's
+  // weight-averaging, which is exactly what we want surfaced to the
+  // UI ("rated +3" reflects the actual visible change, not intent).
+  //
+  // Decline regime preferentially drains physical attributes (pace,
+  // stamina, agility, jumping) since those fall first in real-world
+  // footballers. Mental attributes (positioning, anticipation,
+  // composure) decline slower — a 36-year-old midfielder loses
+  // pace but keeps his reading of the game. Growth is spread evenly
+  // across all attributes.
+  static applySeasonProgression(player) {
+    if (!player) return { delta: 0, oldOverall: 0, newOverall: 0 };
+    const oldOverall = Math.round(player.overall || 60);
+    let delta = Team._seasonGrowthDelta(player);
+    player.age = Math.max(1, (player.age || 25) + 1);
+
+    // Training intensity scales the delta — only growing players
+    // benefit from heavy work, but declining players also age
+    // harder under heavy intensity (more wear). Light intensity
+    // halves both effects.
+    const training = player.training || {
+      focus: "general",
+      intensity: "standard",
+    };
+    const intensityMult = { light: 0.7, standard: 1.0, heavy: 1.5 }[
+      training.intensity
+    ] || 1.0;
+    delta = Math.round(delta * intensityMult);
+
+    if (delta === 0) return { delta: 0, oldOverall, newOverall: oldOverall };
+
+    const PHYSICAL = new Set([
+      "pace",
+      "acceleration",
+      "agility",
+      "stamina",
+      "jumping",
+      "balance",
+      "strength",
+    ]);
+    const TECHNICAL = new Set([
+      "passing",
+      "shooting",
+      "finishing",
+      "longShots",
+      "dribbling",
+      "crossing",
+      "firstTouch",
+      "technique",
+      "heading",
+      "tackling",
+      "marking",
+    ]);
+    const MENTAL = new Set([
+      "positioning",
+      "anticipation",
+      "composure",
+      "decisions",
+      "concentration",
+      "leadership",
+      "vision",
+      "teamwork",
+      "determination",
+      "workRate",
+    ]);
+
+    // Focus selects which attribute group catches the bigger share
+    // of the growth delta. Non-focus attributes still move but at
+    // a reduced rate. Decline regime ignores focus and always hits
+    // physical first / mental last (CM-style natural ageing curve).
+    const focus = training.focus || "general";
+    const focusGroups = {
+      general: null,
+      physical: PHYSICAL,
+      technical: TECHNICAL,
+      mental: MENTAL,
+    };
+    const focusedSet = focusGroups[focus] || null;
+
+    // Per-attribute adjustment.
+    for (const k of Object.keys(player)) {
+      const v = player[k];
+      if (typeof v !== "number") continue;
+      if (k === "overall" || k === "potential" || k === "age") continue;
+      if (k === "naturalFitness" || k === "number" || k === "id") continue;
+      let scale = 0.25;
+      if (delta < 0) {
+        // Decline regime — physical falls fast, mental holds.
+        if (PHYSICAL.has(k)) scale = 0.5;
+        else if (MENTAL.has(k)) scale = 0.12;
+      } else if (focusedSet) {
+        // Growth + focus: focused group gets the lion's share, the
+        // rest grows at half the default rate so the manager's
+        // schedule actually shows in the attribute spread.
+        scale = focusedSet.has(k) ? 0.45 : 0.12;
+      }
+      const adj = delta * scale + (Math.random() - 0.5);
+      const next = Math.max(1, Math.min(99, Math.round(v + adj)));
+      player[k] = next;
+    }
+
+    // Heavy intensity occasionally bites — a small chance of a
+    // pre-season knock that the user discovers when the calendar
+    // ticks forward. Skipped if there's already an injury so we
+    // don't stack damage.
+    if (training.intensity === "heavy" && !player.injury) {
+      if (Math.random() < 0.07) {
+        player.injury = {
+          severity: "minor",
+          description: "pre-season strain",
+          daysRemaining: 7 + Math.floor(Math.random() * 14),
+          startDate: null,
+        };
+      }
+    }
+
+    // Recompute overall from updated attributes. For unknown
+    // positions, fall back to `oldOverall + delta` clamped.
+    if (player.position && typeof Team.computeOverall === "function") {
+      player.overall = Math.round(Team.computeOverall(player.position, player));
+    } else {
+      player.overall = Math.max(1, Math.min(99, oldOverall + delta));
+    }
+    return {
+      delta: player.overall - oldOverall,
+      oldOverall,
+      newOverall: player.overall,
+    };
+  }
+
   // Foot preference. Real-world distribution is roughly 75% right /
   // 18% left / 7% two-footed. Used by scenes that need to stand the
   // player on one side of the ball (e.g. free-kick positioning).
@@ -2097,6 +2233,9 @@ class Team {
       ).map(Team._migratePlayer);
       this.homeNation = restored.homeNation || null;
       this.budget = restored.budget != null ? restored.budget : null;
+      this.youthPlayers = Array.isArray(restored.youthPlayers)
+        ? restored.youthPlayers
+        : [];
       this.startingXI = [];
       this.bench = [];
       this.onField = [];
@@ -2176,6 +2315,7 @@ class Team {
       homeNation: this.homeNation, // { code, name, flag, first, last, format }
       budget: this.budget,
       players: this.players,
+      youthPlayers: this.youthPlayers || [],
       // Saved starting XI by player id, in slot order. setupSquad
       // is greedy by overall and would re-pick the "optimal" XI
       // on every reload — capturing the user's chosen lineup
@@ -2218,6 +2358,86 @@ class Team {
   // opts.qualityShift — integer applied to every position-attribute
   //                     range (positive = star, negative = lower-tier).
   //                     Drives the wider 50→90 spread per squad.
+  // Youth-squad sizing — anchored on club reputation. Each rep tier
+  // sustains roughly the right intake/output pipeline given the
+  // 4-yr eligibility window (15-18yo). Top clubs run academies.
+  static youthSquadSize(reputation) {
+    return { 5: 16, 4: 14, 3: 12, 2: 10, 1: 8 }[reputation || 3] || 12;
+  }
+
+  // Build one youth player — 15-18yo, low current ability, high
+  // potential (relative to age cohort). Same player shape as the
+  // senior createPlayer output so promotion can just move the
+  // reference. Quality shift drives both starting OVR and the
+  // potential gap a high-rep academy graduate is expected to have.
+  static createYouthPlayer(idx, jerseyColor, opts = {}) {
+    const age = opts.age != null ? opts.age : 15 + Math.floor(Math.random() * 4); // 15-18
+    // Youth start considerably below seniors — qualityShift is
+    // -8 (low rep) to +4 (elite academy), then age modifies
+    // upward as the player approaches 18.
+    const baseShift = opts.qualityShift != null ? opts.qualityShift : -8;
+    const ageShift = (age - 15) * 2; // 15→0, 18→+6
+    const shift = baseShift + ageShift;
+    const player = Team.createPlayer(idx, jerseyColor, {
+      ...opts,
+      qualityShift: shift,
+    });
+    player.age = age;
+    // Override potential — youth always have a meaningful gap to
+    // grow into. computePotential's brackets already favour young
+    // ages, but we want the ceiling spread to lean higher for
+    // academy hopefuls (the user might develop one into a star).
+    const ovr = Math.round(player.overall || 50);
+    player.potential = Math.min(
+      99,
+      ovr + Random.gaussianInt(20, 5, 8, 35),
+    );
+    player.number = null;
+    return player;
+  }
+
+  // Generate a youth squad for a club. Returns an array sized by
+  // club reputation. Outfield mix is similar to senior generation
+  // but always includes 2 GKs and a balanced spread.
+  static generateYouthSquad(club, opts = {}) {
+    const size = opts.size || Team.youthSquadSize(club?.reputation || 3);
+    const jerseyColor = club?.jerseyColor || "#888888";
+    const homeNation = opts.homeNation || club?.homeNation || null;
+    // Quality shift baseline scales with club reputation — academy
+    // quality follows from the senior side's prestige.
+    const repShiftMap = { 5: +4, 4: +2, 3: 0, 2: -2, 1: -4 };
+    const baseShift = repShiftMap[club?.reputation || 3] || 0;
+    const positions = [
+      "GK",
+      "GK",
+      "CB",
+      "CB",
+      "LB",
+      "RB",
+      "CDM",
+      "CM",
+      "CM",
+      "CAM",
+      "LM",
+      "RM",
+      "LW",
+      "ST",
+      "RW",
+      "CF",
+    ];
+    const pool = [];
+    for (let i = 0; i < size; i++) {
+      const pos = positions[i % positions.length];
+      const p = Team.createYouthPlayer(i, jerseyColor, {
+        position: pos,
+        nation: homeNation,
+        qualityShift: baseShift,
+      });
+      pool.push(p);
+    }
+    return pool;
+  }
+
   static createPlayer(idx, jerseyColor, opts = {}) {
     const outfieldPositions = [
       "CB",
@@ -2280,7 +2500,7 @@ class Team {
       position, // current playing position
       naturalPosition: position, // what they were trained at (1.0× efficiency here)
       secondaryPositions: Team.randomSecondaries(position), // 0.88× efficiency
-      number: idx + 1,
+      number: opts.number != null ? opts.number : idx + 1,
       age,
       height, // cm — also influences heading
       foot: Team.randomFoot(), // 'right' | 'left' | 'both'
@@ -2332,6 +2552,35 @@ class Team {
     return player;
   }
 
+  static randomShirtNumbers(count, min = 1, max = 99) {
+    const pool = [];
+    for (let n = min; n <= max; n++) pool.push(n);
+    const picked = [];
+    while (picked.length < count && pool.length) {
+      const totalWeight = pool.reduce((sum, n) => sum + (n <= 23 ? 4 : 1), 0);
+      let roll = Math.random() * totalWeight;
+      let idx = 0;
+      for (; idx < pool.length; idx++) {
+        roll -= pool[idx] <= 23 ? 4 : 1;
+        if (roll <= 0) break;
+      }
+      picked.push(pool.splice(idx, 1)[0]);
+    }
+    return picked;
+  }
+
+  static assignRandomShirtNumbers(players) {
+    if (!Array.isArray(players) || !players.length) return players;
+    const gks = players.filter((p) => p?.position === "GK");
+    const numberOne = gks.length && Math.random() < 0.75 ? gks[0] : null;
+    if (numberOne) numberOne.number = 1;
+    const remaining = players.filter((p) => p && p !== numberOne);
+    const numbers = Team.randomShirtNumbers(remaining.length, 2, 99);
+    remaining.forEach((p, idx) => {
+      p.number = numbers[idx] ?? idx + 2;
+    });
+    return players;
+  }
   // Budget (in M) → foreign-player ratio. Richer clubs can afford more
   // imports, but it's a soft curve — even at 180M we cap at ~45 %.
   static _foreignRatioFromBudget(budget) {
@@ -2657,7 +2906,7 @@ class Team {
       };
     }
 
-    return players;
+    return Team.assignRandomShirtNumbers(players);
   }
 
   // -----------------------------------------------------------------
@@ -2826,7 +3075,6 @@ class Team {
     ];
     const stripUntilStars = Math.max(0, starCount);
     const ghostPositions = ghostBlueprint.slice(stripUntilStars, TOTAL_SQUAD);
-    let num = starCount + 1;
     for (const position of ghostPositions) {
       const seedKey = Team.positionSeedKey(position);
       const seedLevel = seeds[seedKey] || "professional";
@@ -2852,7 +3100,7 @@ class Team {
         isGhost: true,
         position,
         naturalPosition: position,
-        number: num++,
+        number: null,
         age,
         overall,
         potential,
@@ -2860,7 +3108,7 @@ class Team {
       });
     }
 
-    return players;
+    return Team.assignRandomShirtNumbers(players);
   }
 
   // Generate a pool of unemployed (free-agent) players. Mostly older
@@ -6280,6 +6528,18 @@ class FootballSimulator {
           this._renderClubhouseSquad();
         });
         break;
+      case "youth":
+        this._navigateTo("🧒 Youth Academy", () => {
+          this._setClubhouseView("youth");
+          this._renderClubhouseYouth();
+        });
+        break;
+      case "training":
+        this._navigateTo("🏋️ Training", () => {
+          this._setClubhouseView("training");
+          this._renderClubhouseTraining();
+        });
+        break;
       case "tactics":
         this._navigateTo("📋 Tactics & XI", () =>
           this._openTacticsView("tactics"),
@@ -7890,6 +8150,22 @@ class FootballSimulator {
   }
 
   _dispatchNextEvent() {
+    // Required-action intercept: a contract offer whose response
+    // date has passed needs the user's accept/sign/walk decision
+    // before anything else. Without this, Next Event would shift
+    // past the news/match marker and the user might miss the
+    // window to sign their target. Same intercept as _advanceOneWeek
+    // — re-using _firstDueOffer + _openContractOfferView so both
+    // paths converge on the same UI.
+    const dueOffer = this._firstDueOffer?.();
+    if (dueOffer) {
+      const player = this._lookupPlayerById?.(dueOffer.playerId);
+      if (player && this._openContractOfferView) {
+        this._openContractOfferView(player);
+        return;
+      }
+    }
+
     this._ensureEventQueue();
     const next = this.eventQueue.shift();
     if (!next) return;
@@ -7922,8 +8198,8 @@ class FootballSimulator {
     }
   }
 
-  // Show / hide the movement-engine A/B badge on the pitch view.
-  // Visible only in DEBUG mode. Clicking it flips V1 ↔ V2 live —
+  // Show / hide the movement-engine badge on the pitch view.
+  // Visible only in DEBUG mode. Clicking cycles V1 → V2 → V3 → V4 live —
   // MatchFlow reschedules its drift interval immediately and the
   // choice persists in localStorage (fsim_engine).
   _refreshEngineVersionBadge() {
@@ -7979,7 +8255,7 @@ class FootballSimulator {
           else window.localStorage.setItem("fsim_debug", "1");
         } catch (e) {}
         this._showDebugToast(!enabled);
-        // Re-render every debug-gated visual (engine A/B
+        // Re-render every debug-gated visual (engine-version
         // badge, on-pitch zone-strength grid, timer
         // highlight) so the city-tap and the clock triple-
         // click toggles land on the same UI state.
@@ -9228,11 +9504,21 @@ class FootballSimulator {
   // Four sliders: wage / length / sign-on / yearly rise. Default
   // wage comes from Team.estimateWage adjusted by the player's
   // personality demand multiplier. Submit fires the response.
-  _openContractOfferView(player) {
+  _openContractOfferView(player, opts = {}) {
     this._navigateTo(`📜 Offer · ${player.name}`, () => {
       this._setClubhouseView("contract-offer");
-      this._renderContractOfferView(player);
+      this._renderContractOfferView(player, opts);
     });
+  }
+
+  // Open the offer form in inter-club bid mode. The selling club
+  // adds a fee slider on top of the existing contract sliders;
+  // submit dispatches through _submitTransferBid which evaluates
+  // both the selling-club's fee response AND the player's personal
+  // terms response (Phase 3b).
+  _openTransferBidView(player, sellingClub) {
+    if (!player || !sellingClub) return;
+    this._openContractOfferView(player, { sellingClub });
   }
 
   // opts.startingWage — pre-fill the wage slider with a specific
@@ -9255,17 +9541,28 @@ class FootballSimulator {
       return;
     }
 
-    // Guard: the player must still be a free agent. A CPU club
-    // may have signed them between Search → Players and this
-    // view, or the user might have reached the view via a stale
-    // bulletin link. In either case, refuse the form and show
-    // an "unavailable" state instead of letting the user
-    // submit an offer to someone who's already signed.
-    const freeAgents =
-      typeof GameStorage !== "undefined" ? GameStorage.loadFreeAgents() : [];
-    const stillFree =
-      Array.isArray(freeAgents) && freeAgents.some((p) => p.id === player.id);
-    if (!stillFree) {
+    // Inter-club bid mode: the player belongs to a rival club,
+    // so skip the free-agent guard and add a fee slider below.
+    const sellingClub = opts.sellingClub || null;
+    const isInterClub = !!sellingClub;
+
+    // Guard: free-agent bids require the player to still be a free
+    // agent. Inter-club bids require the player to still be on the
+    // selling club's roster.
+    let stillAvailable = false;
+    if (isInterClub) {
+      stillAvailable =
+        Array.isArray(sellingClub.players) &&
+        sellingClub.players.some((p) => p.id === player.id);
+    } else {
+      const freeAgents =
+        typeof GameStorage !== "undefined"
+          ? GameStorage.loadFreeAgents()
+          : [];
+      stillAvailable =
+        Array.isArray(freeAgents) && freeAgents.some((p) => p.id === player.id);
+    }
+    if (!stillAvailable) {
       body.innerHTML = `
                         <div class="ch-contract-form">
                             <div class="ch-contract-meta">
@@ -9305,6 +9602,19 @@ class FootballSimulator {
     const signOnMax = Math.max(50000, demandedWage * 12);
     const signOnStep = signOnMax > 200000 ? 5000 : 1000;
 
+    // Inter-club fee slider: range = 0..2× the selling club's
+    // expected ask. Default to the bare estimate so the user has
+    // to bump up if the selling club holds out.
+    const estValue = isInterClub ? this._estimatePlayerValue(player) : 0;
+    const startingFee =
+      isInterClub && opts.startingFee && opts.startingFee > 0
+        ? Math.round(opts.startingFee)
+        : estValue;
+    const feeMax = isInterClub
+      ? Math.max(1_000_000, Math.ceil((estValue * 2.5) / 100_000) * 100_000)
+      : 0;
+    const feeStep = feeMax > 20_000_000 ? 250_000 : feeMax > 5_000_000 ? 100_000 : 25_000;
+
     const jersey = club?.jerseyColor || "#888";
     const av =
       typeof AvatarGenerator !== "undefined" && player.avatar
@@ -9324,6 +9634,22 @@ class FootballSimulator {
                 ? "ovr-50"
                 : "ovr-40";
 
+    const interClubMetaLine = isInterClub
+      ? `<div class="cm-sub" style="margin-top:4px;">Currently at <b>${sellingClub.clubName}</b> · Est. value <b style="color:#FFD700;">£${this._fmtMoney(estValue)}</b></div>`
+      : "";
+
+    const feeRow = isInterClub
+      ? `<div class="ch-contract-row">
+            <div>
+                <div class="cl-lbl">Transfer fee</div>
+                <div class="cl-hint">Paid to ${sellingClub.clubName}</div>
+            </div>
+            <input type="range" id="coFee"
+                min="0" max="${feeMax}" step="${feeStep}" value="${startingFee}">
+            <div class="cl-val" id="coFeeVal">£${this._fmtMoney(startingFee)}</div>
+         </div>`
+      : "";
+
     body.innerHTML = `
                     <div class="ch-contract-form">
                         <div class="ch-contract-meta">
@@ -9331,10 +9657,13 @@ class FootballSimulator {
                             <div>
                                 <div class="cm-name player-link" data-player-id="${player.id}">${player.flag ? player.flag + " " : ""}${player.name}</div>
                                 <div class="cm-sub">${this._positionDisplay(player)} · Age ${player.age}${player.nationality ? ` · <span class="nation-link" data-nation-name="${player.nationality}">${player.nationality}</span>` : ""}</div>
+                                ${interClubMetaLine}
                                 <div class="cm-sub" style="margin-top:4px;">Demanding around <b style="color:#FFD700;">£${demandedWage.toLocaleString()}/wk</b></div>
                             </div>
                             <span class="cm-ovr ${ovrCls}">${ovr}</span>
                         </div>
+
+                        ${feeRow}
 
                         <div class="ch-contract-row">
                             <div>
@@ -9374,6 +9703,8 @@ class FootballSimulator {
                             <div class="cl-val" id="coRiseVal">5%</div>
                         </div>
 
+                        <div class="ch-contract-affordability" style="margin: 8px 0; padding: 8px 12px; border-radius: 6px; font-size: 11px; line-height: 1.5;"></div>
+
                         <div class="ch-contract-actions">
                             <button id="coSubmitBtn" class="ch-cta-btn">Submit Offer</button>
                         </div>
@@ -9397,6 +9728,79 @@ class FootballSimulator {
     bind("coLength", "coLengthVal", (v) => `${v} year${v === 1 ? "" : "s"}`);
     bind("coSignOn", "coSignOnVal", (v) => `£${v.toLocaleString()}`);
     bind("coRise", "coRiseVal", (v) => `${v}%`);
+    if (isInterClub) bind("coFee", "coFeeVal", (v) => `£${this._fmtMoney(v)}`);
+
+    // Live affordability + reputation-gap banner. Updates as the
+    // user moves sliders so they can see exactly when the board
+    // will refuse to release the offer (or when the player is
+    // simply too good for the club to sign).
+    const playerRep = this._playerReputation(player);
+    const clubRep = this._clubReputation(club);
+    const gap = playerRep - clubRep;
+    const updateAffordability = () => {
+      const banner = body.querySelector(".ch-contract-affordability");
+      const submitBtn = document.getElementById("coSubmitBtn");
+      if (!banner) return;
+      const terms = {
+        wage: parseInt(document.getElementById("coWage").value, 10) || 0,
+        lengthYears: parseInt(document.getElementById("coLength").value, 10) || 1,
+        signOnFee: parseInt(document.getElementById("coSignOn").value, 10) || 0,
+        yearlyRise: parseInt(document.getElementById("coRise").value, 10) || 0,
+      };
+      const feeVal = isInterClub
+        ? parseInt(document.getElementById("coFee")?.value, 10) || 0
+        : 0;
+      // Roll the transfer fee into the affordability check by adding
+      // it to the sign-on (both are upfront cash outflows).
+      const checkTerms = isInterClub
+        ? { ...terms, signOnFee: terms.signOnFee + feeVal }
+        : terms;
+      const afford = this._clubCanAffordOffer(this.playerTeam, checkTerms);
+      const lines = [];
+      // Reputation gap — non-blocking note for gap === 1, blocking
+      // for gap >= 2 (mirrors the evaluator's flat-refusal threshold).
+      if (gap >= 2) {
+        lines.push(
+          `<b>⚠ Reputation gap.</b> Player tier ${playerRep} vs club tier ${clubRep} — they won't sign regardless of wage.`,
+        );
+      } else if (gap === 1) {
+        lines.push(
+          `<b>Reputation gap (tier ${playerRep} vs ${clubRep})</b> — expect demands 50% above the wage estimate.`,
+        );
+      }
+      // Affordability line — always shown so the user gets a sense
+      // of where the lifetime cost lands relative to club cash.
+      lines.push(
+        afford.ok
+          ? `<b>✓ Within budget.</b> £${this._fmtMoney(afford.lifetime)} contract on £${this._fmtMoney(afford.cash)} cash · £${this._fmtMoney(afford.annual)}/yr projected.`
+          : `<b>✗ Board refuses.</b> ${afford.reason}`,
+      );
+      banner.innerHTML = lines.join("<br>");
+      const blocked = !afford.ok || gap >= 2;
+      banner.classList.toggle("ok", !blocked);
+      banner.classList.toggle("bad", blocked);
+      banner.style.background = blocked
+        ? "rgba(220, 50, 50, 0.18)"
+        : "rgba(100, 200, 100, 0.14)";
+      banner.style.border = blocked
+        ? "1px solid rgba(220, 50, 50, 0.55)"
+        : "1px solid rgba(100, 200, 100, 0.5)";
+      banner.style.color = blocked ? "#FFB4B4" : "#CFE9CF";
+      if (submitBtn) {
+        submitBtn.disabled = blocked;
+        submitBtn.style.opacity = blocked ? "0.5" : "";
+        submitBtn.style.cursor = blocked ? "not-allowed" : "";
+        submitBtn.title = blocked
+          ? gap >= 2
+            ? "Player tier too high — grow the club first."
+            : "Board won't fund this contract."
+          : "";
+      }
+    };
+    ["coWage", "coLength", "coSignOn", "coRise", "coFee"].forEach((id) => {
+      document.getElementById(id)?.addEventListener("input", updateAffordability);
+    });
+    updateAffordability();
 
     // Wire back + submit.
     const back = document.getElementById("chContractOfferBackBtn");
@@ -9414,7 +9818,21 @@ class FootballSimulator {
           signOnFee: parseInt(document.getElementById("coSignOn").value, 10),
           yearlyRise: parseInt(document.getElementById("coRise").value, 10),
         };
-        this._submitContractOffer(player, terms, demandedWage);
+        if (isInterClub) {
+          const fee = parseInt(
+            document.getElementById("coFee")?.value || 0,
+            10,
+          );
+          this._submitTransferBid(
+            player,
+            sellingClub,
+            fee,
+            terms,
+            demandedWage,
+          );
+        } else {
+          this._submitContractOffer(player, terms, demandedWage);
+        }
       });
     }
     // Player name → Player Details. Looking up by id resolves
@@ -9430,7 +9848,28 @@ class FootballSimulator {
   // outcome is pre-computed and frozen at submit time — the delay
   // is purely a reveal, not a re-roll.
   _submitContractOffer(player, terms, demandedWage) {
-    const evalResult = this._evaluateContractOffer(player, terms, demandedWage);
+    // Affordability gate — the board only lets the offer leave the
+    // building if the club can fund the whole contract over its
+    // term. Without this the user could rack up bankruptcy-grade
+    // commitments and sign anyone by sliding wages high enough.
+    const afford = this._clubCanAffordOffer(this.playerTeam, terms);
+    if (!afford.ok) {
+      const body = document.getElementById("chContractOfferBody");
+      const banner = body?.querySelector(".ch-contract-affordability");
+      if (banner) {
+        banner.classList.remove("ok");
+        banner.classList.add("bad");
+        banner.innerHTML =
+          `<b>✗ Board refuses to release the offer.</b><br>${afford.reason}`;
+      }
+      return;
+    }
+    const evalResult = this._evaluateContractOffer(
+      player,
+      terms,
+      demandedWage,
+      this.playerTeam,
+    );
 
     // Random delay 1-14 days. Reject is often quicker (snap
     // decision); accept/counter takes a beat longer. Sampling
@@ -9471,9 +9910,178 @@ class FootballSimulator {
     if (body) this._renderPendingOfferState(body, player, offer);
   }
 
+  // ─── Inter-club bid submission (Phase 3b) ────────────────────
+  // Two-stage evaluation:
+  //   1. Selling club evaluates the fee vs their asking price.
+  //   2. Iff fee accepted, the player evaluates personal terms
+  //      (the existing Phase 1 rep-gap + wage satisfaction logic).
+  // Combined outcome is one of:
+  //   'rejected' — selling club refused the fee
+  //   'fee-counter' — selling club wants more (price exposed in body)
+  //   'player-rejected' — fee ok but player refuses (rep gap / wage)
+  //   'player-counter' — fee ok but player demands a wage premium
+  //   'accepted' — both stages green, ready to sign
+  // The offer is then stored exactly like a free-agent offer with an
+  // added `bidType: 'inter-club'`, `sellingClubName`, `fee` so the
+  // pending-offer renderer and Sign Player handler can dispatch.
+  _submitTransferBid(player, sellingClub, fee, terms, demandedWage) {
+    // Affordability gate — Phase 1 logic, but the fee is folded into
+    // the sign-on portion since both are upfront cash outflows.
+    const checkTerms = { ...terms, signOnFee: terms.signOnFee + fee };
+    const afford = this._clubCanAffordOffer(this.playerTeam, checkTerms);
+    if (!afford.ok) {
+      const banner = document
+        .getElementById("chContractOfferBody")
+        ?.querySelector(".ch-contract-affordability");
+      if (banner) {
+        banner.classList.remove("ok");
+        banner.classList.add("bad");
+        banner.innerHTML = `<b>✗ Board refuses to release the bid.</b><br>${afford.reason}`;
+      }
+      return;
+    }
+
+    // Stage 1 — selling club evaluates fee.
+    const value = this._estimatePlayerValue(player);
+    const accepts = this._sellerAcceptsBid(sellingClub, player, fee);
+    const askingMult = (() => {
+      const same = (sellingClub.players || []).filter(
+        (p) => p.position === player.position,
+      ).length;
+      let m = same >= 4 ? 1.0 : same >= 3 ? 1.2 : 1.5;
+      if ((player.age || 0) >= 30) m *= 0.8;
+      return m;
+    })();
+    const asking = Math.round(value * askingMult);
+
+    let outcome,
+      headline,
+      body,
+      counterWage = null,
+      counterFee = null;
+
+    if (!accepts) {
+      // Reject vs counter — within 25% of asking → counter, else reject.
+      if (fee >= asking * 0.75) {
+        outcome = "fee-counter";
+        counterFee = asking;
+        headline = "… Selling club counter";
+        body =
+          `${sellingClub.clubName} have rejected your £${this._fmtMoney(fee)} bid for ${player.name}. ` +
+          `They've valued him at <b>£${this._fmtMoney(asking)}</b>. ` +
+          `Improve the offer to keep the deal alive.`;
+      } else {
+        outcome = "rejected";
+        headline = "✗ Bid rejected";
+        body =
+          `${sellingClub.clubName} have rejected your £${this._fmtMoney(fee)} bid for ${player.name} ` +
+          `outright — the figure was a long way short of their valuation.`;
+      }
+    } else {
+      // Stage 2 — player personal terms.
+      const evalRes = this._evaluateContractOffer(
+        player,
+        terms,
+        demandedWage,
+        this.playerTeam,
+      );
+      if (evalRes.outcome === "accepted") {
+        outcome = "accepted";
+        headline = "✓ Deal Agreed";
+        body =
+          `${sellingClub.clubName} accept your £${this._fmtMoney(fee)} bid AND ` +
+          `${player.name} has agreed personal terms ` +
+          `(<b>£${terms.wage.toLocaleString()}/wk</b> over <b>${terms.lengthYears} yr</b>). ` +
+          `Click <b>Sign Player</b> to finalise.`;
+      } else if (evalRes.outcome === "counter") {
+        outcome = "player-counter";
+        counterWage = evalRes.counterWage;
+        headline = "… Personal terms counter";
+        body =
+          `${sellingClub.clubName} accept your £${this._fmtMoney(fee)} bid, but ` +
+          `${player.name} wants <b>£${(counterWage || 0).toLocaleString()}/wk</b>. ` +
+          `Improve the wage and re-submit (the fee will still hold).`;
+      } else {
+        outcome = "player-rejected";
+        headline = "✗ Player refuses";
+        body =
+          `${sellingClub.clubName} accept your £${this._fmtMoney(fee)} bid, but ` +
+          `${player.name} has refused personal terms. ` +
+          (evalRes.response?.body || "");
+      }
+    }
+
+    // 1-14 day random delay, biased like the free-agent path.
+    const day = (lo, hi) => lo + Math.floor(Math.random() * (hi - lo + 1));
+    const days =
+      outcome === "rejected" || outcome === "player-rejected"
+        ? day(1, 5)
+        : outcome === "accepted"
+          ? day(3, 14)
+          : day(2, 10);
+    const startISO =
+      typeof GameStorage !== "undefined"
+        ? GameStorage.loadCurrentDate() || new Date().toISOString().slice(0, 10)
+        : new Date().toISOString().slice(0, 10);
+    const respDate = new Date(startISO);
+    respDate.setDate(respDate.getDate() + days);
+    const responseISO = respDate.toISOString().slice(0, 10);
+
+    const offer = {
+      id: "icbid_" + Date.now() + "_" + Math.floor(Math.random() * 1000),
+      bidType: "inter-club",
+      sellingClubName: sellingClub.clubName,
+      fee,
+      playerId: player.id,
+      playerName: player.name,
+      terms,
+      demandedWage,
+      submittedDate: startISO,
+      responseDate: responseISO,
+      delayDays: days,
+      outcome,
+      counterWage,
+      counterFee,
+      response: { headline, body },
+    };
+    this._addPendingOffer(offer);
+
+    const bodyEl = document.getElementById("chContractOfferBody");
+    if (bodyEl) this._renderPendingOfferState(bodyEl, player, offer);
+  }
+
   // Pure outcome calculator — no UI, no persistence. Returns
   // { outcome: 'accepted'|'counter'|'rejected', response: { headline, body } }.
-  _evaluateContractOffer(player, terms, demandedWage) {
+  _evaluateContractOffer(player, terms, demandedWage, club = null) {
+    // Reputation-gap pre-check. A star (player rep 5) won't sign
+    // for a small-town club (rep 2) regardless of the money — CM
+    // 03/04 modeled this as a flat refusal once the gap exceeds
+    // one tier. At gap === 1 the player still considers the offer
+    // but at a 50% wage premium, reflecting "you're going to have
+    // to pay me to drop down a level".
+    if (club) {
+      const playerRep = this._playerReputation(player);
+      const clubRep = this._clubReputation(club);
+      const gap = playerRep - clubRep;
+      if (gap >= 2) {
+        return {
+          outcome: "rejected",
+          counterWage: null,
+          response: {
+            headline: "✗ Out of our league",
+            body:
+              `${player.name} is a reputation-${playerRep} player and won't ` +
+              `sign for a reputation-${clubRep} club regardless of the wage. ` +
+              `You'd need to grow the club's standing first.`,
+          },
+        };
+      }
+      if (gap === 1) {
+        // Inflate the demand so the gap requires a salary premium.
+        demandedWage = Math.round((demandedWage * 1.5) / 100) * 100;
+      }
+    }
+
     const signOnPerWeek = terms.signOnFee / Math.max(1, terms.lengthYears * 52);
     const effectiveWeekly = terms.wage + signOnPerWeek;
     const riseBonus = 1 + (terms.yearlyRise / 100) * 0.5;
@@ -9540,21 +10148,26 @@ class FootballSimulator {
   // also lazily from the Manager's Office view for older saves.
   _initialiseClubFinance(league) {
     if (!Array.isArray(league)) return;
-    const user = league.find((c) => c.isUserClub);
-    if (!user) return;
-    if (user.finance && typeof user.finance.cash === "number") {
-      this._ensureSquadContracts(user);
-      return;
+    const today = GameStorage.loadCurrentDate?.() || null;
+    for (const club of league) {
+      if (!club) continue;
+      this._ensureSquadContracts(club);
+      this._ensureYouthSquad(club);
+      if (club.finance && typeof club.finance.cash === "number") continue;
+      const budgetM = club.budget || 60;
+      // CPU clubs get a slightly smaller starting cushion than the
+      // user (90% of budget) so they aren't infinitely flush. The
+      // user club still starts at the full budget — they need the
+      // runway to scout and bid in the first season.
+      const startMult = club.isUserClub ? 1.0 : 0.9;
+      club.finance = {
+        cash: Math.round(budgetM * 1_000_000 * startMult),
+        initialCash: Math.round(budgetM * 1_000_000 * startMult),
+        history: club.isUserClub ? [] : null, // history only on user club to keep storage bounded
+        lastTickDate: today,
+        totals: { tickets: 0, sponsorship: 0, wages: 0, operations: 0, prize: 0, tv: 0, sales: 0 },
+      };
     }
-    const budgetM = user.budget || 60;
-    user.finance = {
-      cash: Math.round(budgetM * 1_000_000),
-      initialCash: Math.round(budgetM * 1_000_000),
-      history: [], // newest last
-      lastTickDate: GameStorage.loadCurrentDate?.() || null,
-      totals: { tickets: 0, sponsorship: 0, wages: 0, operations: 0 },
-    };
-    this._ensureSquadContracts(user);
   }
 
   // Assign a sensible default contract to every player on the
@@ -9581,6 +10194,17 @@ class FootballSimulator {
     }
   }
 
+  // Seed `youthPlayers` on a club if it doesn't already have one.
+  // Called lazily from _initialiseClubFinance so older saves and
+  // newly-generated CPU clubs both get academies on first use.
+  _ensureYouthSquad(club) {
+    if (!club) return;
+    if (Array.isArray(club.youthPlayers) && club.youthPlayers.length) return;
+    club.youthPlayers = Team.generateYouthSquad(club, {
+      homeNation: club.homeNation,
+    });
+  }
+
   // Compute weekly wage bill — sum of contract wages across the
   // user squad. Falls back to estimateWage for unsigned players
   // (defensive; _ensureSquadContracts should have filled them).
@@ -9591,6 +10215,100 @@ class FootballSimulator {
       const w = p.contract?.wage ?? Team.estimateWage(p, budget);
       return s + w;
     }, 0);
+  }
+
+  // ─── Phase 1 finance/contract helpers ─────────────────────────
+  // Cash-equivalent for any club. The user club tracks real cash in
+  // `finance.cash`; CPU clubs currently use `budget × 1M` as a
+  // static proxy (live CPU finance arrives in Phase 2).
+  _clubCash(club) {
+    if (!club) return 0;
+    if (club.finance && typeof club.finance.cash === "number") {
+      return club.finance.cash;
+    }
+    return Math.round((club.budget || 60) * 1_000_000);
+  }
+
+  // Projected annual operating cashflow for a club:
+  //   sponsorship + match-day tickets − existing wages − ops.
+  // Used by _clubCanAffordOffer to project the club's cash position
+  // over the new contract's lifetime — without this, only clubs with
+  // a giant bank balance could ever sign anyone on a 4-yr deal.
+  _clubProjectedAnnualCashflow(club) {
+    if (!club) return 0;
+    // We don't have a per-club league rank to hand — pass null so the
+    // helpers fall through to their flat-rate defaults. Phase 2 will
+    // pipe the real rank in for CPU clubs.
+    const sponsorship = this._weeklySponsorshipIncome(club, null, null) * 52;
+    const homeGames = 19; // standard 38-game league split
+    const tickets = this._matchDayTicketIncome(club, null, null) * homeGames;
+    const wages = this._weeklyWageBill(club) * 52;
+    const ops = this._weeklyOperationsCost(club) * 52;
+    return sponsorship + tickets - wages - ops;
+  }
+
+  // Whole-contract affordability check. Returns { ok, reason, cash,
+  // projected, lifetime }. The board only releases the offer if the
+  // club's cash + projected operating cashflow across the contract
+  // term covers sign-on + the lifetime wage bill (with a 10% margin
+  // so a marginally-tight club isn't permanently barred).
+  _clubCanAffordOffer(club, terms) {
+    const cash = this._clubCash(club);
+    const years = Math.max(1, terms?.lengthYears || 1);
+    const annual = this._clubProjectedAnnualCashflow(club);
+    const projected = cash + annual * years;
+    const lifetime =
+      (terms?.signOnFee || 0) + (terms?.wage || 0) * 52 * years;
+    const ok = projected >= lifetime * 0.9;
+    let reason = null;
+    if (!ok) {
+      const shortBy = Math.max(0, lifetime - projected);
+      reason =
+        `£${this._fmtMoney(lifetime)} contract on £${this._fmtMoney(cash)} cash + ` +
+        `£${this._fmtMoney(Math.max(0, annual * years))} projected — ` +
+        `short by £${this._fmtMoney(shortBy)} over ${years} year${years === 1 ? "" : "s"}.`;
+    }
+    return { ok, reason, cash, projected, lifetime, annual };
+  }
+
+  // Compact money formatter for affordability messages. Avoids
+  // dragging .toLocaleString() through every call site.
+  _fmtMoney(n) {
+    if (n == null || !isFinite(n)) return "—";
+    const abs = Math.abs(n);
+    if (abs >= 1_000_000) return (n / 1_000_000).toFixed(1) + "M";
+    if (abs >= 1_000) return (n / 1_000).toFixed(0) + "k";
+    return String(Math.round(n));
+  }
+
+  // Map a player to a 1-5 reputation tier so it can be compared
+  // against club reputation. OVR is the dominant axis; international
+  // experience (caps ≥ 50) bumps the tier by 1 for one-club legends.
+  _playerReputation(player) {
+    if (!player) return 3;
+    const ovr = Math.round(player.overall || 60);
+    let rep;
+    if (ovr >= 86) rep = 5;
+    else if (ovr >= 79) rep = 4;
+    else if (ovr >= 71) rep = 3;
+    else if (ovr >= 60) rep = 2;
+    else rep = 1;
+    if ((player.intlCaps || 0) >= 50 && rep < 5) rep += 1;
+    return rep;
+  }
+
+  // 1-5 reputation tier for a club. Honors the explicit `reputation`
+  // field (set on world clubs during onboarding) and falls back to a
+  // budget-driven derivation for SEA-league clubs that lack one.
+  _clubReputation(club) {
+    if (!club) return 3;
+    if (club.reputation) return club.reputation;
+    const b = club.budget || 60;
+    if (b >= 200) return 5;
+    if (b >= 100) return 4;
+    if (b >= 50) return 3;
+    if (b >= 20) return 2;
+    return 1;
   }
 
   // Operations cost per week — staff, stadium upkeep, training
@@ -9647,21 +10365,580 @@ class FootballSimulator {
     if (!Array.isArray(league)) return;
     const user = league.find((c) => c.isUserClub);
     if (!user) return;
-    this._initialiseClubFinance(league); // lazy-init for older saves
+    this._initialiseClubFinance(league); // lazy-init for older saves + all CPU clubs
 
     const lastRound = this._lastPlayedRound;
     if (!lastRound) return;
-    const userMatch = (lastRound.matches || []).find(
-      (m) => m.home === user.clubName || m.away === user.clubName,
-    );
-    if (!userMatch) return;
-    const isHome = userMatch.home === user.clubName;
 
     const today =
       GameStorage.loadCurrentDate?.() || new Date().toISOString().slice(0, 10);
-    const fin = user.finance;
-    // Days since last tick — for the very first tick we span
-    // from kickoff (≈ 8wk into pre-season → first match).
+    // Standings-driven scalars (shared across all clubs this tick).
+    const sorted =
+      typeof LeagueGenerator !== "undefined"
+        ? LeagueGenerator.sortTable(league)
+        : league.slice();
+    const size = sorted.length;
+    const clubsByName = new Map(league.map((c) => [c.clubName, c]));
+
+    // Youth fixtures run the day before the senior matches.
+    // Simulate every youth match in this round (using each club's
+    // `youthPlayers`) and emit a bulletin for the user's youth
+    // result so the manager learns who scored in the U-19 game.
+    this._simulateYouthRoundForLeague(lastRound, league, today);
+
+    // Tick every club whose match appeared in this round — they
+    // collect (or lose) match-day income alongside their share of
+    // sponsorship / wages / ops for the days elapsed.
+    for (const m of lastRound.matches || []) {
+      const home = clubsByName.get(m.home);
+      const away = clubsByName.get(m.away);
+      const rankHome = home
+        ? sorted.findIndex((c) => c.clubName === home.clubName) + 1 || size
+        : size;
+      const rankAway = away
+        ? sorted.findIndex((c) => c.clubName === away.clubName) + 1 || size
+        : size;
+      if (home)
+        this._tickClubFinance(home, today, {
+          isHome: true,
+          opponent: m.away,
+          rank: rankHome,
+          size,
+        });
+      if (away)
+        this._tickClubFinance(away, today, {
+          isHome: false,
+          opponent: m.home,
+          rank: rankAway,
+          size,
+        });
+    }
+
+    // After all clubs have had a finance tick, surface bankruptcy
+    // measures for any CPU clubs deep in the red — they sell their
+    // top earner to claw back. Skipped for the user club (the user
+    // gets a board-confidence flag in a later phase instead).
+    this._handleBankruptCpuClubs(league);
+
+    // Inter-club transfer market — every match-day cycle, rival CPU
+    // clubs probe each other's squads for plausible transfers.
+    // Adds news/movement so the world feels alive rather than the
+    // free-agent pool being the only source of player churn.
+    this._simulateInterClubTransfers(league);
+
+    // If this was the final round of the season, distribute prize
+    // money + TV money to every club by final standings, then run
+    // the year-end progression tick — every player ages a year,
+    // youngsters grow toward potential, veterans decline.
+    if (this._isSeasonComplete()) {
+      this._distributeSeasonEndMoney(league, sorted, today);
+      this._runSeasonProgression(league, today);
+      // Academy rollover: promote ready-to-graduate 19yos into the
+      // senior squad, push a fresh intake of 15-16yos, and surface
+      // a bulletin summarising promotions + recruits for the user.
+      this._runYouthSeasonRollover(league);
+    }
+
+    GameStorage.saveLeague(league);
+  }
+
+  // Year-end progression: walk every roster in the world (league
+  // clubs + world clubs + free agents + user-squad mirror) and apply
+  // Team.applySeasonProgression to each player. Surfaces a single
+  // user-club summary bulletin so the manager learns who grew, who
+  // declined, and who retired without scrolling through every name.
+  _runSeasonProgression(league, today) {
+    const userClub = league?.find?.((c) => c.isUserClub) || null;
+    const grew = []; // { name, flag, oldOvr, newOvr, delta }
+    const declined = [];
+    const retired = []; // { name, flag, age, oldOvr }
+
+    const tickRoster = (players, club) => {
+      if (!Array.isArray(players)) return players;
+      const survivors = [];
+      for (const p of players) {
+        const oldOvr = Math.round(p.overall || 60);
+        const oldAge = p.age || 25;
+        const result = Team.applySeasonProgression(p);
+        const isUser = club && club.isUserClub;
+        // Retire ageing players who've fallen below the floor.
+        // ≥34 and OVR < 50 → hangs up the boots. Frees the roster
+        // slot and shows up in the user's season report.
+        if ((p.age || 0) >= 34 && (p.overall || 0) < 50) {
+          if (isUser) {
+            retired.push({
+              name: p.name,
+              flag: p.flag,
+              age: p.age,
+              oldOvr,
+            });
+          }
+          continue; // skip — removed from roster
+        }
+        if (isUser && Math.abs(result.delta) >= 3) {
+          (result.delta > 0 ? grew : declined).push({
+            name: p.name,
+            flag: p.flag,
+            oldOvr: result.oldOverall,
+            newOvr: result.newOverall,
+            delta: result.delta,
+          });
+        }
+        survivors.push(p);
+      }
+      return survivors;
+    };
+
+    // League clubs (user + CPU peers).
+    for (const club of league || []) {
+      club.players = tickRoster(club.players, club);
+    }
+    // World clubs (~150 nations × clubs).
+    let worldClubs = null;
+    try {
+      worldClubs = GameStorage.loadWorldClubs?.() || null;
+    } catch (e) {}
+    if (Array.isArray(worldClubs)) {
+      for (const club of worldClubs) {
+        club.players = tickRoster(club.players, null);
+      }
+      try {
+        GameStorage.saveWorldClubs(worldClubs);
+      } catch (e) {}
+    }
+    // Free-agent pool — tick + drop anyone who retired (overall
+    // floor 40 here, slightly lower than rostered cutoff because
+    // free agents already trend older).
+    let freeAgents = null;
+    try {
+      freeAgents = GameStorage.loadFreeAgents?.() || null;
+    } catch (e) {}
+    if (Array.isArray(freeAgents)) {
+      const survivors = [];
+      for (const p of freeAgents) {
+        Team.applySeasonProgression(p);
+        if ((p.age || 0) >= 36 && (p.overall || 0) < 50) continue;
+        survivors.push(p);
+      }
+      try {
+        GameStorage.saveFreeAgents(survivors);
+      } catch (e) {}
+    }
+    // User's in-memory squad mirror (separate ref from league.user
+    // post-load — keep them aligned so the Tactic view sees the
+    // new ratings + ages immediately).
+    if (this.playerTeam?.players && userClub?.players) {
+      // The league entry is authoritative since we just ticked it.
+      // Reuse those references so career stats stay shared.
+      this.playerTeam.players = userClub.players;
+      try {
+        GameStorage.savePlayerTeam?.(this.playerTeam.serialize());
+      } catch (e) {}
+    }
+
+    // Build a single Bulletin summarising the user's squad changes.
+    if (userClub && (grew.length || declined.length || retired.length)) {
+      const lines = [];
+      if (grew.length) {
+        const sample = grew
+          .sort((a, b) => b.delta - a.delta)
+          .slice(0, 5)
+          .map(
+            (g) =>
+              `${g.flag || ""} ${g.name} ${g.oldOvr}→${g.newOvr} (+${g.delta})`,
+          )
+          .join(" · ");
+        lines.push(`<b>Risers (${grew.length}):</b> ${sample}`);
+      }
+      if (declined.length) {
+        const sample = declined
+          .sort((a, b) => a.delta - b.delta)
+          .slice(0, 5)
+          .map(
+            (g) =>
+              `${g.flag || ""} ${g.name} ${g.oldOvr}→${g.newOvr} (${g.delta})`,
+          )
+          .join(" · ");
+        lines.push(`<b>Decliners (${declined.length}):</b> ${sample}`);
+      }
+      if (retired.length) {
+        const sample = retired
+          .map((r) => `${r.flag || ""} ${r.name} (${r.age})`)
+          .join(" · ");
+        lines.push(`<b>Retired (${retired.length}):</b> ${sample}`);
+      }
+      const bulletin = {
+        id: "season_report_" + Date.now(),
+        category: "media",
+        icon: "📈",
+        scope: "info",
+        eventType: "seasonReport",
+        player: null,
+        headline: "Season report · player progression",
+        body: lines.join("<br>"),
+      };
+      if (!this.eventQueue) this.eventQueue = [];
+      this.eventQueue.push({ type: "social", event: bulletin });
+    }
+  }
+
+  // ─── Youth fixtures + auto-results ───────────────────────────
+  // Simulate every youth match for the round whose senior fixtures
+  // were just played. Youth dates are senior-date − 1 day; the user
+  // gets a Bulletin summarising their U-19 result. Score generation
+  // uses each youth squad's average OVR through the same Poisson
+  // model as the senior simulation.
+  _simulateYouthRoundForLeague(round, league, seniorDate) {
+    if (!round?.matches?.length || !Array.isArray(league)) return;
+    const userClub = league.find((c) => c.isUserClub) || null;
+    const userClubName = userClub?.clubName || null;
+    const clubsByName = new Map(league.map((c) => [c.clubName, c]));
+    const youthDate = this._dateMinusDays(seniorDate, 1);
+
+    let userYouth = null;
+    for (const m of round.matches) {
+      const home = clubsByName.get(m.home);
+      const away = clubsByName.get(m.away);
+      if (!home || !away) continue;
+      this._ensureYouthSquad(home);
+      this._ensureYouthSquad(away);
+      const result = this._simulateYouthMatch(home, away);
+      // Persist the youth result onto the senior match record so
+      // it's queryable later (e.g. for a future Youth Fixtures
+      // view). Idempotent — skips if already simulated.
+      if (!m.youthResult) {
+        m.youthResult = {
+          date: youthDate,
+          homeScore: result.homeScore,
+          awayScore: result.awayScore,
+          scorers: result.scorers,
+        };
+      }
+      if (m.home === userClubName || m.away === userClubName) {
+        userYouth = { match: m, home, away, ...result };
+      }
+    }
+
+    // Bulletin for the user's youth fixture.
+    if (userYouth) {
+      const isHome = userYouth.match.home === userClubName;
+      const us = isHome ? userYouth.home : userYouth.away;
+      const them = isHome ? userYouth.away : userYouth.home;
+      const usScore = isHome ? userYouth.homeScore : userYouth.awayScore;
+      const themScore = isHome ? userYouth.awayScore : userYouth.homeScore;
+      const verdict =
+        usScore > themScore ? "Won" : usScore < themScore ? "Lost" : "Drew";
+      const scoreStr = `${usScore}-${themScore} ${isHome ? "at home" : "away"}`;
+      const ourScorers = (userYouth.scorers || [])
+        .filter((s) => s.clubName === userClubName)
+        .map((s) => `${s.name} (${s.minute}')`)
+        .join(", ");
+      const bulletin = {
+        id: "youth_" + Date.now() + "_" + Math.floor(Math.random() * 1000),
+        category: "media",
+        icon: "🧒",
+        scope: "info",
+        eventType: "youthResult",
+        player: null,
+        headline: `Youth match — ${verdict} ${scoreStr} vs ${them.clubName}`,
+        body:
+          `Played ${youthDate}. ${us.clubName} U-19 ${verdict.toLowerCase()} ` +
+          `${usScore}-${themScore}.` +
+          (ourScorers ? `<br><b>Scorers:</b> ${ourScorers}` : ""),
+      };
+      if (!this.eventQueue) this.eventQueue = [];
+      this.eventQueue.push({ type: "social", event: bulletin });
+    }
+  }
+
+  // One youth match. Reuses simulateScore's Poisson model but
+  // anchors lambdas on the youth squads' average OVR (not club
+  // budget) — academy strength differs from senior budget. Picks
+  // scorers via _pickYouthScorer and stamps each goal with a
+  // minute for the bulletin. Mutates youth player goals/assists.
+  _simulateYouthMatch(home, away) {
+    const homeOvr = this._avgYouthOverall(home);
+    const awayOvr = this._avgYouthOverall(away);
+    // Map OVR delta (-30..+30) onto goal expectations roughly
+    // matching the senior model's budget-delta scale.
+    const base = 1.2;
+    const homeBoost = 0.25;
+    const diff = (homeOvr - awayOvr) / 30;
+    const homeExp = Math.max(0.2, base + homeBoost + diff);
+    const awayExp = Math.max(0.2, base - diff);
+    const homeScore =
+      typeof LeagueGenerator !== "undefined"
+        ? LeagueGenerator._poisson(homeExp)
+        : Math.floor(homeExp + Math.random());
+    const awayScore =
+      typeof LeagueGenerator !== "undefined"
+        ? LeagueGenerator._poisson(awayExp)
+        : Math.floor(awayExp + Math.random());
+
+    const scorers = [];
+    const attribute = (club, n) => {
+      for (let i = 0; i < n; i++) {
+        const s = this._pickYouthScorer(club);
+        if (!s) continue;
+        s.goals = (s.goals || 0) + 1;
+        s.appearances = (s.appearances || 0) + 0; // appearances bumped below
+        scorers.push({
+          clubName: club.clubName,
+          name: s.name,
+          flag: s.flag,
+          minute: 1 + Math.floor(Math.random() * 89),
+        });
+      }
+    };
+    attribute(home, homeScore);
+    attribute(away, awayScore);
+    // Bump appearances for every youth player (assume rotation —
+    // half the squad plays). Cheap proxy so the academy roster
+    // tracks meaningful season totals without a full XI sim.
+    for (const club of [home, away]) {
+      const yp = club.youthPlayers || [];
+      const playing = yp
+        .slice()
+        .sort(() => Math.random() - 0.5)
+        .slice(0, 11);
+      playing.forEach((p) => {
+        p.appearances = (p.appearances || 0) + 1;
+      });
+    }
+    return { homeScore, awayScore, scorers };
+  }
+
+  _avgYouthOverall(club) {
+    const yp = club?.youthPlayers || [];
+    if (!yp.length) return 50;
+    const sum = yp.reduce((s, p) => s + (p.overall || 50), 0);
+    return sum / yp.length;
+  }
+
+  _pickYouthScorer(club) {
+    const pool = (club?.youthPlayers || []).filter(
+      (p) => p.position !== "GK",
+    );
+    if (!pool.length) return null;
+    const fwdBias = {
+      ST: 6,
+      CF: 6,
+      LW: 4,
+      RW: 4,
+      CAM: 4,
+      LM: 2,
+      RM: 2,
+      CM: 2,
+      CDM: 1,
+      CB: 1,
+      LB: 1,
+      RB: 1,
+      LWB: 1,
+      RWB: 1,
+    };
+    const weights = pool.map((p) => {
+      const skill = ((p.finishing || 50) + (p.offTheBall || 50)) / 2;
+      return Math.max(1, skill / 10) * (fwdBias[p.position] || 1);
+    });
+    const total = weights.reduce((s, w) => s + w, 0);
+    let r = Math.random() * total;
+    for (let i = 0; i < pool.length; i++) {
+      r -= weights[i];
+      if (r <= 0) return pool[i];
+    }
+    return pool[pool.length - 1];
+  }
+
+  _dateMinusDays(iso, days) {
+    try {
+      const d = new Date(iso);
+      d.setDate(d.getDate() - days);
+      return d.toISOString().slice(0, 10);
+    } catch (e) {
+      return iso;
+    }
+  }
+
+  // Season-end youth intake + auto-promotion of stand-outs. Run
+  // alongside _runSeasonProgression so academy rosters refresh each
+  // season — promote players who are ≥19 and rated ≥ 65, then
+  // back-fill with a new 15-16yo intake.
+  _runYouthSeasonRollover(league) {
+    if (!Array.isArray(league)) return;
+    const userClub = league.find((c) => c.isUserClub) || null;
+    const promoted = []; // { name, flag, oldOvr, age } — for user bulletin
+    const intake = []; // { name, flag, age, potential }
+    for (const club of league) {
+      this._ensureYouthSquad(club);
+      const yp = club.youthPlayers || [];
+      // Auto-promote: aged out of academy + ready to contribute.
+      const stayers = [];
+      for (const p of yp) {
+        const age = p.age || 17;
+        const ovr = p.overall || 50;
+        // 19yo with OVR ≥ 65 → auto-promote into senior squad.
+        // 20yo regardless → promoted (academies don't keep adults).
+        if ((age >= 19 && ovr >= 65) || age >= 20) {
+          club.players = club.players || [];
+          club.players.push(p);
+          if (club.isUserClub) {
+            promoted.push({
+              name: p.name,
+              flag: p.flag,
+              age,
+              ovr,
+            });
+          }
+        } else {
+          stayers.push(p);
+        }
+      }
+      // New intake — refill to the academy target. New recruits
+      // start at 15-16, low OVR, high potential.
+      const target = Team.youthSquadSize(club.reputation || 3);
+      const repShiftMap = { 5: +4, 4: +2, 3: 0, 2: -2, 1: -4 };
+      const baseShift = repShiftMap[club.reputation || 3] || 0;
+      const positions = [
+        "GK",
+        "CB",
+        "CB",
+        "LB",
+        "RB",
+        "CDM",
+        "CM",
+        "CM",
+        "CAM",
+        "LM",
+        "RM",
+        "ST",
+        "CF",
+        "LW",
+        "RW",
+      ];
+      const needed = Math.max(0, target - stayers.length);
+      for (let i = 0; i < needed; i++) {
+        const pos = positions[Math.floor(Math.random() * positions.length)];
+        const fresh = Team.createYouthPlayer(stayers.length + i, club.jerseyColor || "#888888", {
+          position: pos,
+          nation: club.homeNation,
+          qualityShift: baseShift,
+          age: 15 + Math.floor(Math.random() * 2),
+        });
+        stayers.push(fresh);
+        if (club.isUserClub) {
+          intake.push({
+            name: fresh.name,
+            flag: fresh.flag,
+            age: fresh.age,
+            potential: fresh.potential,
+          });
+        }
+      }
+      club.youthPlayers = stayers;
+    }
+
+    // User bulletin summarising promotions + intake.
+    if (userClub && (promoted.length || intake.length)) {
+      const lines = [];
+      if (promoted.length) {
+        const sample = promoted
+          .map((p) => `${p.flag || ""} ${p.name} (${p.age}, OVR ${p.ovr})`)
+          .slice(0, 6)
+          .join(" · ");
+        lines.push(`<b>Promoted (${promoted.length}):</b> ${sample}`);
+      }
+      if (intake.length) {
+        const sample = intake
+          .map((p) => `${p.flag || ""} ${p.name} (${p.age}, PA ${p.potential})`)
+          .slice(0, 6)
+          .join(" · ");
+        lines.push(`<b>Intake (${intake.length}):</b> ${sample}`);
+      }
+      const bulletin = {
+        id: "youth_season_" + Date.now(),
+        category: "media",
+        icon: "🎓",
+        scope: "info",
+        eventType: "youthSeason",
+        player: null,
+        headline: "Academy report · season summary",
+        body: lines.join("<br>"),
+      };
+      if (!this.eventQueue) this.eventQueue = [];
+      this.eventQueue.push({ type: "social", event: bulletin });
+    }
+  }
+
+  // Move a player from the youth pool into the senior squad.
+  // Default contract assigned via _ensureSquadContracts. Used by
+  // the squad-detail "Promote" button on user-club youth.
+  _promoteFromYouth(playerId) {
+    if (!this.playerTeam) return false;
+    const yp = this.playerTeam.youthPlayers || [];
+    const idx = yp.findIndex((p) => p.id === playerId);
+    if (idx < 0) return false;
+    const [player] = yp.splice(idx, 1);
+    this.playerTeam.players = this.playerTeam.players || [];
+    this.playerTeam.players.push(player);
+    // New contract on promotion — fresh senior terms.
+    this._ensureSquadContracts(this.playerTeam);
+    // Persist to both stores.
+    try {
+      GameStorage.savePlayerTeam?.(this.playerTeam.serialize());
+    } catch (e) {}
+    this._syncUserClubInLeague();
+    return true;
+  }
+
+  // Move a senior player into the youth pool. The user spec
+  // allows demoting "even old player" — no age gate. Strips
+  // contract since youth aren't on senior wages.
+  _demoteToYouth(playerId) {
+    if (!this.playerTeam) return false;
+    const players = this.playerTeam.players || [];
+    const idx = players.findIndex((p) => p.id === playerId);
+    if (idx < 0) return false;
+    const [player] = players.splice(idx, 1);
+    delete player.contract;
+    // Remove from onField/bench if present so the formation re-picks.
+    this.playerTeam.onField = (this.playerTeam.onField || []).filter(
+      (p) => p.id !== playerId,
+    );
+    this.playerTeam.bench = (this.playerTeam.bench || []).filter(
+      (p) => p.id !== playerId,
+    );
+    this.playerTeam.youthPlayers = this.playerTeam.youthPlayers || [];
+    this.playerTeam.youthPlayers.push(player);
+    try {
+      GameStorage.savePlayerTeam?.(this.playerTeam.serialize());
+    } catch (e) {}
+    this._syncUserClubInLeague();
+    return true;
+  }
+
+  // Keep the league-stored user club in sync with the in-memory
+  // playerTeam after a promote/demote. The league JSON is what
+  // CPU clubs see when scouting — we want the youth pool to
+  // reflect what the manager intended.
+  _syncUserClubInLeague() {
+    if (typeof GameStorage === "undefined" || !this.playerTeam) return;
+    try {
+      const lg = GameStorage.loadLeague();
+      const uc = lg?.find?.((c) => c.isUserClub);
+      if (!uc) return;
+      uc.players = this.playerTeam.players;
+      uc.youthPlayers = this.playerTeam.youthPlayers;
+      GameStorage.saveLeague(lg);
+    } catch (e) {}
+  }
+
+  // Per-club finance tick for one match-day cycle. Adds match-day
+  // tickets (if home) + sponsorship for the elapsed period, deducts
+  // wages + ops. Updates totals and (for the user club) appends a
+  // history line for each non-zero entry.
+  _tickClubFinance(club, today, ctx) {
+    if (!club?.finance) return;
+    const fin = club.finance;
     let days = 7;
     if (fin.lastTickDate) {
       try {
@@ -9669,64 +10946,357 @@ class FootballSimulator {
         days = Math.max(1, Math.round(ms / 86400000));
       } catch (e) {}
     }
-
-    // Standings-driven scalars
-    const sorted =
-      typeof LeagueGenerator !== "undefined"
-        ? LeagueGenerator.sortTable(league)
-        : league.slice();
-    const rank =
-      sorted.findIndex((c) => c.clubName === user.clubName) + 1 ||
-      sorted.length;
-    const size = sorted.length;
-
     const weeks = days / 7;
-    const months = days / 30;
+    const isHome = !!ctx?.isHome;
+    const rank = ctx?.rank;
+    const size = ctx?.size;
 
-    // ── Income ───────────────────────────────────────────────
-    const tickets = isHome ? this._matchDayTicketIncome(user, rank, size) : 0;
+    const tickets = isHome ? this._matchDayTicketIncome(club, rank, size) : 0;
     const sponsorship = Math.round(
-      this._weeklySponsorshipIncome(user, rank, size) * weeks,
+      this._weeklySponsorshipIncome(club, rank, size) * weeks,
     );
+    const wages = Math.round(this._weeklyWageBill(club) * weeks);
+    const ops = Math.round(this._weeklyOperationsCost(club) * weeks);
 
-    // ── Expenses ────────────────────────────────────────────
-    const wagesWk = this._weeklyWageBill(user);
-    const wages = Math.round(wagesWk * weeks);
-    const opsWk = this._weeklyOperationsCost(user);
-    const ops = Math.round(opsWk * weeks);
-
-    const net = tickets + sponsorship - wages - ops;
-    fin.cash += net;
+    fin.cash += tickets + sponsorship - wages - ops;
     fin.lastTickDate = today;
-    fin.totals.tickets += tickets;
-    fin.totals.sponsorship += sponsorship;
-    fin.totals.wages += wages;
-    fin.totals.operations += ops;
+    fin.totals.tickets = (fin.totals.tickets || 0) + tickets;
+    fin.totals.sponsorship = (fin.totals.sponsorship || 0) + sponsorship;
+    fin.totals.wages = (fin.totals.wages || 0) + wages;
+    fin.totals.operations = (fin.totals.operations || 0) + ops;
 
-    // History entries — newest last so the office view shows
-    // most-recent items at the top after a reverse.
-    const push = (type, amount, note) =>
-      fin.history.push({ date: today, type, amount, note });
-    if (tickets)
-      push(
-        "tickets",
-        tickets,
-        `Match-day vs ${isHome ? userMatch.away : userMatch.home}`,
-      );
-    if (sponsorship)
-      push(
-        "sponsorship",
-        sponsorship,
-        `${Math.round(weeks * 10) / 10}wk sponsorship`,
-      );
-    if (wages)
-      push("wages", -wages, `${Math.round(weeks * 10) / 10}wk wages bill`);
-    if (ops)
-      push("operations", -ops, `${Math.round(weeks * 10) / 10}wk operations`);
-    // Trim history to last 50 entries to keep storage bounded.
-    if (fin.history.length > 50) fin.history = fin.history.slice(-50);
+    // Only the user club keeps a per-entry history (CPU history would
+    // bloat localStorage with hundreds of entries per season).
+    if (Array.isArray(fin.history)) {
+      const push = (type, amount, note) =>
+        fin.history.push({ date: today, type, amount, note });
+      if (tickets)
+        push("tickets", tickets, `Match-day vs ${ctx?.opponent || "—"}`);
+      if (sponsorship)
+        push(
+          "sponsorship",
+          sponsorship,
+          `${Math.round(weeks * 10) / 10}wk sponsorship`,
+        );
+      if (wages)
+        push("wages", -wages, `${Math.round(weeks * 10) / 10}wk wages bill`);
+      if (ops)
+        push("operations", -ops, `${Math.round(weeks * 10) / 10}wk operations`);
+      if (fin.history.length > 50) fin.history = fin.history.slice(-50);
+    }
+  }
 
-    GameStorage.saveLeague(league);
+  // Detect "every fixture is played" — used as the season-end signal
+  // for prize money distribution. Returns false if fixtures are
+  // missing/malformed so we never double-distribute on edge cases.
+  _isSeasonComplete() {
+    if (typeof GameStorage === "undefined") return false;
+    const fixtures = GameStorage.loadFixtures?.();
+    if (!Array.isArray(fixtures) || !fixtures.length) return false;
+    // Guard against double-distribution by tracking last season's
+    // end on the storage key. If this season has already been paid,
+    // skip — otherwise mark it as the next call's blocker.
+    const allPlayed = fixtures.every((round) =>
+      (round.matches || []).every((m) => m.played),
+    );
+    if (!allPlayed) return false;
+    // Use the date of the last match as the season key.
+    const lastRound = fixtures[fixtures.length - 1];
+    const seasonKey = lastRound?.date || lastRound?.round || "unknown";
+    const paidKey = this._lastPaidSeason;
+    if (paidKey === seasonKey) return false;
+    this._lastPaidSeason = seasonKey;
+    return true;
+  }
+
+  // Season-end prize money + TV money distribution. Top-of-table
+  // takes the lion's share; mid-table gets modest payouts; bottom
+  // clubs at least bank something so they aren't insta-broke.
+  // Scales with league size so a 10-club league pays out less in
+  // aggregate than a 20-club league.
+  _distributeSeasonEndMoney(league, sorted, today) {
+    if (!Array.isArray(sorted) || !sorted.length) return;
+    const size = sorted.length;
+    // Top-of-table anchor: champion gets ~£10M prize + ~£15M TV.
+    // Decays linearly to ~£1M / ~£3M for last place.
+    sorted.forEach((c, idx) => {
+      const club = league.find((x) => x.clubName === c.clubName);
+      if (!club?.finance) return;
+      const rank = idx + 1;
+      const tier = 1 - (rank - 1) / Math.max(1, size - 1); // 1.0 at top → 0 at bottom
+      const prize = Math.round(1_000_000 + tier * 9_000_000);
+      const tv = Math.round(3_000_000 + tier * 12_000_000);
+      club.finance.cash += prize + tv;
+      club.finance.totals.prize = (club.finance.totals.prize || 0) + prize;
+      club.finance.totals.tv = (club.finance.totals.tv || 0) + tv;
+      if (Array.isArray(club.finance.history)) {
+        club.finance.history.push({
+          date: today,
+          type: "prize",
+          amount: prize,
+          note: `Prize money · finished ${rank}/${size}`,
+        });
+        club.finance.history.push({
+          date: today,
+          type: "tv",
+          amount: tv,
+          note: `TV revenue · finished ${rank}/${size}`,
+        });
+        if (club.finance.history.length > 50)
+          club.finance.history = club.finance.history.slice(-50);
+      }
+    });
+  }
+
+  // Force-sell hook for CPU clubs in deep red. Triggers when cash is
+  // negative and the projected annual cashflow can't claw out by the
+  // end of next season. The club sells its top earner (highest wage)
+  // into the free-agent pool to clear that wage from the books and
+  // claw back something approximating a transfer fee.
+  _handleBankruptCpuClubs(league) {
+    if (!Array.isArray(league)) return;
+    const freeAgents =
+      typeof GameStorage !== "undefined" ? GameStorage.loadFreeAgents() : [];
+    if (!Array.isArray(freeAgents)) return;
+    let touched = false;
+    for (const club of league) {
+      if (club.isUserClub) continue;
+      const fin = club.finance;
+      if (!fin) continue;
+      if (fin.cash >= 0) continue;
+      const annual = this._clubProjectedAnnualCashflow(club);
+      // Already on track to recover within a season → leave alone.
+      if (fin.cash + annual >= 0) continue;
+      const players = club.players || [];
+      if (players.length <= 12) continue; // skip if roster already minimal
+      // Top earner; tiebreak by overall (higher OVR sells first).
+      let victim = null;
+      for (const p of players) {
+        const w = p.contract?.wage ?? Team.estimateWage(p, club.budget || 60);
+        const score = w * 100 + (p.overall || 0);
+        if (!victim || score > victim._score) victim = { ...p, _score: score };
+      }
+      if (!victim) continue;
+      // Pull the canonical reference (not the cloned _score copy).
+      const idx = players.findIndex((p) => p.id === victim.id);
+      if (idx < 0) continue;
+      const [sold] = players.splice(idx, 1);
+      // Fire-sale fee: ~½ year of their wage capitalised. Cleans up
+      // contract on the way out.
+      const fee = Math.round(
+        (sold.contract?.wage ?? Team.estimateWage(sold, club.budget || 60)) *
+          26,
+      );
+      delete sold.contract;
+      freeAgents.push(sold);
+      fin.cash += fee;
+      fin.totals.sales = (fin.totals.sales || 0) + fee;
+      touched = true;
+    }
+    if (touched && typeof GameStorage !== "undefined") {
+      GameStorage.saveFreeAgents(freeAgents);
+    }
+  }
+
+  // ─── Inter-club transfer market (Phase 3a) ───────────────────
+  // Player transfer fee estimate. CM 03/04's value model is a
+  // power curve on CA + position-aware bumps + age + contract
+  // remaining. We approximate with:
+  //   base   = ((OVR-40)/50)^3.5 × £30M
+  //   age    = ×1.3 (<24), ×1.0 (24-29), ×0.6 (30-32), ×0.3 (33+)
+  //   PA     = ×(1 + max(0, gap-10) × 0.03)  ; high-PA youngsters worth more
+  //   ctr    = ×0.5 (<1y left), ×0.8 (<2y left), ×1.0 (otherwise)
+  // Floor £100k so even reserves carry a token fee.
+  _estimatePlayerValue(player) {
+    if (!player) return 100_000;
+    const ovr = Math.round(player.overall || 60);
+    const norm = Math.max(0, (ovr - 40) / 50);
+    let base = Math.pow(norm, 3.5) * 30_000_000;
+    const age = player.age || 25;
+    let ageMult = 1.0;
+    if (age < 24) ageMult = 1.3;
+    else if (age <= 29) ageMult = 1.0;
+    else if (age <= 32) ageMult = 0.6;
+    else ageMult = 0.3;
+    const pa = Math.round(player.potential || ovr);
+    const gap = Math.max(0, pa - ovr);
+    const paMult = 1 + Math.max(0, gap - 10) * 0.03;
+    const yearsLeft = player.contract?.lengthYears || 3;
+    let ctrMult = 1.0;
+    if (yearsLeft < 1) ctrMult = 0.5;
+    else if (yearsLeft < 2) ctrMult = 0.8;
+    const value = Math.round(base * ageMult * paMult * ctrMult);
+    return Math.max(100_000, value);
+  }
+
+  // Does the selling club accept this bid? Compared against the
+  // player's estimated value, with a depth-driven asking-price
+  // multiplier — clubs over-stocked at the player's position
+  // sell cheaper, thin squads hold out for more. Age tilt: older
+  // players are easier to offload (selling club happy to clear
+  // wages off the books).
+  _sellerAcceptsBid(seller, player, fee) {
+    const value = this._estimatePlayerValue(player);
+    const sameDepth = (seller?.players || []).filter(
+      (p) => p.position === player.position,
+    ).length;
+    let askMult = sameDepth >= 4 ? 1.0 : sameDepth >= 3 ? 1.2 : 1.5;
+    if ((player.age || 0) >= 30) askMult *= 0.8;
+    // Random softener so the same fee doesn't always succeed/fail.
+    askMult *= 0.95 + Math.random() * 0.1;
+    return fee >= Math.round(value * askMult);
+  }
+
+  // Run K random bid attempts between CPU clubs. Each attempt picks
+  // a random buyer + a random seller + a random target player, then
+  // walks the full chain: cpuConsidersFreeAgent (positional need
+  // and quality band) → affordability gate → personal terms (rep
+  // gap + wage satisfaction) → seller's fee gate. If every step
+  // succeeds, the transfer executes and a bulletin is queued.
+  _simulateInterClubTransfers(league) {
+    if (!Array.isArray(league)) return;
+    const cpuClubs = league.filter((c) => !c.isUserClub);
+    if (cpuClubs.length < 2) return;
+    const bulletins = [];
+
+    // ~5 attempts per match-day cycle. Most won't go through (the
+    // valuation/gate stack is intentionally strict), so a small
+    // number of completions per week is realistic.
+    const NUM_ATTEMPTS = 5;
+    for (let i = 0; i < NUM_ATTEMPTS; i++) {
+      const buyer = cpuClubs[Math.floor(Math.random() * cpuClubs.length)];
+      const sellers = cpuClubs.filter((c) => c !== buyer);
+      if (!sellers.length) continue;
+      const seller = sellers[Math.floor(Math.random() * sellers.length)];
+      const sellerSquad = seller.players || [];
+      if (sellerSquad.length <= 14) continue; // don't strip thin rosters
+      const target =
+        sellerSquad[Math.floor(Math.random() * sellerSquad.length)];
+      if (!target) continue;
+
+      // Buyer must have positional need + quality fit.
+      if (!Team.cpuConsidersFreeAgent(target, buyer)) continue;
+
+      // Build candidate offer — fee from valuation, fresh contract
+      // tracking buyer's wage scale.
+      const fee = this._estimatePlayerValue(target);
+      const wage = Team.estimateWage(target, buyer.budget || 60);
+      const terms = {
+        wage,
+        lengthYears: target.age >= 30 ? 2 : 3,
+        signOnFee: Math.round(fee * 0.08),
+        yearlyRise: 5,
+      };
+
+      // Affordability — buyer must fund the WHOLE deal (fee +
+      // sign-on + lifetime wages). Phase 1's gate handles the
+      // sign-on + wage piece; layer the fee in here.
+      const gatedTerms = {
+        ...terms,
+        signOnFee: terms.signOnFee + fee,
+      };
+      if (!this._clubCanAffordOffer(buyer, gatedTerms).ok) continue;
+
+      // Player accepts personal terms (rep gap + wage satisfaction).
+      const demanded = this._playerDemandedWage(target, buyer.budget || 60);
+      const evalRes = this._evaluateContractOffer(
+        target,
+        terms,
+        demanded,
+        buyer,
+      );
+      if (evalRes.outcome !== "accepted") continue;
+
+      // Selling club's last word — accept this fee?
+      if (!this._sellerAcceptsBid(seller, target, fee)) continue;
+
+      // Execute the transfer + bank money on both sides.
+      if (this._executeInterClubTransfer(buyer, seller, target, fee, terms)) {
+        bulletins.push(this._buildInterClubTransferBulletin(target, buyer, seller, fee, terms));
+      }
+    }
+
+    // Push up to 3 newsworthy bulletins; cap to keep the news feed
+    // readable when several stars move in one tick.
+    if (bulletins.length) {
+      if (!this.eventQueue) this.eventQueue = [];
+      bulletins
+        .sort((a, b) => (b._newsRank || 0) - (a._newsRank || 0))
+        .slice(0, 3)
+        .forEach((b) =>
+          this.eventQueue.push({ type: "social", event: b }),
+        );
+    }
+  }
+
+  // Move the player + bank the fee on both sides. Buyer pays fee +
+  // sign-on, seller receives fee. Contract is renewed for the new
+  // club. Returns true on success.
+  _executeInterClubTransfer(buyer, seller, player, fee, terms) {
+    const sellerPlayers = seller.players || [];
+    const idx = sellerPlayers.findIndex((p) => p.id === player.id);
+    if (idx < 0) return false;
+    sellerPlayers.splice(idx, 1);
+    const today =
+      GameStorage.loadCurrentDate?.() || new Date().toISOString().slice(0, 10);
+    player.contract = {
+      wage: terms.wage,
+      lengthYears: terms.lengthYears,
+      signOnFee: terms.signOnFee,
+      yearlyRise: terms.yearlyRise,
+      signedDate: today,
+    };
+    // Take a free shirt number (lowest unused 1-30, else 30+).
+    const taken = new Set(
+      (buyer.players || []).map((p) => p.number).filter((n) => n != null),
+    );
+    let num = 1;
+    while (taken.has(num) && num < 99) num++;
+    player.number = num;
+    (buyer.players = buyer.players || []).push(player);
+
+    if (buyer.finance) {
+      buyer.finance.cash -= fee + (terms.signOnFee || 0);
+      buyer.finance.totals.purchases =
+        (buyer.finance.totals.purchases || 0) + fee + (terms.signOnFee || 0);
+    }
+    if (seller.finance) {
+      seller.finance.cash += fee;
+      seller.finance.totals.sales = (seller.finance.totals.sales || 0) + fee;
+    }
+    return true;
+  }
+
+  // Bulletin for an inter-club transfer. Different shape from the
+  // free-agent variant — surfaces fee + selling club + receiving
+  // club so the news reads like a real transfer story.
+  _buildInterClubTransferBulletin(player, buyer, seller, fee, terms) {
+    const flag = player.flag ? player.flag + " " : "";
+    const ovr = Math.round(player.overall || 0);
+    const isStar = ovr >= 78;
+    const newsworthy =
+      isStar || (buyer.reputation || 3) >= 4 || (seller.reputation || 3) >= 4;
+    const feeStr = this._fmtMoney(fee);
+    const tag = isStar
+      ? "Marquee deal"
+      : (buyer.reputation || 3) >= 4
+        ? "Top-flight move"
+        : "League transfer";
+    return {
+      id: "icxfer_" + player.id + "_" + Date.now(),
+      category: "media",
+      icon: isStar ? "⭐" : "🔁",
+      scope: "info",
+      eventType: "transferRumor",
+      player: null,
+      _newsRank: (isStar ? 100 : 0) + (newsworthy ? 30 : 0) + Math.max(0, ovr - 60),
+      headline: `${flag}${player.name} (OVR ${ovr}) ${seller.clubName} → ${buyer.clubName} · £${feeStr}`,
+      body:
+        `<b>${tag}.</b> ${buyer.clubName} have completed the signing of ` +
+        `${player.name} from ${seller.clubName} for <b>£${feeStr}</b> on a ` +
+        `<b>${terms.lengthYears}-year</b> deal worth ` +
+        `<b>£${(terms.wage || 0).toLocaleString()}/wk</b>.`,
+    };
   }
 
   // Decrement injury (by days elapsed) and suspension (by 1
@@ -9879,6 +11449,11 @@ class FootballSimulator {
     const league = GameStorage.loadLeague();
     if (!Array.isArray(freeAgents) || !freeAgents.length) return;
     if (!Array.isArray(league) || !league.length) return;
+    // Ensure every club has live finance before the CPU bidding
+    // checks affordability — older saves only had user-club finance,
+    // so without this every CPU bid would fall back to the static
+    // `budget × 1M` proxy and ignore CPU cashflow.
+    this._initialiseClubFinance(league);
 
     const cpuClubs = league.filter((c) => !c.isUserClub);
     const pending = GameStorage.loadPendingOffers();
@@ -9899,7 +11474,17 @@ class FootballSimulator {
       for (const club of cpuClubs) {
         if (!Team.cpuConsidersFreeAgent(player, club)) continue;
         const terms = Team.cpuOfferTermsForFreeAgent(player, club);
-        const res = this._evaluateContractOffer(player, terms, demanded);
+        // Phase 1: gate CPU bids by affordability so a CPU club can't
+        // sign a player it can't pay for. _evaluateContractOffer also
+        // applies the reputation-gap refusal (gap ≥ 2 → flat reject),
+        // so stars naturally turn down small clubs.
+        if (!this._clubCanAffordOffer(club, terms).ok) continue;
+        const res = this._evaluateContractOffer(
+          player,
+          terms,
+          demanded,
+          club,
+        );
         if (res.outcome === "accepted") {
           // Satisfaction: effective weekly wage vs. demanded.
           const signOnPerWk =
@@ -10163,16 +11748,23 @@ class FootballSimulator {
     } catch (e) {}
 
     // Outcome-specific action button:
-    //   accepted  → Sign Player (commits player to user squad)
-    //   counter   → Submit revised offer (pre-filled with counter wage)
-    //   rejected  → Try another offer (form reset)
+    //   accepted        → Sign Player (commits player to user squad)
+    //   counter         → Submit revised offer (free-agent path)
+    //   fee-counter     → Submit revised bid (inter-club: pre-fill fee)
+    //   player-counter  → Submit revised bid (inter-club: pre-fill wage)
+    //   player-rejected → Try another bid
+    //   rejected        → Try another offer
+    const isCounter =
+      offer.outcome === "counter" ||
+      offer.outcome === "fee-counter" ||
+      offer.outcome === "player-counter";
     const actionsBlock =
       offer.outcome === "accepted"
         ? `<div class="ch-contract-actions">
                           <button id="coSignBtn"   class="ch-cta-btn">✓ Sign Player</button>
                           <button id="coWalkBtn"   class="ch-cta-btn ch-cta-secondary">Walk away</button>
                        </div>`
-        : offer.outcome === "counter"
+        : isCounter
           ? `<div class="ch-contract-actions">
                           <button id="coResetBtn"  class="ch-cta-btn">Submit revised offer</button>
                           <button id="coWalkBtn"   class="ch-cta-btn ch-cta-secondary">Walk away</button>
@@ -10224,13 +11816,26 @@ class FootballSimulator {
     const reset = document.getElementById("coResetBtn");
     if (reset) {
       reset.addEventListener("click", () => {
-        // Pass the counterWage forward so the revised-offer
-        // form opens pre-loaded with the player's stated
-        // demand instead of resetting to the original.
-        const opts =
-          offer.outcome === "counter" && offer.counterWage
-            ? { startingWage: offer.counterWage }
-            : null;
+        // Pass the counterWage / counterFee forward so the revised
+        // form opens pre-loaded with the right starting points. For
+        // inter-club bids we also need to re-thread the selling
+        // club so the form re-opens in bid mode.
+        const opts = {};
+        if (offer.counterWage) opts.startingWage = offer.counterWage;
+        if (offer.counterFee) opts.startingFee = offer.counterFee;
+        if (offer.bidType === "inter-club") {
+          // Resolve the selling club from the league by name. If
+          // it's gone (rare — relegation, etc.), fall back to a
+          // plain re-render which will hit the unavailable guard.
+          const league =
+            typeof GameStorage !== "undefined"
+              ? GameStorage.loadLeague() || []
+              : [];
+          const sellingClub = league.find(
+            (c) => c.clubName === offer.sellingClubName,
+          );
+          if (sellingClub) opts.sellingClub = sellingClub;
+        }
         this._clearPendingOffer(player.id);
         this._renderContractOfferView(player, opts);
       });
@@ -10259,6 +11864,12 @@ class FootballSimulator {
   // new player is visible.
   _signAcceptedOffer(player, offer) {
     if (typeof GameStorage === "undefined" || !this.playerTeam) return;
+    // Inter-club bids take a different commit path — the player
+    // is on a rival roster, not the free-agent pool, and a fee
+    // changes hands. Dispatch before the free-agent guard.
+    if (offer.bidType === "inter-club") {
+      return this._signInterClubOffer(player, offer);
+    }
     // Defence against double-clicks / double signings.
     if (this._signingInProgress) return;
     this._signingInProgress = true;
@@ -10348,6 +11959,133 @@ class FootballSimulator {
           (offer.terms.signOnFee
             ? `, sign-on £${offer.terms.signOnFee.toLocaleString()}.`
             : "."),
+        scope: "player",
+        player: { id: signed.id, name: signed.name },
+      });
+
+      // Land on Squad so the user sees the new addition.
+      this._navigateTo("👥 Squad", () => {
+        this._setClubhouseView("squad");
+        this._renderClubhouseSquad();
+      });
+    } finally {
+      this._signingInProgress = false;
+    }
+  }
+
+  // Finalise an accepted inter-club bid: move the player from the
+  // selling club's roster to the user squad, debit the fee +
+  // sign-on from user cash, credit the fee to the selling club,
+  // log a transfer bulletin. Mirrors _signFreeAgentToClub's
+  // shape but persists across two club records.
+  _signInterClubOffer(player, offer) {
+    if (typeof GameStorage === "undefined" || !this.playerTeam) return;
+    if (this._signingInProgress) return;
+    this._signingInProgress = true;
+    try {
+      const league = GameStorage.loadLeague() || [];
+      const sellingClub = league.find(
+        (c) => c.clubName === offer.sellingClubName,
+      );
+      if (!sellingClub) {
+        alert(`Selling club ${offer.sellingClubName} not found.`);
+        this._clearPendingOffer(player.id);
+        this._navBack();
+        return;
+      }
+      const sellerPlayers = sellingClub.players || [];
+      const idx = sellerPlayers.findIndex((p) => p.id === player.id);
+      if (idx < 0) {
+        // CPU activity may have already moved the player elsewhere
+        // (inter-club sim from Phase 3a, or selling club's bankruptcy
+        // fire-sale). Bail gracefully.
+        alert(`${player.name} is no longer at ${sellingClub.clubName}.`);
+        this._clearPendingOffer(player.id);
+        this._navBack();
+        return;
+      }
+      const sourcePlayer = sellerPlayers[idx];
+      const today =
+        GameStorage.loadCurrentDate() || new Date().toISOString().slice(0, 10);
+
+      // Take a free shirt number on the user squad.
+      const taken = new Set(
+        (this.playerTeam.players || [])
+          .map((p) => p.number)
+          .filter((n) => n != null),
+      );
+      let num = 1;
+      while (taken.has(num) && num < 99) num++;
+
+      const signed = {
+        ...sourcePlayer,
+        number: num,
+        contract: {
+          wage: offer.terms.wage,
+          lengthYears: offer.terms.lengthYears,
+          signOnFee: offer.terms.signOnFee,
+          yearlyRise: offer.terms.yearlyRise,
+          signedDate: today,
+        },
+        // Fresh per-club appearance counters (player's career
+        // totals carry through naturally via shared references).
+        appearances: 0,
+        goals: 0,
+        assists: 0,
+      };
+
+      // Move player.
+      sellerPlayers.splice(idx, 1);
+      this.playerTeam.players.push(signed);
+      if (Array.isArray(this.playerTeam.bench)) {
+        this.playerTeam.bench.push(signed);
+      }
+
+      const userClub = league.find((c) => c.isUserClub);
+      if (userClub) userClub.players = this.playerTeam.players;
+
+      // Money swap — buyer pays fee + sign-on, seller receives fee.
+      const fee = offer.fee || 0;
+      const signOn = offer.terms.signOnFee || 0;
+      if (userClub?.finance) {
+        userClub.finance.cash -= fee + signOn;
+        userClub.finance.totals.purchases =
+          (userClub.finance.totals.purchases || 0) + fee;
+        userClub.finance.totals.operations =
+          (userClub.finance.totals.operations || 0) + signOn;
+        userClub.finance.history.push({
+          date: today,
+          type: "transfer-in",
+          amount: -(fee + signOn),
+          note: `${signed.name} from ${sellingClub.clubName} · fee £${this._fmtMoney(fee)}`,
+        });
+        if (userClub.finance.history.length > 50) {
+          userClub.finance.history = userClub.finance.history.slice(-50);
+        }
+      }
+      if (sellingClub.finance) {
+        sellingClub.finance.cash += fee;
+        sellingClub.finance.totals.sales =
+          (sellingClub.finance.totals.sales || 0) + fee;
+      }
+
+      // Persist both rosters + finances.
+      GameStorage.saveLeague(league);
+      try {
+        GameStorage.savePlayerTeam(this.playerTeam.serialize());
+      } catch (e) {}
+
+      // Clear pending offer + log bulletin.
+      this._clearPendingOffer(player.id);
+      this._appendBulletinHistory({
+        id: `xfer-in:${signed.id}:${today}`,
+        category: "transfer",
+        icon: "✍️",
+        headline: `Signed ${signed.name} from ${sellingClub.clubName}`,
+        body:
+          `${signed.name} joins from ${sellingClub.clubName} for ` +
+          `<b>£${this._fmtMoney(fee)}</b> on £${offer.terms.wage.toLocaleString()}/wk for ` +
+          `${offer.terms.lengthYears} year${offer.terms.lengthYears === 1 ? "" : "s"}.`,
         scope: "player",
         player: { id: signed.id, name: signed.name },
       });
@@ -11328,6 +13066,254 @@ class FootballSimulator {
   // Clicking a row slides an overlayed detail panel over the list.
   // When viewing another club, render the squad as one flat group
   // (visiting clubs have no onField / bench grouping in storage).
+  // ─── Youth Academy view ─────────────────────────────────────
+  // Dedicated landing for the user's youth squad. Three panels:
+  //   - Roster (sortable by OVR / potential / age)
+  //   - Last 3 youth fixture results (read from finance.history-
+  //     adjacent bulletin records on the user club's matches via
+  //     fixtures store; falls back to "no fixtures yet" otherwise)
+  //   - Last intake summary
+  // Each roster row has an inline "Promote" button so the user
+  // doesn't have to dig into the squad-detail overlay.
+  _renderClubhouseYouth() {
+    const body = document.getElementById("chYouthBody");
+    if (!body || !this.playerTeam) return;
+    this.playerTeam.youthPlayers = this.playerTeam.youthPlayers || [];
+    const yp = this.playerTeam.youthPlayers.slice();
+    // Default sort: OVR desc, tie-break by potential desc.
+    yp.sort((a, b) => {
+      const o = (b.overall || 0) - (a.overall || 0);
+      if (o) return o;
+      return (b.potential || 0) - (a.potential || 0);
+    });
+
+    const avgOvr = yp.length
+      ? Math.round(yp.reduce((s, p) => s + (p.overall || 0), 0) / yp.length)
+      : 0;
+    const avgPot = yp.length
+      ? Math.round(yp.reduce((s, p) => s + (p.potential || 0), 0) / yp.length)
+      : 0;
+
+    // Recent youth fixture results — pull from the fixtures store
+    // and surface the user club's last 3 youth match outcomes.
+    const userClubName = this.playerTeam.clubName;
+    const fixtures =
+      typeof GameStorage !== "undefined" ? GameStorage.loadFixtures() || [] : [];
+    const recentYouth = [];
+    for (let i = fixtures.length - 1; i >= 0 && recentYouth.length < 3; i--) {
+      const r = fixtures[i];
+      for (const m of r.matches || []) {
+        if (!m.youthResult) continue;
+        if (m.home !== userClubName && m.away !== userClubName) continue;
+        const isHome = m.home === userClubName;
+        const us = isHome ? m.youthResult.homeScore : m.youthResult.awayScore;
+        const them = isHome ? m.youthResult.awayScore : m.youthResult.homeScore;
+        const opp = isHome ? m.away : m.home;
+        const verdict = us > them ? "W" : us < them ? "L" : "D";
+        recentYouth.push({
+          date: m.youthResult.date,
+          opp,
+          us,
+          them,
+          verdict,
+          isHome,
+        });
+        if (recentYouth.length >= 3) break;
+      }
+    }
+
+    const rosterRows = yp
+      .map((p) => {
+        const ovr = Math.round(p.overall || 0);
+        const pot = Math.round(p.potential || 0);
+        const gap = Math.max(0, pot - ovr);
+        return `
+          <div class="cy-row" data-player-id="${p.id}">
+            <span class="cy-pos">${p.position || "?"}</span>
+            <span class="cy-name">${p.flag || ""} ${p.name}</span>
+            <span class="cy-age">${p.age || "—"}</span>
+            <span class="cy-ovr">${ovr}</span>
+            <span class="cy-pot">${pot}<span style="opacity:0.6;font-size:10px;"> ${gap ? "(+" + gap + ")" : ""}</span></span>
+            <button class="cy-promote" data-player-id="${p.id}">Promote</button>
+          </div>`;
+      })
+      .join("");
+
+    const resultsBlock = recentYouth.length
+      ? recentYouth
+          .map(
+            (r) =>
+              `<div class="cy-result cy-result-${r.verdict.toLowerCase()}">
+                <span class="cy-result-verdict">${r.verdict}</span>
+                <span class="cy-result-score">${r.us} - ${r.them}</span>
+                <span class="cy-result-opp">${r.isHome ? "vs" : "@"} ${r.opp}</span>
+                <span class="cy-result-date">${r.date || ""}</span>
+              </div>`,
+          )
+          .join("")
+      : `<div class="tm-hist-empty" style="padding:12px;">No youth fixtures played yet — play through a league round.</div>`;
+
+    body.innerHTML = `
+      <style>
+        .cy-stats { display:flex; gap:16px; padding: 12px; background: rgba(0,0,0,0.25); border-bottom: 1px solid rgba(255,215,0,0.3); }
+        .cy-stat { color: #FFD700; }
+        .cy-stat b { color: white; }
+        .cy-section-head { background: rgba(255,215,0,0.15); padding: 6px 12px; font-size: 11px; font-weight: bold; color: #FFD700; letter-spacing: 1px; text-transform: uppercase; }
+        .cy-row { display: grid; grid-template-columns: 40px 1fr 36px 36px 56px 80px; gap: 8px; align-items: center; padding: 6px 12px; border-bottom: 1px solid rgba(255,255,255,0.05); }
+        .cy-row:hover { background: rgba(255,255,255,0.04); }
+        .cy-pos { color:#FFD700; font-weight:bold; font-size:11px; }
+        .cy-name { font-size:13px; cursor:pointer; }
+        .cy-name:hover { text-decoration: underline; }
+        .cy-age, .cy-ovr, .cy-pot { font-size:12px; text-align:center; }
+        .cy-promote { padding: 4px 8px; font-size: 10px; font-weight: bold; background: #2A8B2A; color: white; border: none; border-radius: 4px; cursor: pointer; }
+        .cy-promote:hover { background: #3DAB3D; }
+        .cy-row-head { font-weight: bold; color: #FFD700; font-size: 10px; text-transform: uppercase; letter-spacing: 1px; }
+        .cy-row-head .cy-promote { visibility: hidden; }
+        .cy-result { display:grid; grid-template-columns: 28px 60px 1fr 90px; gap:8px; align-items:center; padding: 6px 12px; border-bottom:1px solid rgba(255,255,255,0.05); }
+        .cy-result-verdict { width: 22px; height:22px; border-radius:50%; text-align:center; font-weight:bold; font-size:11px; line-height:22px; }
+        .cy-result-w .cy-result-verdict { background:#2A8B2A; color:white; }
+        .cy-result-l .cy-result-verdict { background:#9B2222; color:white; }
+        .cy-result-d .cy-result-verdict { background:#888; color:white; }
+        .cy-result-score { font-weight:bold; }
+        .cy-result-date { font-size:10px; color:#FFD700; text-align:right; }
+      </style>
+      <div class="cy-stats">
+        <span class="cy-stat">Players <b>${yp.length}</b></span>
+        <span class="cy-stat">Avg OVR <b>${avgOvr}</b></span>
+        <span class="cy-stat">Avg Potential <b>${avgPot}</b></span>
+      </div>
+      <div class="cy-section-head">Roster (sorted by OVR)</div>
+      <div class="cy-row cy-row-head">
+        <span class="cy-pos">POS</span>
+        <span>Name</span>
+        <span class="cy-age">Age</span>
+        <span class="cy-ovr">OVR</span>
+        <span class="cy-pot">PA</span>
+        <button class="cy-promote"></button>
+      </div>
+      ${rosterRows || `<div class="tm-hist-empty" style="padding:12px;">Academy empty — wait for season-end intake.</div>`}
+      <div class="cy-section-head">Recent youth fixtures</div>
+      ${resultsBlock}
+    `;
+
+    // Wire promote buttons.
+    body.querySelectorAll(".cy-promote").forEach((btn) => {
+      const pid = parseInt(btn.dataset.playerId, 10);
+      if (!pid) return;
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (this._promoteFromYouth(pid)) this._renderClubhouseYouth();
+      });
+    });
+    // Click name → open player detail overlay (reuses Squad's detail).
+    body.querySelectorAll(".cy-name").forEach((el) => {
+      const row = el.closest(".cy-row");
+      if (!row) return;
+      const pid = parseInt(row.dataset.playerId, 10);
+      const p = (this.playerTeam.youthPlayers || []).find((x) => x.id === pid);
+      if (!p) return;
+      el.addEventListener("click", () => this._showSquadDetail(p));
+    });
+  }
+
+  // ─── Training view ──────────────────────────────────────────
+  // Per-player Focus + Intensity controls that bias the season-end
+  // progression model.
+  //   Focus     — general | physical | technical | mental
+  //   Intensity — light | standard | heavy
+  // Stored on `player.training = { focus, intensity }` and consumed
+  // by Team.applySeasonProgression when computing per-attribute
+  // deltas (see growth code on Team). Heavy intensity speeds growth
+  // but adds a small fatigue/injury risk; light slows but is safer.
+  _renderClubhouseTraining() {
+    const body = document.getElementById("chTrainingBody");
+    if (!body || !this.playerTeam) return;
+    const players = (this.playerTeam.players || []).slice();
+    players.sort((a, b) => (b.overall || 0) - (a.overall || 0));
+
+    const FOCUS = ["general", "physical", "technical", "mental"];
+    const INTENSITY = ["light", "standard", "heavy"];
+
+    const rows = players
+      .map((p) => {
+        const t = p.training || { focus: "general", intensity: "standard" };
+        const focusOpts = FOCUS.map(
+          (f) =>
+            `<option value="${f}"${t.focus === f ? " selected" : ""}>${f}</option>`,
+        ).join("");
+        const intensityOpts = INTENSITY.map(
+          (i) =>
+            `<option value="${i}"${t.intensity === i ? " selected" : ""}>${i}</option>`,
+        ).join("");
+        const ovr = Math.round(p.overall || 0);
+        return `
+          <div class="ch-training-row" data-player-id="${p.id}">
+            <span class="ch-training-num">${p.number != null ? p.number : "·"}</span>
+            <span class="ch-training-name"><span class="csc-flag">${p.flag || ""}</span>${p.name}</span>
+            <span class="ch-training-pos">${p.position || "?"}</span>
+            <span class="ch-training-age">${p.age || "—"}</span>
+            <span class="ch-training-ovr">${ovr}</span>
+            <select class="ch-training-select ch-training-focus" data-field="focus" data-player-id="${p.id}" title="Training focus">${focusOpts}</select>
+            <select class="ch-training-select ch-training-intensity" data-field="intensity" data-player-id="${p.id}" title="Training intensity">${intensityOpts}</select>
+          </div>`;
+      })
+      .join("");
+
+    body.innerHTML = `
+      <div class="ch-training-shell">
+      <div class="ch-training-toolbar">
+        <span class="ch-training-toolbar-label">Squad default</span>
+        <select class="ch-training-select" id="chTrainingDefaultFocus" title="Default training focus">${FOCUS.map((f) => `<option value="${f}">${f}</option>`).join("")}</select>
+        <select class="ch-training-select" id="chTrainingDefaultIntensity" title="Default training intensity">${INTENSITY.map((i) => `<option value="${i}"${i === "standard" ? " selected" : ""}>${i}</option>`).join("")}</select>
+        <button class="ch-training-apply" id="chTrainingApplyAll" type="button">Apply to all</button>
+      </div>
+      <div class="ch-search-section">Per-player schedules</div>
+      <div class="ch-training-list">
+      <div class="ch-training-row ch-training-head">
+        <span>#</span>
+        <span class="ch-training-name-head">Name</span>
+        <span>Pos</span>
+        <span>Age</span>
+        <span>OVR</span>
+        <span>Focus</span>
+        <span>Intensity</span>
+      </div>
+      ${rows || `<div class="tm-hist-empty" style="padding:12px;">No senior players yet.</div>`}
+      </div>
+      </div>
+    `;
+
+    // Wire dropdowns → mutate `player.training` + persist.
+    body.querySelectorAll(".ch-training-focus, .ch-training-intensity").forEach((sel) => {
+      const pid = parseInt(sel.dataset.playerId, 10);
+      const field = sel.dataset.field;
+      sel.addEventListener("change", () => {
+        const p = (this.playerTeam.players || []).find((x) => x.id === pid);
+        if (!p) return;
+        p.training = p.training || { focus: "general", intensity: "standard" };
+        p.training[field] = sel.value;
+        try {
+          GameStorage.savePlayerTeam?.(this.playerTeam.serialize());
+        } catch (e) {}
+      });
+    });
+    // "Apply to all" — bulk-set both fields on every senior player.
+    const applyBtn = document.getElementById("chTrainingApplyAll");
+    if (applyBtn) {
+      applyBtn.addEventListener("click", () => {
+        const focus = document.getElementById("chTrainingDefaultFocus").value;
+        const intensity = document.getElementById("chTrainingDefaultIntensity").value;
+        (this.playerTeam.players || []).forEach((p) => {
+          p.training = { focus, intensity };
+        });
+        try {
+          GameStorage.savePlayerTeam?.(this.playerTeam.serialize());
+        } catch (e) {}
+        this._renderClubhouseTraining();
+      });
+    }
+  }
+
   _renderClubhouseSquad() {
     const listEl = document.getElementById("chSquadList");
     const team = this._currentClubhouseClub();
@@ -11621,15 +13607,27 @@ class FootballSimulator {
         ? `<div class="ch-squad-section-head">${label} (${group.length})</div>${group.map(rowHtml).join("")}`
         : "";
 
+    // Youth squad — own-team only. Sort by OVR desc so the next
+    // candidates for promotion land at the top.
+    const youth =
+      isOwnTeam && Array.isArray(team.youthPlayers)
+        ? team.youthPlayers
+            .slice()
+            .sort((a, b) => (b.overall || 0) - (a.overall || 0))
+        : [];
+
     listEl.innerHTML = isOwnTeam
-      ? headerHtml + section("Starting 11", xi) + section("Reserve", reserve)
+      ? headerHtml +
+        section("Starting 11", xi) +
+        section("Reserve", reserve) +
+        section("Youth Squad", youth)
       : headerHtml + section("Squads", allSquad);
 
     // Persist the displayed ordering so the detail panel's Prev /
     // Next buttons walk through players in the same visual order
-    // (Starting 11 first, then Reserve; or all squad for visits).
+    // (Starting 11 → Reserve → Youth; or all squad for visits).
     this._squadOrder = isOwnTeam
-      ? [...xi, ...reserve].map((p) => p.id)
+      ? [...xi, ...reserve, ...youth].map((p) => p.id)
       : allSquad.map((p) => p.id);
 
     listEl.querySelectorAll(".ch-squad-row").forEach((row) => {
@@ -11637,10 +13635,13 @@ class FootballSimulator {
         // Use the team that's currently being viewed — visiting
         // a rival club means `this.playerTeam` is still the
         // user's own squad, NOT the squad in the list. Look up
-        // by id against the rendered team.
+        // by id against the rendered team across both senior +
+        // youth pools so Youth rows resolve too.
         const pid = parseInt(row.dataset.playerId, 10);
         const club = this._currentClubhouseClub?.() || this.playerTeam;
-        const p = (club?.players || []).find((x) => x.id === pid);
+        const p =
+          (club?.players || []).find((x) => x.id === pid) ||
+          (club?.youthPlayers || []).find((x) => x.id === pid);
         if (!p) return;
         this._showSquadDetail(p);
       });
@@ -11771,6 +13772,69 @@ class FootballSimulator {
     // detail views. Skipped during Tactic/Match by the helpers.
     this._wireNationLinks(inner);
     this._wireClubLinks(inner);
+
+    // Action bar — branches by viewer context:
+    //   own-team senior  → Demote to Youth
+    //   own-team youth   → Promote to First Team
+    //   rival-club senior → Make Bid (Phase 3b — inter-club transfer)
+    const club = this._currentClubhouseClub?.() || this.playerTeam;
+    if (!club) return;
+    const isOwnTeam = club === this.playerTeam;
+    const inSenior = (club.players || []).some((p) => p.id === player.id);
+    const inYouth = (club.youthPlayers || []).some(
+      (p) => p.id === player.id,
+    );
+    if (!inSenior && !inYouth) return;
+    const actionBar = document.createElement("div");
+    actionBar.style.cssText =
+      "margin-top: 12px; padding: 10px; background: rgba(0,0,0,0.25); border-top: 1px solid rgba(255,215,0,0.3); display: flex; gap: 8px;";
+    if (isOwnTeam && inYouth) {
+      const btn = document.createElement("button");
+      btn.textContent = "⬆ Promote to First Team";
+      btn.style.cssText =
+        "flex:1; padding: 8px; font-size: 12px; font-weight: bold; background: #2A8B2A; color: white; border: none; border-radius: 4px; cursor: pointer;";
+      btn.addEventListener("click", () => {
+        if (this._promoteFromYouth(player.id)) {
+          this._renderClubhouseSquad();
+          this._showSquadDetail(player);
+        }
+      });
+      actionBar.appendChild(btn);
+    } else if (isOwnTeam && inSenior) {
+      const btn = document.createElement("button");
+      btn.textContent = "⬇ Demote to Youth";
+      btn.style.cssText =
+        "flex:1; padding: 8px; font-size: 12px; font-weight: bold; background: #6B4423; color: white; border: none; border-radius: 4px; cursor: pointer;";
+      btn.addEventListener("click", () => {
+        if (this._demoteToYouth(player.id)) {
+          // Re-pick XI in case the demoted player was a starter.
+          this.playerTeam.setupSquad(this.playerFormation);
+          try {
+            GameStorage.savePlayerTeam?.(this.playerTeam.serialize());
+          } catch (e) {}
+          this._renderClubhouseSquad();
+          this._hideSquadDetail();
+        }
+      });
+      actionBar.appendChild(btn);
+    } else if (!isOwnTeam && inSenior) {
+      // Rival club's senior player → Make Bid. Skip ghost-tier
+      // players (no attributes, just depth-fillers) so the bid
+      // form doesn't open on someone the engine can't really
+      // value.
+      if (player.isGhost) return;
+      const estValue = this._estimatePlayerValue(player);
+      const btn = document.createElement("button");
+      btn.innerHTML = `💷 Make Bid <span style="opacity:0.7;">(est. £${this._fmtMoney(estValue)})</span>`;
+      btn.style.cssText =
+        "flex:1; padding: 8px; font-size: 12px; font-weight: bold; background: #2C5AA0; color: white; border: none; border-radius: 4px; cursor: pointer;";
+      btn.addEventListener("click", () => {
+        this._hideSquadDetail();
+        this._openTransferBidView(player, club);
+      });
+      actionBar.appendChild(btn);
+    }
+    if (actionBar.childElementCount > 0) inner.appendChild(actionBar);
   }
 
   // ─── Navigation stack (back / forward) ─────────────────────────
@@ -13530,19 +15594,21 @@ class FootballSimulator {
       this._refreshMatchFlowPlayerInfo();
       this.matchFlow.start();
       console.log("MatchFlow started");
-      // A/B: each match randomly picks V1 or V2 so blind
-      // playthroughs can be compared. Direct assignment +
-      // _rescheduleIntervals bypasses setEngineVersion so the
-      // pick is NOT persisted to localStorage (every match
-      // gets a fresh roll). The DEBUG badge still lets a
-      // tester override the pick mid-match.
-      const abPick = Math.random() < 0.5 ? "V1" : "V2";
+      // Movement engine trial: each match randomly picks V1, V2,
+      // or V4 so blind playthroughs can compare legacy drift,
+      // CM-style drift, and phase-aware movement. Direct assignment
+      // + _rescheduleIntervals bypasses setEngineVersion so the
+      // pick is NOT persisted to localStorage (every match gets a
+      // fresh roll). The DEBUG badge still lets a tester override
+      // the pick mid-match, including V3.
+      const enginePool = ["V1", "V2", "V4"];
+      const abPick = enginePool[Math.floor(Math.random() * enginePool.length)];
       if (this.matchFlow && abPick !== this.matchFlow.engineVersion) {
         this.matchFlow.engineVersion = abPick;
         this.matchFlow._rescheduleIntervals?.();
       }
-      console.log(`Movement engine A/B: ${abPick}`);
-      // Show / wire the DEBUG-mode movement-engine A/B badge
+      console.log(`Movement engine trial: ${abPick}`);
+      // Show / wire the DEBUG-mode movement-engine badge
       // (top-right of the pitch). Idempotent.
       this._refreshEngineVersionBadge();
       // Capture starting-XI IDs at kick-off so the Performance
@@ -15197,6 +17263,19 @@ class FootballSimulator {
     this._nextTickDelay = 800; // quick — small tension only
   }
 
+  _dramaticPlayerPayload(team, player, extra = {}) {
+    const teamObj = team === "player" ? this.playerTeam : this.cpuTeam;
+    return {
+      name: player?.name,
+      minute: this.rules.getMatchMinute(this.timeRemaining),
+      team,
+      teamName: teamObj?.clubName || (team === "player" ? "Your team" : "CPU"),
+      teamColor: teamObj?.jerseyColor || "#777777",
+      player,
+      ...extra,
+    };
+  }
+
   cardEvent(team, specificPlayer = null) {
     const teamObj = team === "player" ? this.playerTeam : this.cpuTeam;
     if (teamObj.onField.length === 0) return;
@@ -15264,11 +17343,10 @@ class FootballSimulator {
       this.audio?.redCard();
       flashCardIcon("red");
       player.suspension = { matchesRemaining: 1, reason: "second yellow" };
-      this.dramatic?.play("redCard", {
-        name: player.name,
-        minute,
-        kind: "second",
-      });
+      this.dramatic?.play(
+        "redCard",
+        this._dramaticPlayerPayload(team, player, { kind: "second" }),
+      );
       this.addEvent(
         `🟡🔴 SECOND YELLOW (${minute}') — <b class="ev-name">${player.name}</b> is sent off!`,
         "card",
@@ -15299,11 +17377,10 @@ class FootballSimulator {
       this.audio?.redCard();
       flashCardIcon("red");
       player.suspension = { matchesRemaining: 2, reason: "red card" };
-      this.dramatic?.play("redCard", {
-        name: player.name,
-        minute,
-        kind: "red",
-      });
+      this.dramatic?.play(
+        "redCard",
+        this._dramaticPlayerPayload(team, player, { kind: "red" }),
+      );
       this.addEvent(
         `🔴 RED CARD (${minute}') — <b class="ev-name">${player.name}</b> is sent off!`,
         "card",
@@ -15492,7 +17569,10 @@ class FootballSimulator {
         playerIn: replacement.name,
         time: `${minute}'`,
       });
-      this.dramatic?.play("injury", { name: injuredPlayer.name, minute });
+      this.dramatic?.play(
+        "injury",
+        this._dramaticPlayerPayload(team, injuredPlayer),
+      );
       this._renderSubsStrip?.(); // instant chip update
       this.addEvent(
         `🚑 <b class="ev-name">${injuredPlayer.name}</b> (${roll.name}) stretchered off (${minute}')! <b class="ev-name">${replacement.name}</b> comes on`,
@@ -15526,8 +17606,22 @@ class FootballSimulator {
 
     const minute = this.rules.getMatchMinute(this.timeRemaining);
     const fouler = defTeamObj.getRandomPlayer(true);
+    // Penalty taker: prefer composed forward
+    const candidates = teamObj.onField.filter((p) =>
+      ["ST", "CF", "CAM", "LW", "RW"].includes(p.position),
+    );
+    const taker =
+      (candidates.length ? candidates : teamObj.onField)
+        .slice()
+        .sort((a, b) => (b.composure || 60) - (a.composure || 60))[0] ||
+      teamObj.getRandomPlayer(true);
+    const gk = defTeamObj.onField.find((p) => p.position === "GK");
+
     this.audio?.whistle(true);
     this.audio?.crowdCheer();
+    // Trigger the live pitch setup: ball on the spot, taker ready,
+    // keeper on the line, players waiting outside the area.
+    this._emitMatchEvent("penalty", { team, taker });
     this.dramatic?.play("penalty", {
       name: fouler.name,
       minute,
@@ -15536,6 +17630,7 @@ class FootballSimulator {
       gkColor: this._gkJerseyColor(defTeamObj.jerseyColor),
       attackTeam: teamObj.onField || [],
       defendTeam: defTeamObj.onField || [],
+      taker,
     });
     this.addEvent(
       `⚖️ PENALTY (${minute}')! <b class="ev-name">${fouler.name}</b> brings down the attacker in the box!`,
@@ -15547,17 +17642,6 @@ class FootballSimulator {
     // that so the tension lands cleanly.
     this._nextTickDelay = 2200;
 
-    // Penalty taker: prefer composed forward
-    const candidates = teamObj.onField.filter((p) =>
-      ["ST", "CF", "CAM", "LW", "RW"].includes(p.position),
-    );
-    const taker =
-      (candidates.length ? candidates : teamObj.onField)
-        .slice()
-        .sort((a, b) => (b.composure || 60) - (a.composure || 60))[0] ||
-      teamObj.getRandomPlayer(true);
-
-    const gk = defTeamObj.onField.find((p) => p.position === "GK");
     const finish =
       ((taker.finishing || 70) * 0.5 + (taker.composure || 70) * 0.5) / 100;
     const save = gk
@@ -15617,6 +17701,7 @@ class FootballSimulator {
         "chance",
         team,
       );
+      this._emitMatchEvent("miss", { team });
     }
   }
 
@@ -17020,7 +19105,7 @@ class FootballSimulator {
   // Toggle the unified DEBUG mode (localStorage `fsim_debug`).
   // Triggered by triple-clicking the match clock, mirroring the
   // triple-tap on the city name in the top bar. Single source of
-  // truth via _isDebug() so the engine A/B badge, dotted area
+  // truth via _isDebug() so the engine-version badge, dotted area
   // overlays, debug toasts, on-pitch zone-strength grid, etc.
   // all stay in sync.
   _toggleDebugMode() {
@@ -17034,7 +19119,7 @@ class FootballSimulator {
   }
 
   // Re-render every DEBUG-gated visual: zone-strength grid, timer
-  // "debug-active" highlight, engine A/B badge. Called from any
+  // "debug-active" highlight, engine-version badge. Called from any
   // path that flips the DEBUG state so the UI follows immediately.
   _refreshDebugVisuals() {
     const on = this._isDebug();
@@ -18609,9 +20694,10 @@ class FootballSimulator {
   }
 
   // True for players who can't take part in the next match —
-  // currently injured (above a minor knock) or suspended. Minor
-  // injuries (bruise, dead leg, cramp …) still let the player
-  // turn out, just with a warning icon next to their name.
+  // currently injured (above a minor knock) or suspended. This is
+  // a match-eligibility rule, not an editing rule: Formation View
+  // still lets managers drag, reorder, and swap unavailable players
+  // while kickoff validation blocks an illegal XI.
   _isPlayerUnavailable(player) {
     if (!player) return false;
     if (
@@ -18626,7 +20712,6 @@ class FootballSimulator {
   }
 
   selectPlayer(player, isOnField) {
-    if (!isOnField && this._isPlayerUnavailable(player)) return;
     if (isOnField) {
       // Deselect if clicking the same player
       if (this.selectedPlayerOut?.id === player.id) {
@@ -18743,6 +20828,11 @@ class FootballSimulator {
     this.selectedPlayerOut.position =
       this.selectedPlayerOut.naturalPosition || this.selectedPlayerOut.position;
     this.playerTeam.assignSlotPositions(this.playerFormation);
+    if (this.isPreMatch && this._isPlayerUnavailable(this.playerTeam.onField[outIndex])) {
+      this._flashMgmtNotice?.(
+        "Player moved into XI, but they are unavailable for kickoff.",
+      );
+    }
 
     if (!this.isPreMatch) {
       const minute = this.rules.getMatchMinute(this.timeRemaining);

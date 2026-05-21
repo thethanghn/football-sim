@@ -34,6 +34,12 @@
             badge.opacity(0);
             setTimeout(() => badge.animate(300).opacity(1), 950);
         }
+
+        const teamBadge = NS._teamBadge?.(draw, p, 50, 88);
+        if (teamBadge) {
+            teamBadge.opacity(0);
+            setTimeout(() => teamBadge.animate(300).opacity(1), 1100);
+        }
     }
 
     NS.injury = function (draw, p) {

@@ -119,12 +119,21 @@ class LeagueGenerator {
         return clubs;
     }
 
+    static _shuffle(arr) {
+        const out = arr.slice();
+        for (let i = out.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+            [out[i], out[j]] = [out[j], out[i]];
+        }
+        return out;
+    }
+
     // Round-robin fixture schedule using the standard "circle method".
     // For an even number of clubs n: returns 2(n-1) rounds (double round-robin,
     // home + away leg) so a 10-club league spans 18 matchweeks like real life.
     // Home/away on the second leg is mirrored from the first.
     static generateFixtures(clubs) {
-        const teams = clubs.map(c => c.clubName);
+        const teams = this._shuffle(clubs.map(c => c.clubName));
         if (teams.length < 2) return [];
 
         // Pad with a "bye" (null) if odd so the circle method works
@@ -138,16 +147,19 @@ class LeagueGenerator {
         for (let r = 0; r < numRounds; r++) {
             const matches = [];
             for (let i = 0; i < n / 2; i++) {
-                const home = arr[i];
-                const away = arr[n - 1 - i];
-                if (home && away) {
+                const a = arr[i];
+                const b = arr[n - 1 - i];
+                if (a && b) {
+                    const flip = Math.random() < 0.5;
+                    const home = flip ? b : a;
+                    const away = flip ? a : b;
                     matches.push({
                         home, away,
                         played: false, homeScore: null, awayScore: null,
                     });
                 }
             }
-            firstLeg.push({ round: r + 1, matches });
+            firstLeg.push({ round: r + 1, matches: this._shuffle(matches) });
             // Rotate: first slot fixed, others shift clockwise by one
             const fixed = arr[0];
             const rest  = arr.slice(1);
@@ -156,7 +168,12 @@ class LeagueGenerator {
         }
 
         // Second leg — mirror home/away of each match.
-        const secondLeg = firstLeg.map((r, idx) => ({
+        const randomizedFirstLeg = this._shuffle(firstLeg).map((r, idx) => ({
+            ...r,
+            round: idx + 1,
+        }));
+
+        const secondLeg = randomizedFirstLeg.map((r, idx) => ({
             round: numRounds + idx + 1,
             matches: r.matches.map(m => ({
                 home: m.away, away: m.home,
@@ -164,7 +181,7 @@ class LeagueGenerator {
             })),
         }));
 
-        return [...firstLeg, ...secondLeg];
+        return [...randomizedFirstLeg, ...secondLeg];
     }
 
     // Detect old single-leg saves (n-1 rounds instead of 2(n-1)) and append a
@@ -342,6 +359,9 @@ class LeagueGenerator {
             p.assists = p.assists || 0;
             return p;
         });
+        if (typeof TeamCls.assignRandomShirtNumbers === 'function') {
+            TeamCls.assignRandomShirtNumbers(club.players);
+        }
     }
 
     // Pick a "scorer" from a club's players, weighted by their finishing/off-

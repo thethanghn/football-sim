@@ -35,6 +35,12 @@
                     <button class="ch-menu-item" data-clubhouse-action="office">
                         <span class="ch-icon">🪑</span><span>Manager's Office</span>
                     </button>
+                    <button class="ch-menu-item" data-clubhouse-action="youth">
+                        <span class="ch-icon">🧒</span><span>Youth Academy</span>
+                    </button>
+                    <button class="ch-menu-item" data-clubhouse-action="training">
+                        <span class="ch-icon">🏋️</span><span>Training</span>
+                    </button>
                     <button class="ch-menu-item" data-clubhouse-action="search">
                         <span class="ch-icon">🔍</span><span>Search</span>
                     </button>
@@ -282,6 +288,35 @@
                             </div>
                         </div>
                     </div>
+
+                    <!-- Youth Academy view — dedicated landing for the
+                         academy. Surfaces the youth roster, recent youth
+                         fixture results, and the latest intake summary;
+                         promote / demote actions sit inline so the user
+                         doesn't have to open the squad-detail overlay. -->
+                    <div class="ch-view ch-view-table ch-view-youth" data-view="youth">
+                        <div class="ch-view-head">
+                            <span>🧒</span>
+                            <span id="chYouthTitle">Youth Academy</span>
+                        </div>
+                        <div class="ch-view-body" id="chYouthBody">
+                            <!-- Filled by _renderClubhouseYouth() -->
+                        </div>
+                    </div>
+
+                    <!-- Training view — per-player Focus + Intensity
+                         dropdowns that bias growth/decline rates. Club-wide
+                         defaults live at the top; rows below scope to
+                         individuals. -->
+                    <div class="ch-view ch-view-table ch-view-training" data-view="training">
+                        <div class="ch-view-head">
+                            <span>🏋️</span>
+                            <span id="chTrainingTitle">Training</span>
+                        </div>
+                        <div class="ch-view-body" id="chTrainingBody">
+                            <!-- Filled by _renderClubhouseTraining() -->
+                        </div>
+                    </div>
                 </main>
 
             </div>
@@ -330,6 +365,12 @@
                 </button>
                 <button class="ch-menu-item" data-clubhouse-action="office">
                     <span class="ch-icon">🪑</span><span>Manager's Office</span>
+                </button>
+                <button class="ch-menu-item" data-clubhouse-action="youth">
+                    <span class="ch-icon">🧒</span><span>Youth Academy</span>
+                </button>
+                <button class="ch-menu-item" data-clubhouse-action="training">
+                    <span class="ch-icon">🏋️</span><span>Training</span>
                 </button>
                 <button class="ch-menu-item" data-clubhouse-action="search">
                     <span class="ch-icon">🔍</span><span>Search</span>

@@ -159,9 +159,10 @@
         // side (ball on that side of the pole); a left-footed taker on the
         // byline-extension side (ball on the other side of the pole).
         const leftFooted = !!(takerPlayer && takerPlayer.foot === 'left');
-        // Taker stands ~3 m further left than the corner so his figure does
-        // not block the view of the flag pole and ball.
-        const takerSpot  = leftFooted ? [-4.0, -2.0] : [-5.0, -1.0];
+        // Taker stands back behind the touchline — far enough left that his
+        // figure clears the flag pole and ball, and far enough back that his
+        // feet stay inside the frame.
+        const takerSpot  = leftFooted ? [-2.3, 1.0] : [-3.2, 1.0];
         const ballSpot   = leftFooted ? [0.85, 0.35] : [0.35, 0.85];
 
         // ── Goal frame, projected in 3-D ─────────────────────────────────
@@ -201,11 +202,11 @@
             bar([gx0+(gx1-gx0)*t,-NETD,0],[gx0+(gx1-gx0)*t,-NETD,GH], 0.09, 'rgba(255,255,255,0.26)');
             bar([gx0,-NETD,GH*t],[gx1,-NETD,GH*t], 0.08, 'rgba(255,255,255,0.22)');
         }
-        // Back frame, then the bright front posts + crossbar.
+        // Back frame, far post and crossbar. The near (front) post is drawn
+        // later — after the keeper — so it correctly stands in front of him.
         bar([gx0,-NETD,0],[gx0,-NETD,GH], 0.2, '#d9d9d9');
         bar([gx1,-NETD,0],[gx1,-NETD,GH], 0.2, '#d9d9d9');
         bar([gx0,-NETD,GH],[gx1,-NETD,GH], 0.2, '#d9d9d9');
-        bar([gx0,0,0],[gx0,0,GH], 0.42, '#FFFFFF');
         bar([gx1,0,0],[gx1,0,GH], 0.42, '#FFFFFF');
         bar([gx0,0,GH],[gx1,0,GH], 0.42, '#FFFFFF');
         setTimeout(() => goal.animate(380).opacity(1), 150);
@@ -237,6 +238,14 @@
             const g = place(c.wx, c.wy, c.player, c.color, { gesture: c.gesture });
             setTimeout(() => g.animate(280).opacity(0.97), 350 + i * 70);
         });
+
+        // ── Near post — drawn AFTER the keeper so the post correctly stands
+        //    in front of him (the keeper is deeper than the near post) ────
+        const nearPost = draw.group().opacity(0);
+        const npA = gp(gx0, 0, 0), npB = gp(gx0, 0, GH);
+        nearPost.line(npA.x, npA.y, npB.x, npB.y)
+            .stroke({ color: '#FFFFFF', width: 0.42 * GOAL_MAG, linecap: 'round' });
+        setTimeout(() => nearPost.animate(380).opacity(1), 150);
 
         // ── Corner flag — planted exactly on the corner, where the goal
         //    line meets the touchline ───────────────────────────────────
