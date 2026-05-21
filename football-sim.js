@@ -16200,6 +16200,12 @@ class FootballSimulator {
       this._attackPhase = "progression";
       this._phaseTicks = 0;
       this._advanceZone(1); // shift one band forward
+    } else if (Math.random() < 0.18) {
+      // Small chance the carrier runs the ball forward instead of
+      // passing — adds visible on-ball carrying that the old pass-
+      // -only buildup never showed. Fires the dedicated `carry`
+      // animation in MatchFlow, then stays in buildup.
+      this.carryEvent(team);
     } else {
       const ok = this.passEvent(team); // safe pass, staying in own half
       if (!ok) {
@@ -16345,6 +16351,15 @@ class FootballSimulator {
     }
     // Any non-dribble branch breaks the chain.
     this._dribbleStreak = 0;
+
+    // Carry forward — middle third of the pitch invites the
+    // carrier to drive at the defence before passing. Fires the
+    // dedicated `carry` MatchFlow animation so the ball visibly
+    // travels with the player. Stays in progression.
+    if (Math.random() < 0.20) {
+      this.carryEvent(team);
+      return;
+    }
 
     // How long to build in the final third before forcing a shot.
     // Same tactic / instruction levers as buildup, plus the
@@ -16618,6 +16633,11 @@ class FootballSimulator {
     const defTeamObj = team === "player" ? this.cpuTeam : this.playerTeam;
     if (teamObj.onField.length === 0) return;
 
+    // Hold the next event tick so the goal animation (wind-up +
+    // ball-to-net + celebration runs ≈ 2 s base) can finish before
+    // the engine reads the next action.
+    this._nextTickDelay = 1500;
+
     // Every goal event is a shot — the last passer (if any)
     // gets a key-pass credit. Assist supersedes when the shot
     // becomes a goal, but the key-pass tally still moves.
@@ -16742,6 +16762,9 @@ class FootballSimulator {
 
   chanceEvent(team) {
     const teamObj = team === "player" ? this.playerTeam : this.cpuTeam;
+    // Chance is a shot that ends ambiguously — give the animation
+    // (~1 s) time to play before the next event tick.
+    this._nextTickDelay = 800;
     // Prefer off-the-ball movement positions, weighted by forwardRuns instruction
     // so 'often' runners get into shooting positions more frequently.
     const movers = teamObj.onField.filter((p) =>
@@ -16900,6 +16923,8 @@ class FootballSimulator {
 
   passEvent(team) {
     const teamObj = team === "player" ? this.playerTeam : this.cpuTeam;
+    // Pass animation (~700 ms base) + supporting runs need room.
+    this._nextTickDelay = 350;
     const passer = teamObj.getRandomPlayer(true);
     // Receiver must be a different teammate. Two independent
     // random picks used to produce the same player ~1-in-10
@@ -17073,6 +17098,8 @@ class FootballSimulator {
   }
 
   saveEvent() {
+    // Save animation (ball → GK → catch/parry + support runs ≈ 1.5 s).
+    this._nextTickDelay = 900;
     // Saving team is the one being attacked
     const team =
       this.momentum > 55
@@ -17151,6 +17178,8 @@ class FootballSimulator {
   }
 
   missedChanceEvent(team) {
+    // Miss animation (~1 s) + scrambles.
+    this._nextTickDelay = 600;
     const teamObj = team === "player" ? this.playerTeam : this.cpuTeam;
     const attackers = teamObj.onField.filter((p) =>
       ["ST", "CF", "LW", "RW", "CAM"].includes(p.position),
@@ -17184,6 +17213,8 @@ class FootballSimulator {
   }
 
   barEvent(team) {
+    // Bar animation (shot → rebound → scramble ≈ 1.3 s base).
+    this._nextTickDelay = 850;
     const teamObj = team === "player" ? this.playerTeam : this.cpuTeam;
     const player = teamObj.getRandomPlayer(true);
 
@@ -17225,7 +17256,18 @@ class FootballSimulator {
       team,
       "medium",
     );
-    this._emitMatchEvent("corner", { team });
+    // Pass both formations so _evCorner can pick the right attacking
+    // shape (4-4-2 vs 4-3-3 etc.) and the right defender style
+    // (man-mark vs zonal). Phase B formation-aware corners.
+    const attackerFormation =
+      team === "player" ? this.playerFormation : this.cpuFormation;
+    const defenderFormation =
+      team === "player" ? this.cpuFormation : this.playerFormation;
+    this._emitMatchEvent("corner", {
+      team,
+      attackerFormation,
+      defenderFormation,
+    });
     this.dramatic?.play("corner", {
       takerColor: teamObj.jerseyColor,
       defenderColor: defTeamObj.jerseyColor,
@@ -17249,18 +17291,149 @@ class FootballSimulator {
 
   throwInEvent(team) {
     const teamObj = team === "player" ? this.playerTeam : this.cpuTeam;
-    const player = teamObj.getRandomPlayer(true);
     // Pick a realistic throw-in location along the touchline
     const sideY = Math.random() > 0.5 ? 2 : 98;
     const throwX = 18 + Math.random() * 64;
+    const attackerFormation =
+      team === "player" ? this.playerFormation : this.cpuFormation;
+    const defenderFormation =
+      team === "player" ? this.cpuFormation : this.playerFormation;
+    const directFms = ["442", "451", "532", "541"];
+    const isAttackingThird =
+      (team === "player" && throwX > 67) ||
+      (team === "cpu" && throwX < 33);
+    const isLongThrow =
+      directFms.includes(attackerFormation) && isAttackingThird;
+
+    // Throw-in picker — pick the teammate physically nearest the
+    // throw spot. The matchFlow engine knows real pitch positions
+    // for every player; without that, fall back to a role-based
+    // heuristic (wide players first) then random as a last resort.
+    // For attacking-third throws on direct formations (4-4-2 /
+    // 4-5-1 / 5-3-2 / 5-4-1), prefer a long-throw specialist —
+    // the highest `crossing + strength` player within range.
+    const player = this._pickThrower(
+      teamObj,
+      team,
+      throwX,
+      sideY,
+      isLongThrow,
+    );
+    if (!player) return;
+
     this.addEvent(
       `🤾 Throw-in by <b class="ev-name">${player.name}</b>`,
       "pass",
       team,
       "medium",
     );
-    this._emitMatchEvent("throwin", { team, sideY, throwX });
-    this._nextTickDelay = 800; // quick — small tension only
+
+    // Pass the chosen thrower's slot ID into the event payload so
+    // the engine animates the same player the commentary names.
+    // Without this, _evThrowin would re-pick randomly and the two
+    // could disagree.
+    const slot = teamObj.onField.findIndex((p) => p.id === player.id);
+    const throwerSlotId =
+      slot >= 0 ? (team === "player" ? slot : 100 + slot) : null;
+
+    // Pass both formations + the throw section so _evThrowin can pick
+    // the right shape (short fan vs long throw, possession vs direct).
+    // Phase C section + formation-aware throw-ins.
+    this._emitMatchEvent("throwin", {
+      team,
+      sideY,
+      throwX,
+      throwerId: throwerSlotId,
+      attackerFormation,
+      defenderFormation,
+    });
+    // Long-throw into the box needs a longer beat so the cross +
+    // jump animation lands; short throws are quick — small tension
+    // only.
+    this._nextTickDelay = isLongThrow ? 1600 : 800;
+  }
+
+  // Choose the most plausible throw-in taker.
+  //   1. Long-throw specialist (attacking-third + direct formation):
+  //      pick the highest `crossing + strength` player within 25
+  //      pitch units of the throw spot. This is how real teams use
+  //      a Delap-style specialist for attacking throws.
+  //   2. Nearest teammate to the throw spot — needs live coords from
+  //      MatchFlow.pitch.getPitchCoords; if those aren't available
+  //      (engine not yet running), use a role-based proxy: wide
+  //      players (FB/LWB/RWB/LM/RM/LW/RW) for the same touchline.
+  //   3. Random outfield as final fallback.
+  _pickThrower(teamObj, team, throwX, sideY, isLongThrow) {
+    const candidates = (teamObj.onField || []).filter(
+      (p) => p.position !== "GK",
+    );
+    if (!candidates.length) return null;
+
+    // Try live pitch coords first — MatchFlow tracks visible
+    // positions per slot id. Build a map id → { x, y } if the
+    // engine is mounted.
+    const flow = this.matchFlow;
+    const slotIdOf = (idx) => (team === "player" ? idx : 100 + idx);
+    const liveCoords = new Map();
+    if (flow && flow._vis) {
+      candidates.forEach((p) => {
+        const slot = teamObj.onField.findIndex((x) => x.id === p.id);
+        if (slot < 0) return;
+        const v = flow._vis(slotIdOf(slot));
+        if (v) liveCoords.set(p.id, { x: v.pitchX, y: v.pitchY });
+      });
+    }
+    const distTo = (p) => {
+      const c = liveCoords.get(p.id);
+      if (c) return Math.hypot(c.x - throwX, c.y - sideY);
+      return null;
+    };
+
+    if (isLongThrow) {
+      // Specialist within range. If live coords are available, gate
+      // by distance ≤ 25; otherwise fall back to "any wide / forward
+      // player" since we can't see where they are.
+      const ranged = candidates.filter((p) => {
+        const d = distTo(p);
+        return d == null || d <= 25;
+      });
+      const specialist = ranged
+        .slice()
+        .sort(
+          (a, b) =>
+            (b.crossing || 0) + (b.strength || 0) -
+            ((a.crossing || 0) + (a.strength || 0)),
+        )[0];
+      if (specialist) return specialist;
+    }
+
+    // Nearest by live coords.
+    if (liveCoords.size) {
+      const sorted = candidates
+        .map((p) => ({ p, d: distTo(p) }))
+        .filter((e) => e.d != null)
+        .sort((a, b) => a.d - b.d);
+      if (sorted.length) return sorted[0].p;
+    }
+
+    // No live coords — role-based proxy. Throws from the top
+    // touchline (sideY < 50, player attacking right means LEFT
+    // side from player's perspective) favour left-side players;
+    // bottom touchline favours right-side. For CPU the orientation
+    // flips because CPU attacks left.
+    const leftRoles = ["LB", "LWB", "LM", "LW"];
+    const rightRoles = ["RB", "RWB", "RM", "RW"];
+    const wantLeft =
+      (team === "player" && sideY < 50) ||
+      (team === "cpu" && sideY > 50);
+    const wantRoles = wantLeft ? leftRoles : rightRoles;
+    const wideMatch = candidates.find((p) => wantRoles.includes(p.position));
+    if (wideMatch) return wideMatch;
+    const anyWide = candidates.find((p) =>
+      [...leftRoles, ...rightRoles].includes(p.position),
+    );
+    if (anyWide) return anyWide;
+    return candidates[Math.floor(Math.random() * candidates.length)];
   }
 
   _dramaticPlayerPayload(team, player, extra = {}) {
@@ -17900,6 +18073,8 @@ class FootballSimulator {
     const teamObj = team === "player" ? this.playerTeam : this.cpuTeam;
     if (teamObj.onField.length === 0) return;
     if (attacking) {
+      // Cross-and-header animation (~1.3 s base) + outcome event.
+      this._nextTickDelay = 1100;
       // Pick a crosser — wide players with the highest crossing
       // — and credit them with crosses/crossesCompleted whether
       // or not the header finds the target. The header that
@@ -17931,8 +18106,22 @@ class FootballSimulator {
         minute: this.rules.getMatchMinute(this.timeRemaining),
       };
 
+      // Fire the cross + jump animation FIRST so the user sees the
+      // ball travel and the headerer rise — outcome (goal/save/wide)
+      // is delayed by 900 ms so the new `_evHeader` animation has
+      // time to play before the result lands.
+      const crosserSlot = teamObj.onField.findIndex((p) => p.id === crosser?.id);
+      const headererSlot = teamObj.onField.findIndex((p) => p.id === headerer?.id);
+      const slotIdOf = (idx) => idx >= 0 ? (team === "player" ? idx : 100 + idx) : null;
+      this._emitMatchEvent("header", {
+        crosser: slotIdOf(crosserSlot),
+        headerer: slotIdOf(headererSlot),
+        attacking: true,
+      });
+
       const r = Math.random();
       const head = (headerer.heading || 60) / 100;
+      const fireOutcome = () => {
       if (r < head * 0.25) {
         // Headed goal — goalEvent owns the team shot counter.
         this.goalEvent(team);
@@ -17967,6 +18156,12 @@ class FootballSimulator {
           team,
         );
       }
+      };
+      // Let _evHeader's cross + jump play out before the outcome
+      // animation kicks in. 900 ms × matchSpeed mult lines up with
+      // the cross arc + headerer jump duration inside _evHeader.
+      const speedMult = ({ slow: 3, normal: 2.8, fast: 1 }[this.matchSpeed] || 1);
+      setTimeout(fireOutcome, 900 * speedMult);
     } else {
       const cbs = teamObj.onField.filter((p) =>
         ["CB", "CDM"].includes(p.position),
@@ -18015,7 +18210,38 @@ class FootballSimulator {
     this._emitMatchEvent("pass", { team });
   }
 
+  // Carry forward — the carrier runs the ball into space. Selected
+  // from `_doBuildup` / `_doProgression` so on-ball carrying is
+  // visibly happening between passes. Picks the most likely carrier
+  // (wingers / attacking mids / forwards weighted by `runWithBall`)
+  // and fires the dedicated `carry` MatchFlow event.
+  carryEvent(team) {
+    // Carry animation (~700 ms base).
+    this._nextTickDelay = 400;
+    const teamObj = team === "player" ? this.playerTeam : this.cpuTeam;
+    const carriers = teamObj.onField.filter((p) =>
+      ["LW", "RW", "CAM", "ST", "CF", "LM", "RM", "CM", "LWB", "RWB"].includes(
+        p.position,
+      ),
+    );
+    const carrier = carriers.length
+      ? this._pickByInstruction(carriers, "runWithBall")
+      : teamObj.getRandomPlayer(true);
+    if (!carrier) return;
+    this._addStat(carrier, "carries");
+    this.addEvent(
+      `🏃 <b class="ev-name">${carrier.name}</b> drives forward with it`,
+      "pass",
+      team,
+    );
+    const slot = teamObj.onField.findIndex((p) => p.id === carrier.id);
+    const slotId = slot >= 0 ? (team === "player" ? slot : 100 + slot) : null;
+    this._emitMatchEvent("carry", { carrier: slotId, team });
+  }
+
   dribbleEvent(team) {
+    // Dribble animation (control touch + swerve ≈ 1 s base).
+    this._nextTickDelay = 550;
     const teamObj = team === "player" ? this.playerTeam : this.cpuTeam;
     // Wingers/forwards run with the ball; instruction (runWithBall) biases who attempts it.
     const wingers = teamObj.onField.filter((p) =>

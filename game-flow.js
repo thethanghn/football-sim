@@ -34,6 +34,376 @@ class MatchFlow {
     // Roles that count as forwards for the offside-clamp rule.
     static V4_FORWARD_ROLES = new Set(['ST', 'CF', 'LW', 'RW', 'LM', 'RM', 'CAM']);
 
+    // ── Formation-aware corner-kick shapes ──────────────────────
+    // Per-formation attacker target positions for a corner-kick.
+    // Stored in canonical orientation: player team attacking RIGHT
+    // (high x toward opp goal) and corner from the TOP flag (y < 50).
+    // _evCorner mirrors x for CPU side and mirrors y for bottom-flag
+    // corners. Each entry names six logical slots filled by role:
+    //   near    — aerial threat at near post (highest heading wins)
+    //   far     — aerial threat at far post
+    //   spot    — third aerial / short-corner receiver
+    //   edge    — best finisher at edge of D for laybacks / shots
+    //   outlet  — fastest player held back for counter cover
+    //   fillers — 1-3 extra spots clogging the pull-back zone
+    //   defenderStyle — 'man' (tight man-mark) or 'zonal' (zones)
+    static CORNER_SHAPES = {
+        // 4-4-2 — aerial heavy, classic man-mark. CB pair + 2 STs.
+        '442': {
+            near:    { x: 86, y: 38 },
+            far:     { x: 86, y: 62 },
+            spot:    { x: 81, y: 50 },
+            edge:    { x: 75, y: 50 },
+            outlet:  { x: 60, y: 50 },
+            fillers: [
+                { x: 78, y: 65 },
+                { x: 82, y: 55 },
+                { x: 82, y: 45 },
+            ],
+            defenderStyle: 'man',
+        },
+        // 4-3-3 — pacy wide forwards. Far-post LW/RW hugs touchline,
+        // outlet stays higher (over-the-top counter threat). Zonal.
+        '433': {
+            near:    { x: 86, y: 38 },
+            far:     { x: 88, y: 64 },
+            spot:    { x: 81, y: 50 },
+            edge:    { x: 73, y: 50 },
+            outlet:  { x: 65, y: 50 },
+            fillers: [
+                { x: 78, y: 30 },
+                { x: 78, y: 70 },
+                { x: 82, y: 55 },
+            ],
+            defenderStyle: 'zonal',
+        },
+        // 4-5-1 — cautious. Single ST aerial, midfield-heavy shape.
+        '451': {
+            near:    { x: 85, y: 40 },
+            far:     { x: 85, y: 60 },
+            spot:    { x: 81, y: 50 },
+            edge:    { x: 73, y: 50 },
+            outlet:  { x: 55, y: 50 },
+            fillers: [
+                { x: 79, y: 65 },
+                { x: 82, y: 45 },
+                { x: 79, y: 35 },
+            ],
+            defenderStyle: 'man',
+        },
+        // 5-3-2 — wing-backs join (filler #1/#2 wide), CDM at edge.
+        '532': {
+            near:    { x: 86, y: 38 },
+            far:     { x: 86, y: 62 },
+            spot:    { x: 81, y: 50 },
+            edge:    { x: 75, y: 50 },
+            outlet:  { x: 50, y: 50 },
+            fillers: [
+                { x: 78, y: 30 },
+                { x: 78, y: 70 },
+                { x: 82, y: 50 },
+            ],
+            defenderStyle: 'man',
+        },
+        // 5-4-1 — single ST, very defensive shape, outlet deep.
+        '541': {
+            near:    { x: 85, y: 42 },
+            far:     { x: 85, y: 58 },
+            spot:    { x: 80, y: 50 },
+            edge:    { x: 70, y: 50 },
+            outlet:  { x: 45, y: 50 },
+            fillers: [
+                { x: 78, y: 55 },
+                { x: 78, y: 45 },
+                { x: 82, y: 50 },
+            ],
+            defenderStyle: 'man',
+        },
+        // 3-5-2 — wing-backs raid the box on wide fillers.
+        '352': {
+            near:    { x: 86, y: 38 },
+            far:     { x: 86, y: 62 },
+            spot:    { x: 81, y: 50 },
+            edge:    { x: 75, y: 50 },
+            outlet:  { x: 58, y: 50 },
+            fillers: [
+                { x: 78, y: 30 },
+                { x: 78, y: 70 },
+                { x: 82, y: 55 },
+            ],
+            defenderStyle: 'zonal',
+        },
+        // 3-4-3 — full attacking commitment. 3 fwd + CM, wide raids.
+        '343': {
+            near:    { x: 86, y: 36 },
+            far:     { x: 88, y: 64 },
+            spot:    { x: 81, y: 50 },
+            edge:    { x: 74, y: 50 },
+            outlet:  { x: 65, y: 50 },
+            fillers: [
+                { x: 78, y: 30 },
+                { x: 78, y: 70 },
+                { x: 82, y: 50 },
+            ],
+            defenderStyle: 'zonal',
+        },
+    };
+
+    // ── Section- + formation-aware throw-in shapes ──────────────
+    // Indexed by the attacking team's PITCH SECTION (own third =
+    // back near their own goal, middle third, attacking third = near
+    // the opponent's goal) and their FORMATION. Canonical orientation:
+    // player team attacking RIGHT (high x), throw on TOP touchline
+    // (y < 50). _evThrowin mirrors x for cpu side, y for bottom
+    // touchline.
+    //
+    // Each entry has:
+    //   delivery   — 'short' (closest receiver) or 'long' (aerial throw)
+    //   receivers  — 2-3 target positions for teammates fanning out
+    //   opponents  — 2-3 press positions for the defending team
+    //
+    // Formation flavour:
+    //   Direct (4-4-2 / 4-5-1 / 5-3-2 / 5-4-1) in the attacking
+    //   third favours a LONG throw into the box.
+    //   Possession (4-3-3 / 3-5-2 / 3-4-3) prefers SHORT throws to
+    //   keep the ball at the feet of a free midfielder.
+    static THROWIN_SHAPES = {
+        // ── Own third ── thrower deep, options are safe/back ────
+        own_third: {
+            '442': {
+                delivery: 'short',
+                receivers: [
+                    { x: 18, y: 12 },  // FB takes the short, near touchline
+                    { x: 12, y: 22 },  // CB drops in for a back-option
+                    { x: 28, y: 18 },  // wide MF higher
+                ],
+                opponents: [
+                    { x: 22, y: 14 },  // press the FB receiver
+                    { x: 16, y: 24 },  // press the CB receiver
+                    { x: 30, y: 18 },  // press the MF
+                ],
+            },
+            '433': {
+                delivery: 'short',
+                receivers: [
+                    { x: 16, y: 12 },  // FB short
+                    { x: 12, y: 22 },  // CB
+                    { x: 25, y: 26 },  // CDM drops
+                ],
+                opponents: [
+                    { x: 20, y: 14 },
+                    { x: 16, y: 24 },
+                    { x: 28, y: 26 },
+                ],
+            },
+            '451': {
+                delivery: 'short',
+                receivers: [
+                    { x: 18, y: 12 },
+                    { x: 12, y: 22 },
+                    { x: 30, y: 20 },
+                ],
+                opponents: [
+                    { x: 22, y: 14 },
+                    { x: 16, y: 24 },
+                    { x: 32, y: 22 },
+                ],
+            },
+            '532': {
+                delivery: 'short',
+                receivers: [
+                    { x: 18, y: 14 },  // wing-back
+                    { x: 10, y: 24 },  // CB drops
+                    { x: 26, y: 22 },  // CM drops
+                ],
+                opponents: [
+                    { x: 22, y: 16 },
+                    { x: 14, y: 26 },
+                    { x: 28, y: 22 },
+                ],
+            },
+            '541': { /* same as 532 — defensive shape */
+                delivery: 'short',
+                receivers: [
+                    { x: 18, y: 14 }, { x: 10, y: 24 }, { x: 26, y: 22 },
+                ],
+                opponents: [
+                    { x: 22, y: 16 }, { x: 14, y: 26 }, { x: 28, y: 22 },
+                ],
+            },
+            '352': {
+                delivery: 'short',
+                receivers: [
+                    { x: 22, y: 12 },  // wing-back wide
+                    { x: 18, y: 22 },  // CM drops
+                    { x: 30, y: 26 },
+                ],
+                opponents: [
+                    { x: 24, y: 14 }, { x: 20, y: 24 }, { x: 32, y: 26 },
+                ],
+            },
+            '343': {
+                delivery: 'short',
+                receivers: [
+                    { x: 22, y: 12 }, { x: 28, y: 22 }, { x: 16, y: 22 },
+                ],
+                opponents: [
+                    { x: 24, y: 14 }, { x: 30, y: 22 }, { x: 18, y: 24 },
+                ],
+            },
+        },
+        // ── Middle third ── balanced short throws ──────────────
+        middle_third: {
+            '442': {
+                delivery: 'short',
+                receivers: [
+                    { x: 45, y: 14 },  // wide MF
+                    { x: 50, y: 30 },  // CM cuts inside
+                    { x: 38, y: 10 },  // FB overlap
+                ],
+                opponents: [
+                    { x: 48, y: 14 },
+                    { x: 52, y: 32 },
+                    { x: 42, y: 12 },
+                ],
+            },
+            '433': {
+                delivery: 'short',
+                receivers: [
+                    { x: 50, y: 14 },  // wide forward drops
+                    { x: 48, y: 28 },  // CDM available
+                    { x: 42, y: 18 },  // FB short
+                ],
+                opponents: [
+                    { x: 52, y: 16 }, { x: 50, y: 30 }, { x: 44, y: 20 },
+                ],
+            },
+            '451': {
+                delivery: 'short',
+                receivers: [
+                    { x: 45, y: 14 }, { x: 50, y: 30 }, { x: 38, y: 22 },
+                ],
+                opponents: [
+                    { x: 48, y: 16 }, { x: 52, y: 32 }, { x: 40, y: 24 },
+                ],
+            },
+            '532': {
+                delivery: 'short',
+                receivers: [
+                    { x: 48, y: 14 }, { x: 45, y: 28 }, { x: 38, y: 22 },
+                ],
+                opponents: [
+                    { x: 50, y: 16 }, { x: 47, y: 30 }, { x: 40, y: 24 },
+                ],
+            },
+            '541': {
+                delivery: 'short',
+                receivers: [
+                    { x: 45, y: 14 }, { x: 42, y: 28 }, { x: 35, y: 22 },
+                ],
+                opponents: [
+                    { x: 48, y: 16 }, { x: 44, y: 30 }, { x: 38, y: 24 },
+                ],
+            },
+            '352': {
+                delivery: 'short',
+                receivers: [
+                    { x: 50, y: 12 }, { x: 50, y: 28 }, { x: 42, y: 22 },
+                ],
+                opponents: [
+                    { x: 52, y: 14 }, { x: 52, y: 30 }, { x: 44, y: 24 },
+                ],
+            },
+            '343': {
+                delivery: 'short',
+                receivers: [
+                    { x: 55, y: 12 },  // wing-back high
+                    { x: 50, y: 28 },
+                    { x: 45, y: 18 },
+                ],
+                opponents: [
+                    { x: 57, y: 14 }, { x: 52, y: 30 }, { x: 47, y: 20 },
+                ],
+            },
+        },
+        // ── Attacking third ── direct = long throw / possession = short ──
+        attacking_third: {
+            '442': {
+                delivery: 'long',
+                receivers: [
+                    { x: 87, y: 50 },  // ST at penalty spot
+                    { x: 85, y: 38 },  // ST near post
+                    { x: 75, y: 22 },  // CM for the second ball
+                ],
+                opponents: [
+                    { x: 88, y: 50 },  // CB on ST
+                    { x: 86, y: 38 },
+                    { x: 76, y: 22 },
+                ],
+            },
+            '433': {
+                delivery: 'short',
+                receivers: [
+                    { x: 80, y: 12 },  // wide forward takes the short
+                    { x: 72, y: 22 },  // CAM drops
+                    { x: 82, y: 30 },  // ST drops to receive
+                ],
+                opponents: [
+                    { x: 82, y: 14 }, { x: 74, y: 24 }, { x: 80, y: 30 },
+                ],
+            },
+            '451': {
+                delivery: 'long',
+                receivers: [
+                    { x: 86, y: 50 },  // single ST in middle
+                    { x: 78, y: 30 },  // CM for second ball
+                    { x: 75, y: 20 },  // wide MF
+                ],
+                opponents: [
+                    { x: 87, y: 50 }, { x: 80, y: 30 }, { x: 76, y: 20 },
+                ],
+            },
+            '532': {
+                delivery: 'long',
+                receivers: [
+                    { x: 87, y: 50 }, { x: 85, y: 38 }, { x: 75, y: 24 },
+                ],
+                opponents: [
+                    { x: 88, y: 50 }, { x: 86, y: 38 }, { x: 77, y: 24 },
+                ],
+            },
+            '541': {
+                delivery: 'long',
+                receivers: [
+                    { x: 86, y: 50 }, { x: 78, y: 30 }, { x: 72, y: 22 },
+                ],
+                opponents: [
+                    { x: 87, y: 50 }, { x: 80, y: 30 }, { x: 74, y: 22 },
+                ],
+            },
+            '352': {
+                delivery: 'short',
+                receivers: [
+                    { x: 78, y: 12 },  // wing-back high
+                    { x: 75, y: 28 },
+                    { x: 70, y: 22 },
+                ],
+                opponents: [
+                    { x: 80, y: 14 }, { x: 76, y: 30 }, { x: 72, y: 24 },
+                ],
+            },
+            '343': {
+                delivery: 'short',
+                receivers: [
+                    { x: 80, y: 12 }, { x: 75, y: 22 }, { x: 82, y: 30 },
+                ],
+                opponents: [
+                    { x: 82, y: 14 }, { x: 77, y: 24 }, { x: 80, y: 30 },
+                ],
+            },
+        },
+    };
+
     constructor(pitchRenderer, animEngine) {
         this.pitch  = pitchRenderer;
         this.anim   = animEngine;
@@ -318,7 +688,7 @@ class MatchFlow {
         // V2 ticks at 1300ms so the next round of tweens overlaps the
         // previous ones — the continuous-motion feel.
         // V2 & V3 share the same drift cadence (1300 ms); V1 keeps its 1900.
-        const driftMs = (this.engineVersion === 'V1') ? 1900 : 1300;
+        const driftMs = (this.engineVersion === 'V1') ? 1900 : 700;
         clearInterval(this._idle);   this._idle   = setInterval(() => this._driftTick(),  this._ms(driftMs));
         clearInterval(this._winger); this._winger = setInterval(() => this._wingerTick(), this._ms( 950));
         clearInterval(this._gkTimer);this._gkTimer= setInterval(() => this._gkTick(),     this._ms( 850));
@@ -331,7 +701,7 @@ class MatchFlow {
         this._activeTarget = {};  // fresh match — drop any stale drift targets
         // Cadence depends on engine version (see _rescheduleIntervals).
         // V2 & V3 share the same drift cadence (1300 ms); V1 keeps its 1900.
-        const driftMs = (this.engineVersion === 'V1') ? 1900 : 1300;
+        const driftMs = (this.engineVersion === 'V1') ? 1900 : 700;
         this._idle    = setInterval(() => this._driftTick(),  this._ms(driftMs));
         this._winger  = setInterval(() => this._wingerTick(), this._ms( 950));
         this._gkTimer = setInterval(() => this._gkTick(),     this._ms( 850));
@@ -367,6 +737,8 @@ class MatchFlow {
             possession:  () => this._evPossession(data),
             dribble:     () => this._evDribble(data),
             'one-on-one':() => this._evOneOnOne(data),
+            header:      () => this._evHeader(data),
+            carry:       () => this._evCarry(data),
         }[type] || (() => {}))();
     }
 
@@ -1632,7 +2004,91 @@ class MatchFlow {
             this._move(recvId, rv.pitchX + (Math.random()-0.5)*5, rv.pitchY + (Math.random()-0.5)*4, 370);
         }, 100);
 
+        // Off-ball support runs — without these, every pass moves only
+        // two players and the other nine look frozen. Pick 2 teammates
+        // (not the passer or receiver) and send them on quick supporting
+        // moves: forward overlaps for attackers, retreat/cover for the
+        // defending team. Adds constant visible motion alongside the
+        // ball, mirroring CM-style "team shape moves with possession".
+        this._scheduleSupportRuns(team, { kind: 'pass', anchor: rv, dir: team === 'player' ? 1 : -1 });
+
         this._applyPush(team, 2.5);
+    }
+
+    // Schedule 2-3 short off-ball runs for non-ball-carrying teammates
+    // when a major event fires. Keeps the broader team shape moving in
+    // sync with the action instead of standing still during animations.
+    // ctx.kind selects the run flavour: 'pass' (supporting attackers),
+    // 'shot' (box-crashers + defenders dropping), 'header' (similar to
+    // shot), 'carry' (overlap forward), 'turnover' (transition press).
+    _scheduleSupportRuns(team, ctx) {
+        if (!ctx) return;
+        const dir = ctx.dir != null ? ctx.dir : (team === 'player' ? 1 : -1);
+        const anchor = ctx.anchor || this._ballPos();
+        if (!anchor) return;
+        const allIds = this._outfield(team);
+        const carrierId = this._ballOwner;
+        // Exclude carrier + locked / scripted players (corners, etc.).
+        const candidates = allIds.filter(id =>
+            id !== carrierId && !this._scriptedIds.has(id)
+        );
+        if (!candidates.length) return;
+
+        // Pick 2-3 by closeness to anchor — players near the action
+        // are the natural support; back four stays put.
+        const ranked = candidates
+            .map(id => {
+                const v = this._vis(id);
+                if (!v) return null;
+                return { id, dist: Math.hypot(v.pitchX - anchor.pitchX, v.pitchY - anchor.pitchY), v };
+            })
+            .filter(Boolean)
+            .sort((a, b) => a.dist - b.dist);
+        const picks = ranked.slice(0, 2 + (Math.random() < 0.4 ? 1 : 0));
+
+        picks.forEach((p, idx) => {
+            const role = this._playerInfo?.[p.id]?.position || 'CM';
+            let dx = 0, dy = 0, ms = 600 + idx * 80;
+            switch (ctx.kind) {
+                case 'pass': {
+                    // Supporting / overlap run — forward 6-10 units,
+                    // small lateral spread.
+                    dx = dir * (6 + Math.random() * 4);
+                    dy = (Math.random() - 0.5) * 8;
+                    break;
+                }
+                case 'shot':
+                case 'header': {
+                    // Crash the box if attacker, retreat if defender.
+                    const isAttacker = ['ST', 'CF', 'CAM', 'LW', 'RW', 'LM', 'RM'].includes(role);
+                    if (isAttacker) {
+                        dx = dir * (8 + Math.random() * 6);
+                        dy = (Math.random() - 0.5) * 12;
+                    } else {
+                        dx = -dir * (4 + Math.random() * 4);
+                        dy = (Math.random() - 0.5) * 6;
+                    }
+                    break;
+                }
+                case 'carry': {
+                    // Overlap on the same vertical as the carrier.
+                    dx = dir * (5 + Math.random() * 5);
+                    dy = (Math.random() - 0.5) * 6;
+                    break;
+                }
+                case 'turnover': {
+                    // Quick transition — attackers retreat, defenders push.
+                    const isAttacker = ['ST', 'CF', 'CAM', 'LW', 'RW', 'LM', 'RM'].includes(role);
+                    if (isAttacker) dx = -dir * (6 + Math.random() * 4);
+                    else            dx =  dir * (3 + Math.random() * 3);
+                    dy = (Math.random() - 0.5) * 6;
+                    break;
+                }
+            }
+            const tx = this._clamp(p.v.pitchX + dx);
+            const ty = this._clamp(p.v.pitchY + dy);
+            this._move(p.id, tx, ty, ms + Math.random() * 200);
+        });
     }
 
     _evGoal({ scorer, team }) {
@@ -1644,6 +2100,11 @@ class MatchFlow {
             const sv = this._vis(scorer);
             this._ballOwner = scorer;
             this._animBall(sv.pitchX, sv.pitchY, 80);
+            // Shot wind-up — scorer plants their foot (small step back)
+            // before the strike. 180 ms of visible "loading" so the shot
+            // doesn't snap from a still posture to a goal.
+            const sign = team === 'player' ? 1 : -1;
+            this._move(scorer, sv.pitchX - sign * 1.4, sv.pitchY, 180);
             // Shot travel duration computed from distance × shot speed
             // (~18 m/s). The arced ball flies fast off the boot, decelerates
             // into the net — matching the ~3-4× player-speed ratio.
@@ -1654,7 +2115,7 @@ class MatchFlow {
                 this._animBall(goalX, goalY, shotMs, true);
                 this.anim.animateMove(scorer, sv.pitchX, sv.pitchY,
                     this._clamp(goalX + (team === 'player' ? -7 : 7)), this._clamp(goalY), 680);
-            }, 90);
+            }, 220);   // delay synced with wind-up
         } else {
             this._ballOwner = null;
             const shotMs = this._ballDurationMs(30, MatchFlow.BALL_SHOT_MPS);
@@ -1674,6 +2135,11 @@ class MatchFlow {
         this._push[opp]  = -8;
         this._push[team] =  4;
         this._reshape(opp, 1100);
+
+        // Off-ball runs — defenders pull back (despair), non-scoring
+        // attackers join the celebration. Adds movement on both sides
+        // so the scene doesn't freeze around the scorer.
+        this._scheduleSupportRuns(opp, { kind: 'shot', anchor: { pitchX: goalX, pitchY: goalY }, dir: team === 'player' ? -1 : 1 });
 
         // Conceding team kicks off
         setTimeout(() => this._doKickoff(team === 'player' ? 'cpu' : 'player'), 5200);
@@ -1823,6 +2289,97 @@ class MatchFlow {
     }
 
     // 1-on-1 with the keeper. The GK steps out toward the striker; the
+    // Cross + header sequence. Crosser delivers the ball in an arc to a
+    // spot in front of the headerer, who jumps to meet it. The actual
+    // goal/save outcome is owned by the sim and emitted as a separate
+    // 'goal' or 'save' event right after — this just plays the cross +
+    // jump choreography. V3/V4 only — earlier engines have no header
+    // visual at all (previous behavior).
+    _evHeader({ crosser, headerer, team, attacking = true, x, y }) {
+        const rich = this.engineVersion === 'V3' || this.engineVersion === 'V4';
+        if (!rich) return;
+
+        // Resolve crosser — wide player; fall back to nearest to ball.
+        const wideIds = this._outfield(team).filter(id => {
+            const h = this._home.get(id);
+            return h && (h.y < 25 || h.y > 75);
+        });
+        let crId = (crosser != null && this._vis(crosser)) ? crosser
+                 : (wideIds.length ? wideIds[Math.floor(Math.random() * wideIds.length)] : null);
+        // Resolve headerer — central attacker close to box.
+        const centralIds = this._outfield(team).filter(id => {
+            const info = this._playerInfo?.[id] || {};
+            return ['ST', 'CF', 'CB', 'CAM'].includes(info.position);
+        });
+        let hdId = (headerer != null && this._vis(headerer)) ? headerer
+                 : (centralIds.length ? centralIds.sort((a, b) =>
+                     (this._playerInfo?.[b]?.heading || 60) - (this._playerInfo?.[a]?.heading || 60),
+                   )[0] : null);
+        if (crId == null || hdId == null) return;
+
+        const cv = this._vis(crId);
+        const hv = this._vis(hdId);
+        if (!cv || !hv) return;
+
+        // Cross delivery spot — penalty-spot-ish, between the two,
+        // toward the goal mouth so the header has a real chance.
+        const goalX = team === 'player' ? 92 : 8;
+        const goalY = 50;
+        const sign  = team === 'player' ? 1 : -1;
+
+        // Where the crosser delivers FROM (wide, near byline).
+        const fromX = cv.pitchX;
+        const fromY = cv.pitchY;
+        // Where the headerer meets it (in the box, central).
+        const meetX = goalX + (team === 'player' ? -7 : 7);
+        const meetY = 45 + Math.random() * 10;
+
+        this._ballOwner = crId;
+        this._animBall(fromX, fromY, 120);
+
+        // Headerer takes a 2-step run-up toward the meet point.
+        this._move(hdId, meetX - sign * 3, meetY + (Math.random() - 0.5) * 3, 520);
+
+        // Cross arc — 250 ms travel into the box.
+        setTimeout(() => {
+            this._ballOwner = null;
+            const crossDist = Math.hypot(meetX - fromX, meetY - fromY);
+            const crossMs   = this._ballDurationMs(crossDist, MatchFlow.BALL_SHOT_MPS * 0.7);
+            this._animBall(meetX, meetY, crossMs, true);
+        }, 280);
+
+        // Header strike — small upward "jump" jiggle + ball departs
+        // toward goal mouth. Outcome is owned by the sim (goal/save/miss).
+        setTimeout(() => {
+            this._move(hdId, meetX, meetY - 1.5, 110);   // jump up
+            setTimeout(() => this._move(hdId, meetX, meetY, 120), 130); // land
+            // Ball flies toward goal — outcome event will redirect it.
+            this._ballOwner = null;
+            const headDist = Math.hypot(goalX - meetX, goalY - meetY);
+            const headMs   = this._ballDurationMs(headDist, MatchFlow.BALL_SHOT_MPS);
+            this._animBall(goalX, goalY + (Math.random() - 0.5) * 14, headMs, true);
+        }, 660);
+
+        if (attacking) this._applyPush(team, 1.5);
+    }
+
+    // Carry forward — the carrier runs the ball into space (or turns,
+    // if facing back to goal). Same shape as the V4 autonomous carrier,
+    // but driven from the outer simulator's event tick. Used by
+    // football-sim.js's new carryEvent to make on-ball runs visible.
+    _evCarry({ carrier, team, success = true }) {
+        if (carrier == null || !this._vis(carrier)) return;
+        const dir = team === 'player' ? 1 : -1;
+        const facingFwd = this.facingGoal(carrier, team);
+        this._ballOwner = carrier;
+        // Reuse the V4 helper so behaviour is identical to autonomous
+        // carries — including facing-aware "turn" steps.
+        if (this._carrierCarryV4) {
+            this._carrierCarryV4(carrier, team, dir, facingFwd);
+        }
+        this._applyPush(team, 1);
+    }
+
     // striker takes a touch around them (one swerve), then ball goes to
     // goal — the goal/save outcome is decided by the sim and emitted as
     // a separate 'goal' or 'save' event right after this one, so we just
@@ -2030,6 +2587,13 @@ class MatchFlow {
             this._animBall(team === 'player' ? 100 : 0, this._clamp(wideY, 0, 100), 410);
         }, 230);
 
+        // Both teams shift on a miss — attackers crash for the rebound,
+        // defenders push out to clear the danger zone.
+        const opp = team === 'player' ? 'cpu' : 'player';
+        const anchor = (x != null && y != null) ? { pitchX: x, pitchY: y } : null;
+        this._scheduleSupportRuns(team, { kind: 'shot', anchor });
+        this._scheduleSupportRuns(opp,  { kind: 'turnover', anchor });
+
         this._snapFwdsOnside(team);
         this._applyPush(team, -3);
     }
@@ -2051,6 +2615,11 @@ class MatchFlow {
                 team === 'player' ? shotX - 4 - Math.random()*8 : shotX + 4 + Math.random()*8,
                 shotY + (Math.random()-0.5)*30, 330);
         }, 640);
+
+        // Bar hits scramble — both teams chase the rebound.
+        const oppBar = team === 'player' ? 'cpu' : 'player';
+        this._scheduleSupportRuns(team,   { kind: 'shot', anchor: { pitchX: shotX, pitchY: shotY } });
+        this._scheduleSupportRuns(oppBar, { kind: 'turnover', anchor: { pitchX: shotX, pitchY: shotY } });
 
         this._snapFwdsOnside(team);
         this._applyPush(team, -2);
@@ -2099,6 +2668,12 @@ class MatchFlow {
 
         // Attack repelled — attacking FWDs drop back onside immediately
         this._snapFwdsOnside(attTeam);
+
+        // Off-ball motion — attackers contest the loose-ball area in
+        // case it parries; defenders look to clear / push out.
+        const saveAnchor = (x != null && y != null) ? { pitchX: x, pitchY: y } : null;
+        this._scheduleSupportRuns(attTeam, { kind: 'shot', anchor: saveAnchor });
+        this._scheduleSupportRuns(team,    { kind: 'turnover', anchor: saveAnchor });
 
         // 2) Resolve the save into one of two outcomes:
         //    - clean catch (≈60 %): ball stays with the GK; the next simulator
@@ -2188,12 +2763,23 @@ class MatchFlow {
     //        atk wins → header on goal (sim resolves goal/save next tick)
     //        def wins → clearance to box edge, possible second-ball shot
     //        gk wins  → claims it, GK becomes ball owner
-    _evCorner({ team }) {
+    _evCorner({ team, attackerFormation, defenderFormation }) {
         if (!team) return;
         const defTeam = team === 'player' ? 'cpu' : 'player';
         const cornerX = team === 'player' ? 99 : 1;
         const cornerY = Math.random() > 0.5 ? 3 : 97;  // top or bottom corner flag
         const isTopFlag = cornerY < 50;
+        // Resolve the attacking team's shape (formation-aware). Falls
+        // back to 4-4-2 if the formation isn't in the table — keeps
+        // older callers / unrecognised codes working.
+        const shape =
+            MatchFlow.CORNER_SHAPES[attackerFormation] ||
+            MatchFlow.CORNER_SHAPES['442'];
+        // Coord helpers — stored coords assume player team attacking
+        // right + top flag; mirror x for cpu, y for bottom flag.
+        const mapX = (x) => team === 'player' ? x : (100 - x);
+        const mapY = (y) => isTopFlag ? y : (100 - y);
+        const mapPt = (pt) => ({ x: mapX(pt.x), y: mapY(pt.y) });
         // `sign` points from the corner flag toward the attacker's
         // attacking direction along X (i.e., toward the opp goal line
         // is positive, but the box anchor sits a few units IN from the
@@ -2322,41 +2908,53 @@ class MatchFlow {
         // Taker walks to the flag.
         moveTo(takerId, cornerX + sign * 2.5, cornerY, 620);
 
+        // Resolve target points from the formation shape; per-variation
+        // modulation tweaks the emphasis (short-corner pulls the spot
+        // receiver to the flag, out-far emphasises the far post, etc.).
+        const nearPt = mapPt(shape.near);
+        const farPt  = mapPt(shape.far);
+        const spotPt = mapPt(shape.spot);
+        const edgePt = mapPt(shape.edge);
+        const outletPt = mapPt(shape.outlet);
+        const fillerPts = (shape.fillers || []).map(mapPt);
+
         if (variation === 'short') {
-            // Short corner — aerialSpot becomes the SHORT receiver near
-            // the flag. Other aerials still crowd the box (the short
-            // corner can chain into a deeper cross next tick).
+            // Short corner — the spot receiver moves to a short-pass
+            // position near the flag. Other roles still crowd the box
+            // (the short corner can chain into a deeper cross).
             const shortX = cornerX + sign * 7;
             const shortY = isTopFlag ? cornerY + 8 : cornerY - 8;
             moveTo(aerialSpot, shortX, shortY, 500);
-            moveTo(aerialNear, boxAnchorX + sign * 2, isTopFlag ? 40 : 60, 480);
-            moveTo(aerialFar,  boxAnchorX + sign * 2, isTopFlag ? 60 : 40, 480);
-            moveTo(edgeShooter, boxAnchorX + sign * 10, 50, 500);
-            moveTo(outlet, team === 'player' ? 60 : 40, 50, 540);
-            fillers.forEach((id, i) => {
-                const spots = [
-                    [boxAnchorX + sign * 6, isTopFlag ? 65 : 35],
-                    [boxAnchorX + sign * 7, 50],
-                    [boxAnchorX + sign * 4, isTopFlag ? 55 : 45],
-                ];
-                const [fx, fy] = spots[i] || [boxAnchorX + sign * 8, 50];
-                moveTo(id, fx, fy, 460 + i * 30);
+            moveTo(aerialNear, nearPt.x + sign * 1, nearPt.y, 480);    // pull back slightly
+            moveTo(aerialFar,  farPt.x + sign * 1,  farPt.y,  480);
+            moveTo(edgeShooter, edgePt.x, edgePt.y, 500);
+            moveTo(outlet, outletPt.x, outletPt.y, 540);
+            fillerPts.forEach((pt, i) => {
+                moveTo(fillers[i], pt.x, pt.y, 460 + i * 30);
+            });
+        } else if (variation === 'pull_back') {
+            // Driven pull-back — edge shooter is the primary receiver,
+            // pulled in slightly closer to the box. Aerial threats still
+            // present to draw defenders away from the edge.
+            moveTo(aerialNear, nearPt.x, nearPt.y, 480);
+            moveTo(aerialFar,  farPt.x,  farPt.y,  480);
+            moveTo(aerialSpot, spotPt.x, spotPt.y, 500);
+            moveTo(edgeShooter, edgePt.x + sign * -3, edgePt.y, 500); // pull in
+            moveTo(outlet, outletPt.x, outletPt.y, 540);
+            fillerPts.forEach((pt, i) => {
+                moveTo(fillers[i], pt.x, pt.y, 460 + i * 30);
             });
         } else {
-            // Crossing variations — full box crowding.
-            moveTo(aerialNear, boxAnchorX + sign * 1, isTopFlag ? 38 : 62, 480);
-            moveTo(aerialFar,  boxAnchorX + sign * 1, isTopFlag ? 62 : 38, 480);
-            moveTo(aerialSpot, boxAnchorX + sign * 6, 50, 500);
-            moveTo(edgeShooter, boxAnchorX + sign * 12, 50, 520);
-            moveTo(outlet, team === 'player' ? 60 : 40, 50, 540);
-            fillers.forEach((id, i) => {
-                const spots = [
-                    [boxAnchorX + sign * 9, isTopFlag ? 65 : 35],   // pull-back zone
-                    [boxAnchorX + sign * 5, isTopFlag ? 55 : 45],
-                    [boxAnchorX + sign * 5, isTopFlag ? 45 : 55],
-                ];
-                const [fx, fy] = spots[i] || [boxAnchorX + sign * 10, 50];
-                moveTo(id, fx, fy, 460 + i * 30);
+            // in_near / out_far — full box crowding. out_far swings the
+            // aerial emphasis to the far post (small offset shifts).
+            const farBias = variation === 'out_far';
+            moveTo(aerialNear, nearPt.x + (farBias ? sign * 1.5 : 0), nearPt.y, 480);
+            moveTo(aerialFar,  farPt.x  + (farBias ? sign * -1.5 : 0), farPt.y, 480);
+            moveTo(aerialSpot, spotPt.x, spotPt.y, 500);
+            moveTo(edgeShooter, edgePt.x, edgePt.y, 520);
+            moveTo(outlet, outletPt.x, outletPt.y, 540);
+            fillerPts.forEach((pt, i) => {
+                moveTo(fillers[i], pt.x, pt.y, 460 + i * 30);
             });
         }
 
@@ -2375,25 +2973,52 @@ class MatchFlow {
             this.anim.animateMove(gkId, gkV.pitchX, gkV.pitchY, gkX, gkY, 480);
         }
 
-        // Tallest defenders MAN-MARK the aerial threats. Each marker
-        // stands ~1.5 units behind their attacker (toward their own goal).
+        // Defender shape — formation-aware. 'man' style man-marks the
+        // three aerial threats tightly; 'zonal' style packs the 6-yard
+        // box and lets attackers run into zones. The defending team's
+        // own formation drives the choice (read from event payload;
+        // falls back to the attacker's shape's defenderStyle if the
+        // defender formation wasn't passed).
+        const defShape =
+            MatchFlow.CORNER_SHAPES[defenderFormation] ||
+            MatchFlow.CORNER_SHAPES['442'];
+        const style = defShape.defenderStyle || shape.defenderStyle || 'man';
+
         const allDef = this._outfield(defTeam);
         const defByHeading = allDef.slice().sort(
             (a, b) => (info(b).heading || 60) - (info(a).heading || 60),
         );
-        const markers = new Map();   // attackerId → defenderId
         const usedDef = new Set();
-        [aerialNear, aerialFar, aerialSpot].forEach((atk) => {
-            if (!atk) return;
-            const def = defByHeading.find(id => !usedDef.has(id));
-            if (def) { markers.set(atk, def); usedDef.add(def); }
-        });
 
-        markers.forEach((defId, atkId) => {
-            const atkV = this._vis(atkId);
-            if (!atkV) return;
-            moveTo(defId, atkV.pitchX + sign * 1.5, atkV.pitchY, 480);
-        });
+        if (style === 'man') {
+            // Tallest defenders MAN-MARK the aerial threats. Each marker
+            // stands ~1.5 units behind their attacker (toward own goal).
+            const markers = new Map();
+            [aerialNear, aerialFar, aerialSpot].forEach((atk) => {
+                if (!atk) return;
+                const def = defByHeading.find(id => !usedDef.has(id));
+                if (def) { markers.set(atk, def); usedDef.add(def); }
+            });
+            markers.forEach((defId, atkId) => {
+                const atkV = this._vis(atkId);
+                if (!atkV) return;
+                moveTo(defId, atkV.pitchX + sign * 1.5, atkV.pitchY, 480);
+            });
+        } else {
+            // Zonal — top three defenders take pre-set spots in the
+            // 6-yd box rather than chasing attackers.
+            const zonalPrimary = [
+                [gkHomeX - sign * -4, 44],
+                [gkHomeX - sign * -4, 50],
+                [gkHomeX - sign * -4, 56],
+            ];
+            zonalPrimary.forEach(([zx, zy], i) => {
+                const d = defByHeading[i];
+                if (!d) return;
+                usedDef.add(d);
+                moveTo(d, zx, zy, 480);
+            });
+        }
 
         // One defender tracks the outlet (stays high to cover the
         // counter-attack threat).
@@ -2403,8 +3028,8 @@ class MatchFlow {
             moveTo(outletTracker, team === 'player' ? 53 : 47, 50, 540);
         }
 
-        // Remaining defenders form the ZONAL layer — three at the
-        // 6-yard line, two at the edge of the box.
+        // Remaining defenders form the second zonal layer — pack the
+        // edge of the 6-yd box + the edge of the penalty area.
         const zonalDefs = allDef.filter(id => !usedDef.has(id));
         const zonalSpots = [
             [gkHomeX - sign * -5, 45],
@@ -2615,63 +3240,188 @@ class MatchFlow {
     // Thrower walks to touchline. Two teammates move nearby to receive.
     // After pause the ball is thrown infield.
 
-    _evThrowin({ team, sideY, throwX }) {
+    _evThrowin({ team, sideY, throwX, throwerId, attackerFormation, defenderFormation }) {
         if (!team) return;
+        const defTeam = team === 'player' ? 'cpu' : 'player';
         const sy = sideY != null ? sideY : (Math.random() > 0.5 ? 2 : 98);
         const tx = throwX != null ? throwX : 18 + Math.random() * 64;
-        // Infield Y — opposite side from touchline, moderately close
-        const innerY = sy < 50 ? 20 + Math.random() * 20 : 60 + Math.random() * 20;
+        const isTopTouchline = sy < 50;
 
-        // Ball placed on the touchline at the throw-in spot — no roll-in animation.
+        // Detect the throw-in's pitch SECTION from the attacker's
+        // perspective. Player team attacks RIGHT → high x is the
+        // attacking third. CPU attacks LEFT → low x is attacking.
+        // Mid third is roughly 33..67 regardless of team.
+        const section = (() => {
+            if (team === 'player') {
+                if (tx > 67) return 'attacking_third';
+                if (tx > 33) return 'middle_third';
+                return 'own_third';
+            } else {
+                if (tx < 33) return 'attacking_third';
+                if (tx < 67) return 'middle_third';
+                return 'own_third';
+            }
+        })();
+        const shape =
+            MatchFlow.THROWIN_SHAPES[section]?.[attackerFormation] ||
+            MatchFlow.THROWIN_SHAPES[section]?.['442'] ||
+            MatchFlow.THROWIN_SHAPES.middle_third['442'];
+
+        // Coord helpers — stored coords assume player team attacking
+        // right + top touchline. Mirror x for cpu, y for bottom touchline.
+        // For player team in attacking third, the x stored (e.g. 87)
+        // already lines up. For middle/own third stored xs are toward
+        // the team's own goal, which for cpu we mirror to the opposite end.
+        const mapX = (x) => team === 'player' ? x : (100 - x);
+        const mapY = (y) => isTopTouchline ? y : (100 - y);
+        const mapPt = (pt) => ({ x: mapX(pt.x), y: mapY(pt.y) });
+
+        // Ball sits exactly ON the touchline (y=0 or y=100), not the
+        // 2-units-inside default that older callers used. The thrower
+        // dot will stand BEYOND it (y=-3 or y=103) so the visual reads
+        // as "outside the field of play, about to throw" instead of
+        // both ball and thrower sitting inside the pitch.
+        const ballY = isTopTouchline ? 0 : 100;
         this._ballOwner = null;
-        this._placeBall(tx, sy);
+        this._placeBall(tx, ballY);
 
-        // Thrower goes to touchline
-        const throwerId = this._randOf(team);
-        if (throwerId != null) {
-            this._move(throwerId, tx, sy < 50 ? 4 : 96, 480);
+        // ── Freeze drift while the throw-in plays out. Without this,
+        // the ~700 ms drift cadence pulls receivers/opponents back to
+        // their phase heatmap targets in the middle of the sequence.
+        const lockedIds = [...this._ids(team), ...this._ids(defTeam)];
+        lockedIds.forEach(id => this._scriptedIds.add(id));
+        const POLL_MS      = this._ms(400);
+        const MAX_LOCK_MS  = this._ms(3500);
+        const lockStart    = performance.now();
+        const checkRelease = () => {
+            if (!lockedIds.some(id => this._scriptedIds.has(id))) return;
+            const elapsed = performance.now() - lockStart;
+            const ownerTeam = this._ballOwner != null
+                ? (this._ballOwner < 100 ? 'player' : 'cpu')
+                : null;
+            // Release when the receiver has the ball (sequence done)
+            // OR the safety cap is hit.
+            if (ownerTeam || elapsed > MAX_LOCK_MS) {
+                lockedIds.forEach(id => this._scriptedIds.delete(id));
+            } else {
+                setTimeout(checkRelease, POLL_MS);
+            }
+        };
+        setTimeout(checkRelease, this._ms(1500));
+
+        // Thrower walks OUTSIDE the pitch to a spot a couple of units
+        // beyond the touchline — that's where a real player stands to
+        // take a throw-in. Use the ID supplied by the outer sim (so
+        // the commentary names and the animated player are the same
+        // person). Fall back to the nearest teammate when the ID is
+        // missing or stale, and only truly random as a last resort.
+        let thrower = (throwerId != null && this._vis(throwerId))
+            ? throwerId
+            : this._pickNearTeamId(team, tx, sy);
+        if (thrower == null) thrower = this._randOf(team);
+        const throwerOutY = isTopTouchline ? -3 : 103;
+        if (thrower != null) {
+            // Bypass the standard _move clamp (which keeps players
+            // inside 3..97) — the throw-in is the one moment the dot
+            // should sit OUTSIDE the playable area.
+            const v = this._vis(thrower);
+            if (v) {
+                this.anim.animateMove(
+                    thrower,
+                    v.pitchX, v.pitchY,
+                    tx, throwerOutY,
+                    this._ms(480),
+                );
+            }
         }
+        // Used below for receiver assignment — the thrower is excluded
+        // from the candidate list so we don't pick them to receive
+        // their own throw.
+        const throwerIdResolved = thrower;
 
-        // 2 teammates fan out nearby to receive
-        this._outfield(team)
-            .filter(id => id !== throwerId)
-            .slice(0, 2)
-            .forEach((id, i) => {
-                const rx = this._clamp(tx + (i === 0 ? -12 : 12) + (Math.random()-0.5)*6);
-                const ry = this._clamp(innerY + (Math.random()-0.5)*12);
-                this._move(id, rx, ry, 500 + i * 80);
-            });
+        // Position the receivers per the formation shape — pick
+        // closest available teammates (excluding the thrower) so
+        // the assignment lines up with who's physically nearby.
+        const teamIds = this._outfield(team).filter(id => id !== throwerIdResolved);
+        const usedTeam = new Set();
+        const recvPts = (shape.receivers || []).map(mapPt);
+        const receiverIds = [];
+        recvPts.forEach((pt, i) => {
+            const pick = teamIds
+                .filter(id => !usedTeam.has(id))
+                .map(id => {
+                    const v = this._vis(id);
+                    return v ? { id, d: Math.hypot(v.pitchX - pt.x, v.pitchY - pt.y) } : null;
+                })
+                .filter(Boolean)
+                .sort((a, b) => a.d - b.d)[0];
+            if (pick) {
+                usedTeam.add(pick.id);
+                receiverIds.push(pick.id);
+                this._move(pick.id, pt.x, pt.y, 500 + i * 80);
+            }
+        });
 
-        // Opponents drop off — don't crowd the thrower
-        this._outfield(team === 'player' ? 'cpu' : 'player')
-            .slice(0, 3)
-            .forEach(id => {
-                const t = this._targetPos(id);
-                if (t) this._move(id, t.x + (Math.random()-0.5)*6, t.y + (Math.random()-0.5)*6, 600);
-            });
+        // Defenders press the corresponding receivers (closest-defender
+        // assignment to each preset opponent target).
+        const oppIds  = this._outfield(defTeam);
+        const oppPts  = (shape.opponents || []).map(mapPt);
+        const usedOpp = new Set();
+        oppPts.forEach((pt, i) => {
+            const pick = oppIds
+                .filter(id => !usedOpp.has(id))
+                .map(id => {
+                    const v = this._vis(id);
+                    return v ? { id, d: Math.hypot(v.pitchX - pt.x, v.pitchY - pt.y) } : null;
+                })
+                .filter(Boolean)
+                .sort((a, b) => a.d - b.d)[0];
+            if (pick) {
+                usedOpp.add(pick.id);
+                this._move(pick.id, pt.x, pt.y, 520 + i * 60);
+            }
+        });
 
-        // After setup, throw the ball in
+        // ── Delivery ────────────────────────────────────────────
+        // Long throws to attacking-third boxes get a higher arc and
+        // land at the primary receiver (first in shape.receivers).
+        // Short throws fire flat to the closest receiver.
+        const isLong = shape.delivery === 'long';
+        const setupDelay = isLong ? 900 : 680;
         setTimeout(() => {
-            // Pick receiver closest to inner zone
-            const recvId = this._outfield(team)
-                .filter(id => id !== throwerId)
-                .sort((a, b) => {
-                    const va = this._vis(a), vb = this._vis(b);
-                    if (!va || !vb) return 0;
-                    return Math.abs(va.pitchY - innerY) - Math.abs(vb.pitchY - innerY);
-                })[0];
-            if (recvId != null) {
-                this._ballOwner = null;
-                const rv = this._vis(recvId);
-                if (rv) {
-                    this._animBall(rv.pitchX, rv.pitchY, 360, true);
-                    setTimeout(() => {
-                        this._ballTo(recvId, 220);
-                        this._applyPush(team, 1.5);
-                    }, 390);
+            // Re-pick receiver in case positions shifted slightly.
+            let recvId = receiverIds[0];
+            if (!isLong) {
+                // Short throw — pick whichever receiver is closest to
+                // the thrower right now (handles late-arriving runners).
+                const tv = this._vis(throwerIdResolved);
+                if (tv && receiverIds.length) {
+                    recvId = receiverIds
+                        .map(id => {
+                            const v = this._vis(id);
+                            return v ? { id, d: Math.hypot(v.pitchX - tv.pitchX, v.pitchY - tv.pitchY) } : null;
+                        })
+                        .filter(Boolean)
+                        .sort((a, b) => a.d - b.d)[0]?.id;
                 }
             }
-        }, 680);
+            if (recvId == null) return;
+            const rv = this._vis(recvId);
+            if (!rv) return;
+            this._ballOwner = null;
+            // Distance is measured from the ball's actual position
+            // (on the touchline) — was previously measured from `sy`
+            // (2 or 98) which read as a 2-unit shorter throw.
+            const dist = Math.hypot(rv.pitchX - tx, rv.pitchY - ballY);
+            const ballMs = this._ballDurationMs(dist, isLong
+                ? MatchFlow.BALL_SHOT_MPS * 0.65
+                : MatchFlow.BALL_AVG_MPS);
+            this._animBall(rv.pitchX, rv.pitchY, ballMs, isLong);
+            setTimeout(() => {
+                this._ballTo(recvId, 220);
+                this._applyPush(team, isLong ? 2.5 : 1.5);
+            }, ballMs + 30);
+        }, setupDelay);
     }
 
     // ─── Free kick ────────────────────────────────────────────────────────────────
