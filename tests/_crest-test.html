@@ -26,18 +26,18 @@
   Couldn't load <code>football-sim.js</code> via <code>fetch()</code>.
   Browsers block <code>fetch</code> from <code>file://</code> pages, so open this test through a local
   server instead, e.g. run <code>python3 -m http.server</code> in the project folder and visit
-  <code>http://localhost:8000/_crest-test.html</code>.
+  <code>http://localhost:8000/tests/_crest-test.html</code>.
 </div>
 
 <div id="content"></div>
 
-<script src="random.js"></script>
+<script src="../random.js"></script>
 <script>
 (async function () {
   // --- Pull the live CrestGenerator class out of football-sim.js -------------
   let CrestGenerator;
   try {
-    const src = await fetch('football-sim.js').then(r => {
+    const src = await fetch('../football-sim.js').then(r => {
       if (!r.ok) throw new Error('HTTP ' + r.status);
       return r.text();
     });

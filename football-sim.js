@@ -647,7 +647,158 @@ class AvatarGenerator {
     return this.shade(color, factor);
   }
 
-  static generateAvatar(seed, teamJersey = null) {
+  // ── Appearance demographics ──────────────────────────────────────
+  // Broad regional tendencies for skin / hair / eye colour. These are
+  // *weights*, never hard rules: every colour keeps a non-zero weight in
+  // every region, so any look stays possible for any nationality — only
+  // the odds shift. Index order matches the skinTones / hairColors /
+  // eyeColors arrays in generateAvatar.
+  static _REGION_PROFILES = {
+    north_european: {
+      skin: [5, 5, 2, 0.7, 0.3, 0.15, 0.1],
+      hair: [2, 2.5, 3.5, 4, 3.5, 3.5, 1.3, 0.05, 0.05],
+      eyes: [2, 3.5, 2.8, 2, 1.2, 2.5],
+    },
+    south_european: {
+      skin: [2.5, 5, 4, 1.4, 0.5, 0.25, 0.12],
+      hair: [4, 4, 4, 3, 1.4, 0.8, 0.5, 0.05, 0.05],
+      eyes: [4, 1.4, 1.2, 2.2, 1.6, 3.2],
+    },
+    latin_american: {
+      skin: [1.5, 3.5, 4, 3.5, 2.2, 1.2, 0.6],
+      hair: [5, 3.5, 2.5, 1.4, 0.5, 0.3, 0.25, 0.04, 0.04],
+      eyes: [4.5, 0.7, 0.6, 1.6, 3.5, 3.2],
+    },
+    sub_saharan: {
+      skin: [0.05, 0.2, 0.7, 1.8, 3.5, 5, 4],
+      hair: [7, 3, 0.8, 0.25, 0.08, 0.05, 0.05, 0.03, 0.03],
+      eyes: [4.5, 0.15, 0.15, 1.2, 4.5, 3],
+    },
+    north_africa_mideast: {
+      skin: [0.8, 3, 4.5, 3, 1.4, 0.6, 0.25],
+      hair: [6, 3.2, 1.6, 0.6, 0.2, 0.12, 0.18, 0.03, 0.03],
+      eyes: [4.5, 0.5, 0.4, 1.8, 4, 3],
+    },
+    east_asian: {
+      skin: [3, 5, 3, 1, 0.3, 0.12, 0.06],
+      hair: [8, 2, 0.5, 0.12, 0.05, 0.03, 0.04, 0.02, 0.02],
+      eyes: [4, 0.1, 0.1, 1, 5, 2.5],
+    },
+    southeast_asian: {
+      skin: [0.8, 3, 4.5, 3.2, 1.3, 0.5, 0.2],
+      hair: [7.5, 2.4, 0.6, 0.15, 0.06, 0.03, 0.04, 0.02, 0.02],
+      eyes: [4.5, 0.1, 0.1, 1, 4.8, 2.6],
+    },
+    oceanian: {
+      skin: [3, 4, 3, 1.6, 1, 0.7, 0.5],
+      hair: [3.5, 3, 3, 3, 2.2, 2, 1, 0.06, 0.06],
+      eyes: [3, 2.4, 1.8, 2, 1.6, 3],
+    },
+    default: {
+      skin: [1.5, 3, 3.5, 3, 2.5, 1.6, 1],
+      hair: [4, 3, 2.5, 2, 1.4, 1, 0.7, 0.1, 0.1],
+      eyes: [4, 1.2, 1, 1.8, 3, 3],
+    },
+  };
+
+  // Nation → region. Covers the Tier-1 pool plus the SEA nations; any
+  // unlisted nation falls back to its confederation, then to 'default'.
+  static _NATION_REGION = {
+    Brazil: "latin_american", Argentina: "latin_american",
+    Uruguay: "latin_american", Chile: "latin_american",
+    Colombia: "latin_american", Mexico: "latin_american",
+    Spain: "south_european", Italy: "south_european",
+    Portugal: "south_european", France: "south_european",
+    Croatia: "south_european",
+    Germany: "north_european", England: "north_european",
+    Netherlands: "north_european", Belgium: "north_european",
+    Austria: "north_european", Czechia: "north_european",
+    Poland: "north_european",
+    Egypt: "north_africa_mideast", Morocco: "north_africa_mideast",
+    Iran: "north_africa_mideast", "Saudi Arabia": "north_africa_mideast",
+    Japan: "east_asian", "South Korea": "east_asian",
+    Senegal: "sub_saharan", Nigeria: "sub_saharan",
+    Australia: "oceanian", "New Zealand": "oceanian",
+    USA: "oceanian", Canada: "oceanian",
+    Vietnam: "southeast_asian", Thailand: "southeast_asian",
+    Indonesia: "southeast_asian", Malaysia: "southeast_asian",
+    Philippines: "southeast_asian", Singapore: "southeast_asian",
+    Myanmar: "southeast_asian", Cambodia: "southeast_asian",
+    Laos: "southeast_asian", Brunei: "southeast_asian",
+  };
+
+  // Resolve a nation (object or name string) to a region key.
+  static _regionForNation(nation) {
+    if (!nation) return "default";
+    const name = typeof nation === "string" ? nation : nation.name;
+    const direct = this._NATION_REGION[name];
+    if (direct) return direct;
+    const conf = nation && nation.confederation;
+    if (conf) {
+      return (
+        { UEFA: "south_european", CONMEBOL: "latin_american", CAF: "sub_saharan" }[
+          conf
+        ] || "default"
+      );
+    }
+    return "default";
+  }
+
+  // Weighted pick — consumes exactly one rng() draw, like the plain
+  // pick(), so swapping it in doesn't shift the rest of the sequence.
+  static _weightedPick(rng, arr, weights) {
+    let total = 0;
+    for (let i = 0; i < arr.length; i++) total += (weights && weights[i]) || 0;
+    const roll = rng();
+    if (total <= 0) return arr[Math.floor(roll * arr.length)];
+    let r = roll * total;
+    for (let i = 0; i < arr.length; i++) {
+      r -= weights[i] || 0;
+      if (r <= 0) return arr[i];
+    }
+    return arr[arr.length - 1];
+  }
+
+  // Linear blend between two #rrggbb colours (t = 0 → a, 1 → b).
+  static _mix(a, b, t) {
+    if (t <= 0) return a;
+    if (t >= 1) return b;
+    const pa = parseInt(a.slice(1), 16),
+      pb = parseInt(b.slice(1), 16);
+    const ch = (sh) => {
+      const ca = (pa >> sh) & 0xff,
+        cb = (pb >> sh) & 0xff;
+      return Math.round(ca + (cb - ca) * t);
+    };
+    return (
+      "#" +
+      ((1 << 24) + (ch(16) << 16) + (ch(8) << 8) + ch(0)).toString(16).slice(1)
+    );
+  }
+
+  // Silver tone hair and beards blend toward as a player greys.
+  static _GREY = "#D2D2CE";
+
+  // Age-driven appearance signals, all 0-1, derived purely from the
+  // avatar's *current* age and the genes rolled in generateAvatar — so an
+  // avatar greys / recedes smoothly as the player ages each season.
+  //   grey   — scalp & beard greying    recede — hairline loss
+  //   lines  — facial lines on 30s+
+  static _ageEffects(avatar) {
+    const clamp = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+    const age = (avatar && avatar.age) || 25;
+    const gs = avatar && avatar.greyStart != null ? avatar.greyStart : 999;
+    const ge = avatar && avatar.greyEnd != null ? avatar.greyEnd : 1000;
+    const rs = avatar && avatar.recedeStart != null ? avatar.recedeStart : 999;
+    const ba = avatar && avatar.baldAge != null ? avatar.baldAge : 1000;
+    return {
+      grey: clamp((age - gs) / Math.max(1, ge - gs)),
+      recede: clamp((age - rs) / Math.max(1, ba - rs)),
+      lines: clamp((age - 33) / 13),
+    };
+  }
+
+  static generateAvatar(seed, teamJersey = null, opts = {}) {
     const rng = this.seededRandom(seed);
     const pick = (arr) => arr[Math.floor(rng() * arr.length)];
     const skinTones = [
@@ -679,6 +830,10 @@ class AvatarGenerator {
       "mohawk",
       "afro",
       "bald",
+      "buzz",
+      "fade",
+      "manbun",
+      "dreads",
     ];
     const eyeColors = [
       "#3D1C02",
@@ -696,16 +851,47 @@ class AvatarGenerator {
       "#DDCC00",
       "#CC6600",
     ];
+    // Nationality nudges skin / hair / eye colour toward broad regional
+    // tendencies (see _REGION_PROFILES) — every colour stays possible,
+    // only the weighting changes. _weightedPick consumes one rng() draw
+    // each, exactly like the plain pick(), so the roll order is stable.
+    const profile =
+      this._REGION_PROFILES[this._regionForNation(opts.nation)] ||
+      this._REGION_PROFILES.default;
+    const wpick = (arr, w) => this._weightedPick(rng, arr, w);
+    const age = opts.age != null ? opts.age : 25;
+
+    // Roll each trait in a fixed order so a given seed always yields the
+    // same avatar. The beard colour is derived from the hair colour — with
+    // a small ± shade so it isn't a perfectly flat match — instead of
+    // being picked independently; it still consumes exactly one rng() draw.
+    const skin = wpick(skinTones, profile.skin);
+    const hair = wpick(hairColors, profile.hair);
+    const hairStyle = pick(hairStyles);
+    const eyes = wpick(eyeColors, profile.eyes);
+    const jersey = teamJersey || pick(jerseyColors);
+    const build = pick(["slim", "athletic", "stocky"]);
+    const hasBeard = rng() > 0.52;
+    const beardColor = this.shade(hair, Math.round((rng() - 0.5) * 24));
+    const expr = Math.floor(rng() * 3);
+
+    // Age genes — rolled once here, then _ageEffects derives the *current*
+    // grey / recede amount from these plus the avatar's live age, so the
+    // face ages smoothly over a career. Appended at the end of the rng
+    // sequence so they never disturb the traits rolled above.
+    const greyStart = Math.round(27 + rng() * 17); // greying begins 27-44
+    const greyEnd = greyStart + Math.round(16 + rng() * 22); // span to full grey
+    // ~32% of players are balding-prone; the rest never recede.
+    let recedeStart = 999,
+      baldAge = 1000;
+    if (rng() < 0.32) {
+      baldAge = Math.round(29 + rng() * 23); // goes bald 29-52
+      recedeStart = baldAge - Math.round(5 + rng() * 7); // recedes 5-12 yrs before
+    }
+
     return {
-      skin: pick(skinTones),
-      hair: pick(hairColors),
-      hairStyle: pick(hairStyles),
-      eyes: pick(eyeColors),
-      jersey: teamJersey || pick(jerseyColors),
-      build: pick(["slim", "athletic", "stocky"]),
-      hasBeard: rng() > 0.52,
-      beardColor: pick(hairColors),
-      expr: Math.floor(rng() * 3),
+      skin, hair, hairStyle, eyes, jersey, build, hasBeard, beardColor, expr,
+      age, greyStart, greyEnd, recedeStart, baldAge,
     };
   }
 
@@ -785,6 +971,8 @@ class AvatarGenerator {
       hrx = 17,
       hry = 21;
     const topY = hcy - hry;
+    // Age-driven signals (greying, face lines) for this render.
+    const fx = this._ageEffects(avatar);
 
     // ── Figure-scoped gradients (auto-added to <defs> by SVG.js) ──
     const hdGrad = draw
@@ -927,10 +1115,16 @@ class AvatarGenerator {
     this.drawHair(avatar, hcx, hcy, hrx, hry, draw);
 
     // ── Eyebrows ───────────────────────────────────────────────
-    const browC =
-      avatar.hair === "#DAA520" || avatar.hair === "#C19A6B"
-        ? "#7a5800"
-        : this.shade(avatar.hair, -10);
+    // Brow colour follows the (age-greyed) hair, darkened so it stays
+    // readable. Light hair gets a deeper push so pale brows don't wash
+    // out — driven by computed luminance, not a hard-coded hex list.
+    // Brows grey more slowly than scalp hair.
+    const browHair = this._mix(avatar.hair, this._GREY, fx.grey * 0.65);
+    const _hairLum =
+      (parseInt(browHair.slice(1, 3), 16) || 0) * 0.299 +
+      (parseInt(browHair.slice(3, 5), 16) || 0) * 0.587 +
+      (parseInt(browHair.slice(5, 7), 16) || 0) * 0.114;
+    const browC = this.shade(browHair, _hairLum > 140 ? -38 : -10);
     const browY = hcy - 9;
     const brow = (d) =>
       draw
@@ -1007,36 +1201,70 @@ class AvatarGenerator {
         .stroke({ color: lipC, width: 1.1, linecap: "round" });
     }
 
-    // ── Beard / stubble ────────────────────────────────────────
+    // ── Beard ──────────────────────────────────────────────────
+    // Two stacked jaw shapes give the beard depth: a near-opaque base
+    // layer plus a denser inner core, then a moustache stroke. The old
+    // 0.12–0.2 opacities left the beard almost invisible against skin.
     if (avatar.hasBeard) {
-      const bc = avatar.beardColor;
+      // Beards grey a touch faster than scalp hair.
+      const bc = this._mix(
+        avatar.beardColor,
+        this._GREY,
+        Math.min(1, fx.grey * 1.15),
+      );
       draw
         .path(
           `M35,${hcy + 11} Q50,${hcy + 25} 65,${hcy + 11} Q63,${hcy + 20} 50,${hcy + 24} Q37,${hcy + 20} 35,${hcy + 11} Z`,
         )
         .fill(bc)
-        .opacity(0.2);
+        .opacity(0.92);
       draw
         .path(
           `M37,${hcy + 9} Q50,${hcy + 22} 63,${hcy + 9} Q61,${hcy + 17} 50,${hcy + 21} Q39,${hcy + 17} 37,${hcy + 9} Z`,
         )
         .fill(bc)
-        .opacity(0.12);
+        .opacity(0.6);
       draw
         .path(`M45.5,${my - 1} Q50,${my + 1} 54.5,${my - 1}`)
         .fill("none")
-        .stroke({ color: bc, width: 1.1, opacity: 0.35 });
+        .stroke({ color: bc, width: 1.3, opacity: 0.9 });
+    }
+
+    // ── Face lines (older players) ─────────────────────────────
+    // Forehead creases, crow's feet and nasolabial folds fade in
+    // through the player's 30s (fx.lines ramps 0→1 across ages 33-46).
+    if (fx.lines > 0) {
+      const lo = 0.12 + fx.lines * 0.32;
+      const ln = (d, o) =>
+        draw
+          .path(d)
+          .fill("none")
+          .stroke({ color: skD, width: 0.7, opacity: o, linecap: "round" });
+      ln(`M42,${hcy - 13} Q50,${hcy - 14.6} 58,${hcy - 13}`, lo);
+      if (fx.lines > 0.5)
+        ln(`M43,${hcy - 10} Q50,${hcy - 11.3} 57,${hcy - 10}`, lo * 0.78);
+      ln(`M39,${ey - 1.6} Q36.4,${ey - 1.9} 34.6,${ey - 2.7}`, lo * 0.9);
+      ln(`M39,${ey + 1} Q36.4,${ey + 1.4} 34.8,${ey + 1.9}`, lo * 0.9);
+      ln(`M61,${ey - 1.6} Q63.6,${ey - 1.9} 65.4,${ey - 2.7}`, lo * 0.9);
+      ln(`M61,${ey + 1} Q63.6,${ey + 1.4} 65.2,${ey + 1.9}`, lo * 0.9);
+      ln(`M46.5,${ny} Q44,${ny + 4} 45,${ny + 8}`, lo);
+      ln(`M53.5,${ny} Q56,${ny + 4} 55,${ny + 8}`, lo);
     }
   }
 
   // Adds hair shapes to the supplied SVG.js draw root. Same geometry as before.
   // (Returns void — the old string-returning shape isn't needed any more.)
   static drawHair(avatar, cx, cy, rx, ry, draw) {
-    const hair = avatar.hair;
+    const fx = this._ageEffects(avatar);
+    // Hair greys toward silver as the player ages; every style below
+    // draws with this colour, so greying is automatic across all 12.
+    const hair = this._mix(avatar.hair, this._GREY, fx.grey);
     const hL = this.shade(hair, 20);
     const topY = cy - ry;
 
-    switch (avatar.hairStyle) {
+    // A balding-prone veteran past his bald age renders bare-headed.
+    const style = fx.recede >= 1 ? "bald" : avatar.hairStyle;
+    switch (style) {
       case "short": {
         draw
           .path(
@@ -1158,6 +1386,135 @@ class AvatarGenerator {
           .opacity(0.2);
         break;
       }
+      case "buzz": {
+        // Buzz cut — an even, close-cropped layer hugging the skull. Drawn
+        // slightly translucent so a hint of scalp shows through, finished
+        // with a faint hairline so it doesn't read as a bald cap.
+        draw
+          .path(
+            `M${cx - rx},${cy - 4} Q${cx - rx + 1},${topY + 1} ${cx},${topY} Q${cx + rx - 1},${topY + 1} ${cx + rx},${cy - 4} Q${cx + rx},${cy - 12} ${cx},${cy - 14} Q${cx - rx},${cy - 12} ${cx - rx},${cy - 4} Z`,
+          )
+          .fill(hair)
+          .opacity(0.82);
+        draw
+          .path(
+            `M${cx - rx + 2},${cy - 3} Q${cx},${cy - 7} ${cx + rx - 2},${cy - 3}`,
+          )
+          .fill("none")
+          .stroke({
+            color: this.shade(hair, -16),
+            width: 0.9,
+            opacity: 0.4,
+            linecap: "round",
+          });
+        draw
+          .ellipse(11, 6)
+          .center(cx - 2, topY + 4)
+          .fill(hL)
+          .opacity(0.3);
+        break;
+      }
+      case "fade": {
+        // Fade / undercut — full volume on top, sides cropped down to a
+        // faint shadow. The low-opacity side bands read as the shaved fade.
+        draw
+          .path(
+            `M${cx - rx},${cy - 4} Q${cx - rx},${topY + 7} ${cx - rx + 6},${topY + 6} L${cx - rx + 6},${cy - 3} Z`,
+          )
+          .fill(hair)
+          .opacity(0.2);
+        draw
+          .path(
+            `M${cx + rx},${cy - 4} Q${cx + rx},${topY + 7} ${cx + rx - 6},${topY + 6} L${cx + rx - 6},${cy - 3} Z`,
+          )
+          .fill(hair)
+          .opacity(0.2);
+        draw
+          .path(
+            `M${cx - rx + 5},${topY + 7} Q${cx - rx + 3},${topY - 5} ${cx + 1},${topY - 6} Q${cx + rx - 3},${topY - 5} ${cx + rx - 5},${topY + 7} Q${cx},${topY + 3} ${cx - rx + 5},${topY + 7} Z`,
+          )
+          .fill(hair);
+        draw
+          .path(
+            `M${cx - 4},${topY - 2} Q${cx + 2},${topY - 5} ${cx + 8},${topY - 1}`,
+          )
+          .fill("none")
+          .stroke({ color: hL, width: 1.4, opacity: 0.35, linecap: "round" });
+        break;
+      }
+      case "manbun": {
+        // Man bun — hair swept back into a smooth cap, gathered into a knot
+        // that sits proud of the crown above a small tie band.
+        draw
+          .path(
+            `M${cx - rx},${cy - 5} Q${cx - rx + 1},${topY + 1} ${cx},${topY} Q${cx + rx - 1},${topY + 1} ${cx + rx},${cy - 5} Q${cx + rx},${cy - 13} ${cx},${cy - 15} Q${cx - rx},${cy - 13} ${cx - rx},${cy - 5} Z`,
+          )
+          .fill(hair);
+        for (let i = 0; i < 4; i++) {
+          draw
+            .path(
+              `M${cx - rx + 3 + i * 2.5},${cy - 6} Q${cx - 4 + i * 2},${topY + 3} ${cx + 2 + i * 1.5},${topY + 1}`,
+            )
+            .fill("none")
+            .stroke({ color: hL, width: 0.8, opacity: 0.35, linecap: "round" });
+        }
+        draw
+          .rect(9, 2.6)
+          .center(cx, topY + 2)
+          .fill(this.shade(hair, -20))
+          .opacity(0.75)
+          .radius(1);
+        draw.circle(11).center(cx, topY - 3).fill(hair);
+        draw
+          .circle(11)
+          .center(cx, topY - 3)
+          .fill("none")
+          .stroke({ color: this.shade(hair, -14), width: 1, opacity: 0.5 });
+        draw
+          .ellipse(5, 3.4)
+          .center(cx - 2.5, topY - 5)
+          .fill(hL)
+          .opacity(0.4);
+        break;
+      }
+      case "dreads": {
+        // Dreadlocks — a hair cap with thick, rounded locs framing the face,
+        // each loc a round-capped strand plus textured segment circles.
+        draw
+          .path(
+            `M${cx - rx},${cy - 5} Q${cx - rx + 2},${topY - 3} ${cx},${topY - 4} Q${cx + rx - 2},${topY - 3} ${cx + rx},${cy - 5} Q${cx + rx},${cy - 14} ${cx},${topY - 5} Q${cx - rx},${cy - 14} ${cx - rx},${cy - 5} Z`,
+          )
+          .fill(hair);
+        const locs = [
+          [cx - rx - 2, cy - 5, cy + ry - 7],
+          [cx - rx + 1, cy - 8, cy + ry - 1],
+          [cx - rx + 4, cy - 9, cy + ry + 4],
+          [cx + rx + 2, cy - 5, cy + ry - 7],
+          [cx + rx - 1, cy - 8, cy + ry - 1],
+          [cx + rx - 4, cy - 9, cy + ry + 4],
+        ];
+        locs.forEach(([lx, y0, y1]) => {
+          draw
+            .line(lx, y0, lx, y1)
+            .stroke({ color: hair, width: 3.8, linecap: "round" });
+          for (let s = y0 + 2; s <= y1; s += 3.4) {
+            draw.circle(4).center(lx, s).fill(hair);
+          }
+          for (let s = y0 + 3.7; s <= y1; s += 3.4) {
+            draw
+              .circle(4)
+              .center(lx, s)
+              .fill("none")
+              .stroke({ color: this.shade(hair, -16), width: 0.6, opacity: 0.4 });
+          }
+        });
+        draw
+          .ellipse(11, 7)
+          .center(cx - 4, topY)
+          .fill(hL)
+          .opacity(0.22);
+        break;
+      }
       case "bald":
       default: {
         draw
@@ -1167,6 +1524,27 @@ class AvatarGenerator {
           .opacity(0.09);
         break;
       }
+    }
+
+    // Receding hairline — skin-toned wedges carve back the temples as a
+    // balding-prone player nears his bald age (drawn over the finished
+    // hair). Once recede hits 1 the style above already switched to bald.
+    if (fx.recede > 0 && fx.recede < 1) {
+      const sk = avatar.skin;
+      const r = fx.recede;
+      const w = 4 + 9 * r; // wedge width along the hairline
+      const h = 8 + 11 * r; // wedge depth down the temple
+      const ty = topY - 4;
+      draw
+        .path(
+          `M${cx - rx + 1},${ty} L${cx - rx + 1 + w},${ty} Q${cx - rx + 3},${ty + h * 0.55} ${cx - rx + 1},${ty + h} Z`,
+        )
+        .fill(sk);
+      draw
+        .path(
+          `M${cx + rx - 1},${ty} L${cx + rx - 1 - w},${ty} Q${cx + rx - 3},${ty + h * 0.55} ${cx + rx - 1},${ty + h} Z`,
+        )
+        .fill(sk);
     }
   }
 }
@@ -1798,6 +2176,8 @@ class Team {
     const oldOverall = Math.round(player.overall || 60);
     let delta = Team._seasonGrowthDelta(player);
     player.age = Math.max(1, (player.age || 25) + 1);
+    // Keep the avatar's age in sync so it greys / recedes over the career.
+    if (player.avatar) player.avatar.age = player.age;
 
     // Training intensity scales the delta — only growing players
     // benefit from heavy work, but declining players also age
@@ -2380,6 +2760,7 @@ class Team {
     const shift = baseShift + youthPenalty + Team.ageHandicap(age);
     const player = Team.createPlayer(idx, jerseyColor, {
       ...opts,
+      age,
       qualityShift: shift,
     });
     player.age = age;
@@ -2511,7 +2892,7 @@ class Team {
       goals: 0,
       assists: 0,
       isOnField: false,
-      avatar: AvatarGenerator.generateAvatar(idx, jerseyColor),
+      avatar: AvatarGenerator.generateAvatar(idx, jerseyColor, { age, nation }),
       instructions: Team.defaultInstructions(position),
       nameFormat: nation.format || "first_last", // 'last_first' (Vietnamese etc.) → display uses full name
       morale: moraleTier, // tier string ('top' … 'terrible') used by all UI
@@ -3175,6 +3556,7 @@ class Team {
           : ageRoll < 0.8
             ? Random.gaussianInt(26, 2, 24, 28)
             : Random.gaussianInt(19, 2, 17, 22);
+      if (player.avatar) player.avatar.age = player.age;
       // No club, no shirt number while unsigned.
       player.number = null;
       pool.push(player);
@@ -3456,6 +3838,7 @@ class Team {
       // Wonderkid age — 16-19. They join the club young and
       // appear high-overall immediately.
       genius.age = Random.gaussianInt(17, 1, 16, 19);
+      if (genius.avatar) genius.avatar.age = genius.age;
       host.players.push(genius);
       created.push({
         club: host.clubName,
@@ -4849,6 +5232,12 @@ class FootballSimulator {
     // overrides this default.
     this.matchSpeed = "normal"; // 'slow' | 'normal' | 'fast'
     this._cpuLastFormationChangeMinute = 0; // CPU AI cooldown tracker
+
+    // Carrier-pursuit system — lazily created in _onBallReceived
+    // once matchFlow is mounted (Live engine only). Holds the
+    // per-reception decision cache.
+    this.pursuit = null;
+    this._pursuitLog = []; // ring buffer of recent decisions, for debug
 
     // NonLive shortcut: skip every UI/DOM/audio dependency. Audio,
     // dramatic overlay, pitch renderer, animation engine, saved
@@ -15174,6 +15563,197 @@ class FootballSimulator {
     player.stats[key] = (player.stats[key] || 0) + n;
   }
 
+  // ─── Carrier-pursuit hook ─────────────────────────────────────
+  // Called every time a player gains possession. Computes the
+  // tempo-derived time-on-ball, the next event the carrier is
+  // committing to, the geometric pursuers, and an interception
+  // pre-roll. If a pursuer wins the roll, the turnover is applied
+  // immediately (event line + stats + attack-team flip); otherwise
+  // the decision is logged for inspection and the engine's regular
+  // event loop continues unmodified.
+  //
+  // Live engine only (needs matchFlow for live pitch coords). In
+  // NonLive mode the matchFlow is null, so this is a no-op — the
+  // legacy event router still works.
+  _onBallReceived(carrierId) {
+    if (carrierId == null) return null;
+    // GKs catch passes but the pursuit model isn't designed for
+    // them (no zone events, no carry runs). Skip.
+    if (carrierId === 0 || carrierId === 100) return null;
+    if (typeof CarrierPursuit === "undefined") return null;
+
+    if (!this.pursuit) this.pursuit = new CarrierPursuit(this);
+    const decision = this.pursuit.decide(carrierId);
+    if (!decision) return null;
+
+    // Ring-buffer the decision so the test harness / debug panel
+    // can inspect what the system is computing.
+    this._pursuitLog.push({
+      minute: this.rules.getMatchMinute(this.timeRemaining),
+      carrierId,
+      event: decision.event,
+      zone: decision.zone,
+      timeOnBall: Math.round(decision.timeOnBall),
+      pursuers: decision.pursuers?.length || 0,
+      intercepted: decision.intercepted,
+    });
+    if (this._pursuitLog.length > 200) this._pursuitLog.shift();
+
+    // Live-engine visuals — animate committed pursuers toward their
+    // projected foot on the carrier path, with each pursuer's walk
+    // duration set to their geometric arrival time. The intercepting
+    // pursuer (if any) gets a faster, decisive close; non-intercepting
+    // pursuers still move (visible pressure) but a shade slower so
+    // the carrier visibly outpaces them.
+    this._animatePursuers(decision);
+
+    // Intent-aware support runs — dispatch teammate runs NOW (during
+    // the carrier window) so they're in position by the time the
+    // event fires. The carrier's own knowledge of "what's coming" is
+    // the missing ingredient the legacy event-driven `_scheduleSupportRuns`
+    // call couldn't have: it fired AFTER the event, not before.
+    this._dispatchCarrierIntentRuns(decision, carrierId);
+
+    if (decision.intercepted) {
+      this._applyInterception(carrierId, decision);
+    }
+    return decision;
+  }
+
+  // Map the pre-committed event → a support-run kind, then ask the
+  // engine to dispatch 2-3 teammate runs ahead of the event firing.
+  _dispatchCarrierIntentRuns(decision, carrierId) {
+    if (!this.matchFlow) return;
+    if (!this.matchFlow._scheduleSupportRuns) return;
+    const team = carrierId < 100 ? "player" : "cpu";
+    const dir = team === "player" ? 1 : -1;
+    const target = decision.target || null;
+    const anchor = target
+      ? { pitchX: target.x, pitchY: target.y }
+      : null;
+
+    // Kind map. Hold + shortPass / longPass / dribble all get the
+    // gentle 'pass' overlap. throughBall / longPass-into-attacking-
+    // third / cross / shot get specialised runs.
+    const kindByEvent = {
+      hold:        null,           // no support runs — carrier waits
+      shortPass:   "pass",
+      longPass:    "longBall",
+      throughBall: "throughBall",
+      dribble:     "pass",
+      carry:       "carry",
+      cross:       "cross_prep",
+      shot:        "shot",
+    };
+    const kind = kindByEvent[decision.event];
+    if (!kind) return;
+
+    this.matchFlow._scheduleSupportRuns(team, { kind, anchor, dir });
+  }
+
+  // Push each committed pursuer toward their projected foot on the
+  // carrier path. Lives in the simulator (not the pursuit module) so
+  // the visual touch lives next to other animation helpers and stays
+  // Live-only (matchFlow gated). NonLive is a no-op.
+  _animatePursuers(decision) {
+    if (!this.matchFlow) return;
+    const flow = this.matchFlow;
+    if (!flow._move) return;
+    const pursuers = decision.intercepted
+      ? [decision.pursuer]
+      : (decision.pursuers || []);
+    if (!pursuers.length) return;
+    for (const pu of pursuers) {
+      if (pu?.id == null || !pu.foot) continue;
+      // t_pursuer is seconds; convert to ms. Tighten the close for
+      // the actual interceptor so the dot arrives sharply at the foot.
+      const baseMs = Math.max(180, pu.t_pursuer * 1000);
+      const ms = decision.intercepted && pu === decision.pursuer
+        ? baseMs * 0.85
+        : baseMs;
+      flow._move(pu.id, pu.foot.x, pu.foot.y, ms);
+    }
+  }
+
+  // Loose-ball race. Pick the nearest outfielder from each side to
+  // (ballX, ballY) and race them. Inside a 150 ms tie window the
+  // result is a strength/determination duel. The winner becomes the
+  // new carrier and the pursuit pipeline restarts on them. Returns
+  // the winning side ('player'/'cpu') if a winner was resolved,
+  // null otherwise (so the caller can fall back to a deterministic
+  // restart).
+  _onBallLoose(ballX, ballY) {
+    if (typeof CarrierPursuit === "undefined") return null;
+    if (!this.pursuit) this.pursuit = new CarrierPursuit(this);
+    const race = this.pursuit.looseBallRace(ballX, ballY);
+    if (!race?.winner) return null;
+
+    const winnerSide = race.winnerSide;
+    const winnerName = race.winner.player?.name || "A player";
+    const verb = race.contested ? "muscles in"
+               : race.winner.dist < 5 ? "is right there"
+               : "gets there first";
+    this.addEvent(
+      `⚪ Loose ball — <b class="ev-name">${winnerName}</b> ${verb} to claim possession!`,
+      "tackle",
+      winnerSide,
+      "low",
+    );
+
+    // Hand the ball over visually. The Live engine animates the
+    // ball flying to the winner; NonLive is a no-op.
+    this.matchFlow?._ballTo?.(race.winner.id, 320);
+
+    this._attackTeam  = winnerSide;
+    this._attackPhase = "buildup";
+    this._phaseTicks  = 0;
+
+    // Restart the pursuit pipeline from the new carrier — a pressed
+    // recovery can be intercepted immediately, just like a pass.
+    this._onBallReceived(race.winner.id);
+
+    return winnerSide;
+  }
+
+  // Resolve a pre-rolled interception. Turnover semantics match the
+  // existing `tackleEvent` path: opp gains possession, attack phase
+  // resets to buildup, stats credited on both sides.
+  _applyInterception(carrierId, decision) {
+    const carrierTeam = carrierId < 100 ? "player" : "cpu";
+    const oppTeam     = carrierTeam === "player" ? "cpu" : "player";
+    const carrierObj  = this.pursuit._playerFromSlot(carrierId);
+    const pursuer     = decision.pursuer;
+    if (!pursuer || !carrierObj) return;
+
+    this._addStat(pursuer.player, "interceptions");
+    this._addStat(carrierObj, "dispossessed");
+    if (oppTeam === "player") this.stats.playerTackles++;
+    else this.stats.cpuTackles++;
+
+    const evLabel = {
+      hold: "scan", shortPass: "pass", longPass: "long ball",
+      throughBall: "through-ball", dribble: "drive", carry: "carry",
+      cross: "cross", shot: "shot",
+    }[decision.event] || "play";
+
+    this.addEvent(
+      `🛡️ <b class="ev-name">${pursuer.player.name}</b> reads the ${evLabel} and intercepts <b class="ev-name">${carrierObj.name}</b>!`,
+      "tackle",
+      oppTeam,
+      "medium",
+    );
+
+    // Hand the ball over visually + flip the attack state so the
+    // next processNextEvent rolls from the opponent's perspective.
+    this.matchFlow?._ballTo?.(pursuer.id, 240);
+    this._attackTeam  = oppTeam;
+    this._attackPhase = "buildup";
+    this._phaseTicks  = 0;
+    this.momentum = oppTeam === "player"
+      ? Math.min(100, this.momentum + 3)
+      : Math.max(0, this.momentum - 3);
+  }
+
   // Effective attribute value for in-match event resolution —
   // raw value × Team._rolePenalty for the slot the player is
   // filling. Ensures a CB at LM tackles / passes / finishes at
@@ -17530,17 +18110,15 @@ class FootballSimulator {
         restart(opp);
       } // defender's goal kick
       else if (r2 < 0.78) {
-        this.barEvent(team);
-        restart(opp);
-      } // rebound usually cleared
+        if (!this.barEvent(team)) restart(opp);
+      } // rebound — winner from loose-ball race, else opp clears
       else if (r2 < 0.86) {
         this.cornerEvent(team);
         restart(team);
       } // attacker retains via corner
       else {
         countSave();
-        this.saveEvent();
-        restart(opp);
+        if (!this.saveEvent()) restart(opp);
       }
     } else if (attackScore > 0.48) {
       if (r2 < 0.12) this.goalEvent(team);
@@ -17550,11 +18128,9 @@ class FootballSimulator {
         restart(opp);
       } else if (r2 < 0.64) {
         countSave();
-        this.saveEvent();
-        restart(opp);
+        if (!this.saveEvent()) restart(opp);
       } else if (r2 < 0.76) {
-        this.barEvent(team);
-        restart(opp);
+        if (!this.barEvent(team)) restart(opp);
       } else if (r2 < 0.88) {
         this.cornerEvent(team);
         restart(team);
@@ -17567,8 +18143,7 @@ class FootballSimulator {
       else if (r2 < 0.16) this.chanceEvent(team);
       else if (r2 < 0.38) {
         countSave();
-        this.saveEvent();
-        restart(opp);
+        if (!this.saveEvent()) restart(opp);
       } else if (r2 < 0.58) {
         this.missedChanceEvent(team);
         restart(opp);
@@ -17814,27 +18389,23 @@ class FootballSimulator {
           "medium",
         );
 
-        // A foul in the attacker's attacking third is a "dangerous" free kick —
-        // run the full simulator-side resolution (taker stands over it, goal /
-        // wall / save / over). freeKickEvent will also trigger the visual.
-        // Otherwise it's a routine restart — just animate the visual and let
-        // possession naturally flow to the attacker.
-        const inAttackingThird =
-          attTeam === "player" ? this._attackBand >= 3 : this._attackBand <= 1;
-        if (inAttackingThird) {
-          this.freeKickEvent(attTeam);
-        } else {
-          const foulX =
-            attTeam === "player"
-              ? 30 + Math.random() * 30 // own half / midfield band
-              : 40 + Math.random() * 30;
-          const foulY = 25 + Math.random() * 50;
-          this._emitMatchEvent("freekick", {
-            team: attTeam,
-            x: foulX,
-            y: foulY,
-          });
-        }
+        // Foul coords from the engine's attack band so freeKickEvent
+        // can route to the right section resolver (own / mid / att).
+        // Band → x map (attacker's perspective):
+        //   1 = defensive third, 2 = midfield, 3 = attacking third.
+        const band = this._attackBand;
+        const foulX = (() => {
+          if (attTeam === "player") {
+            if (band <= 1) return 12 + Math.random() * 20;   // own third
+            if (band === 2) return 38 + Math.random() * 24;  // midfield
+            return 68 + Math.random() * 20;                  // attacking
+          }
+          if (band >= 3) return 68 + Math.random() * 20;     // cpu own
+          if (band === 2) return 38 + Math.random() * 24;
+          return 12 + Math.random() * 20;
+        })();
+        const foulY = 25 + Math.random() * 50;
+        this.freeKickEvent(attTeam, foulX, foulY);
 
         if (Math.random() < 0.2) this.cardEvent(team, defender); // card the actual fouler
       } else {
@@ -17868,6 +18439,16 @@ class FootballSimulator {
       );
     }
     this._emitMatchEvent("tackle", { team });
+
+    // Carrier-pursuit on the new ball-winner — same pipeline as
+    // pass reception. May immediately turn the recovery into an
+    // interception by an opposing presser (which then flips
+    // possession again).
+    const defIdx = teamObj.onField.findIndex((p) => p.id === defender.id);
+    if (defIdx >= 0) {
+      const defSlotId = team === "player" ? defIdx : 100 + defIdx;
+      this._onBallReceived(defSlotId);
+    }
 
     // Tackle costs condition (determination softens it). Drains the
     // rolling `condition` field — the static `stamina` rating stays.
@@ -18024,6 +18605,7 @@ class FootballSimulator {
       team,
       minute: this.rules.getMatchMinute(this.timeRemaining),
     };
+    let recvSlotId;
     if (team === "player") {
       this.stats.playerPasses++;
       this.stats.playerPassesCompleted++;
@@ -18032,6 +18614,7 @@ class FootballSimulator {
         "pass",
         team,
       );
+      recvSlotId = receiverId;
       this._emitMatchEvent("pass", {
         passer: passerId,
         receiver: receiverId,
@@ -18045,6 +18628,7 @@ class FootballSimulator {
         "pass",
         team,
       );
+      recvSlotId = receiverId + baseId;
       this._emitMatchEvent("pass", {
         passer: passerId + baseId,
         receiver: receiverId + baseId,
@@ -18052,6 +18636,9 @@ class FootballSimulator {
       });
     }
     this.updatePossession();
+    // Carrier-pursuit pre-roll on the receiver — may turn this into
+    // an immediate interception. No-op in NonLive.
+    this._onBallReceived(recvSlotId);
     return true; // pass completed — caller can continue the attack
   }
 
@@ -18092,6 +18679,22 @@ class FootballSimulator {
       this.addEvent(`🧤 Great save!`, "save", team);
     }
     this._emitMatchEvent("save", { team });
+
+    // Parry sub-roll — 35% of saves spill into the box, the rest
+    // are clean catches. On a parry, race for the loose ball.
+    // Returns the winning side if claimed, null otherwise.
+    if (Math.random() < 0.35) {
+      const ballX = team === "player" ? 90 : 10;
+      const ballY = 50 + (Math.random() - 0.5) * 14;
+      this.addEvent(
+        `↩️ <b class="ev-name">${keeper?.name || "The keeper"}</b> parries — loose in the box!`,
+        "save",
+        team,
+        "low",
+      );
+      return this._onBallLoose(ballX, ballY);
+    }
+    return null;
   }
 
   substitutionEvent() {
@@ -18205,6 +18808,15 @@ class FootballSimulator {
       kind: isPost ? "post" : "bar",
       postSide,
     });
+
+    // Woodwork hits ALWAYS produce a loose ball — race to the
+    // rebound. Returns the winning side if a winner was claimed,
+    // null otherwise (caller falls back to a deterministic clearance).
+    const ballX = team === "player" ? 98 : 2;
+    const ballY = postSide === "top" ? 46
+                : postSide === "bottom" ? 54
+                : 50;
+    return this._onBallLoose(ballX, ballY);
   }
 
   cornerEvent(team) {
@@ -18233,10 +18845,18 @@ class FootballSimulator {
       team === "player" ? this.playerFormation : this.cpuFormation;
     const defenderFormation =
       team === "player" ? this.cpuFormation : this.playerFormation;
+    // Defender's tactic — drives the counter-outlet count (1 by
+    // default, 2 if counterAttack='yes'). Player's tactics live on
+    // `this.tactics`; cpu side mirrors them unless cpuTactics is set
+    // (NonLive harness wires its own).
+    const defTactics =
+      team === "player" ? (this.cpuTactics || this.tactics) : this.tactics;
+    const defenderCounterAttack = defTactics?.counterAttack === "yes";
     this._emitMatchEvent("corner", {
       team,
       attackerFormation,
       defenderFormation,
+      defenderCounterAttack,
     });
     this.dramatic?.play("corner", {
       takerColor: teamObj.jerseyColor,
@@ -18861,56 +19481,146 @@ class FootballSimulator {
     }
   }
 
-  async freeKickEvent(team) {
+  async freeKickEvent(team, foulX, foulY) {
     const teamObj = team === "player" ? this.playerTeam : this.cpuTeam;
     const defTeamObj = team === "player" ? this.cpuTeam : this.playerTeam;
     if (teamObj.onField.length === 0) return;
     if (team === "player") this.stats.playerFreeKicks++;
     else this.stats.cpuFreeKicks++;
 
-    // Specialist: highest finishing + crossing among onfield
-    const taker =
-      teamObj.onField
-        .slice()
-        .sort(
-          (a, b) =>
-            (b.finishing || 0) +
-            (b.crossing || 0) -
-            ((a.finishing || 0) + (a.crossing || 0)),
-        )[0] || teamObj.getRandomPlayer(true);
+    // Foul spot — default to a dangerous attacking-third location
+    // when the caller doesn't pass one (the random "rare special"
+    // path on line ~17482). Real foul-restarts pass real coords.
+    const bx = foulX != null ? foulX
+      : (team === "player" ? 70 + Math.random() * 18 : 12 + Math.random() * 18);
+    const by = foulY != null ? foulY : 28 + Math.random() * 44;
 
+    // Section from the attacker's perspective. Player attacks RIGHT
+    // (high x = attacking third); CPU attacks LEFT.
+    const section = (() => {
+      if (team === "player") {
+        if (bx > 67) return "attacking_third";
+        if (bx > 33) return "middle_third";
+        return "own_third";
+      }
+      if (bx < 33) return "attacking_third";
+      if (bx < 67) return "middle_third";
+      return "own_third";
+    })();
+
+    // Section-aware taker — specialist near goal, best-passing
+    // midfielder in midfield, nearest player deep in own half.
+    const taker = this._pickFreekickTaker(teamObj, team, bx, by, section);
+    if (!taker) return;
     const gk = defTeamObj.onField.find((p) => p.position === "GK");
-    this.addEvent(
-      `📐 Dangerous free kick — <b class="ev-name">${taker.name}</b> stands over it...`,
-      "pass",
-      team,
-      "medium",
-    );
-    // Dramatic SVG scene — taker over the ball, wall + GK ahead.
-    this.dramatic?.play("freekick", {
-      takerColor: teamObj.jerseyColor,
-      wallColor: defTeamObj.jerseyColor,
-      gkColor: this._gkJerseyColor(defTeamObj.jerseyColor),
-      attackTeam: teamObj.onField || [],
-      defendTeam: defTeamObj.onField || [],
-      taker,
-    });
-    // Trigger the visual setup (wall + taker + runners) and AWAIT
-    // its animation chain. Phase B sync — no more setTimeout-based
-    // wait-and-hope. NonLive skips the await (no animation cost).
-    { const _p = this._emitMatchEvent("freekick", { team });
+
+    // Pipe the slot id through so the dot animated as the taker is
+    // the same player named in commentary (same pattern as throw-in).
+    const takerSlot = teamObj.onField.findIndex((p) => p.id === taker.id);
+    const takerSlotId =
+      takerSlot >= 0 ? (team === "player" ? takerSlot : 100 + takerSlot) : null;
+
+    // Section-tinted intro line.
+    if (section === "attacking_third") {
+      this.addEvent(
+        `📐 Dangerous free kick — <b class="ev-name">${taker.name}</b> stands over it...`,
+        "pass", team, "medium",
+      );
+      this.dramatic?.play("freekick", {
+        takerColor: teamObj.jerseyColor,
+        wallColor: defTeamObj.jerseyColor,
+        gkColor: this._gkJerseyColor(defTeamObj.jerseyColor),
+        attackTeam: teamObj.onField || [],
+        defendTeam: defTeamObj.onField || [],
+        taker,
+      });
+    } else if (section === "middle_third") {
+      this.addEvent(
+        `🦶 Free kick in midfield — <b class="ev-name">${taker.name}</b> looks for an option.`,
+        "pass", team, "low",
+      );
+    } else {
+      this.addEvent(
+        `⚪ Deep free kick — <b class="ev-name">${taker.name}</b> restarts from his own half.`,
+        "pass", team, "low",
+      );
+    }
+
+    // Visual setup (taker walks to the ball, walls / runners as
+    // appropriate per section) — engine awaits the walk + a prep
+    // beat scaled by distance, so the kick lands AFTER the walk.
+    { const _p = this._emitMatchEvent("freekick", {
+        team, x: bx, y: by, takerId: takerSlotId, section,
+      });
       if (!this._nonLive) await _p; }
 
-    const skill = ((taker.finishing || 60) + (taker.crossing || 60)) / 2 / 100;
-    const r = Math.random();
+    this._addStat(taker, "freeKicksTaken");
+
+    if (section === "attacking_third") {
+      await this._freekickAttThird(team, taker, gk);
+    } else if (section === "middle_third") {
+      await this._freekickMidThird(team, taker, teamObj, defTeamObj, gk);
+    } else {
+      await this._freekickOwnThird(team, taker, teamObj);
+    }
+  }
+
+  // Section-aware taker pick.
+  //   attacking_third — direct-FK specialist (highest finishing + crossing).
+  //   middle_third    — best-passing midfielder (passing + vision).
+  //   own_third       — nearest outfield teammate to the foul spot.
+  _pickFreekickTaker(teamObj, team, x, y, section) {
+    const candidates = (teamObj.onField || []).filter((p) => p.position !== "GK");
+    if (!candidates.length) return null;
+
+    if (section === "attacking_third") {
+      return candidates.slice().sort((a, b) =>
+        (b.finishing || 0) + (b.crossing || 0)
+        - ((a.finishing || 0) + (a.crossing || 0)))[0];
+    }
+
+    if (section === "middle_third") {
+      const mids = candidates.filter((p) =>
+        ["CM", "CAM", "CDM", "LM", "RM"].includes(p.position));
+      const pool = mids.length ? mids : candidates;
+      return pool.slice().sort((a, b) =>
+        (b.passing || 0) + (b.vision || 0)
+        - ((a.passing || 0) + (a.vision || 0)))[0];
+    }
+
+    // own_third — nearest teammate to the foul spot, via live pitch
+    // coords if the engine is mounted, otherwise a defender as proxy.
+    const flow = this.matchFlow;
+    if (flow && flow._vis) {
+      const slotIdOf = (idx) => team === "player" ? idx : 100 + idx;
+      let best = null, bestD = Infinity;
+      candidates.forEach((p) => {
+        const slot = teamObj.onField.findIndex((q) => q.id === p.id);
+        if (slot < 0) return;
+        const v = flow._vis(slotIdOf(slot));
+        if (!v) return;
+        const d = Math.hypot(v.pitchX - x, v.pitchY - y);
+        if (d < bestD) { bestD = d; best = p; }
+      });
+      if (best) return best;
+    }
+    const defenders = candidates.filter((p) =>
+      ["CB", "LB", "RB", "LWB", "RWB", "SW"].includes(p.position));
+    return defenders[0] || candidates[0];
+  }
+
+  // ── Section resolvers ────────────────────────────────────────────
+  // Attacking third — existing "dangerous" outcomes: direct goal /
+  // wall block / corner-tip save / over the bar.
+  async _freekickAttThird(team, taker, gk) {
     if (team === "player") this.stats.playerShots++;
     else this.stats.cpuShots++;
     this._addStat(taker, "shots");
-    this._addStat(taker, "freeKicksTaken");
 
-    {
+    const skill = ((taker.finishing || 60) + (taker.crossing || 60)) / 200;
+    const r = Math.random();
+
     if (r < skill * 0.18) {
-      // Direct free kick goal
       const minute = this.rules.getMatchMinute(this.timeRemaining);
       if (team === "player") {
         this.playerScore++;
@@ -18920,13 +19630,9 @@ class FootballSimulator {
         this.momentum = Math.max(0, this.momentum - 12);
       }
       this.goals.push({
-        team,
-        scorer: taker.name,
-        assister: null,
-        time: `${minute}'`,
-        kind: "fk",
+        team, scorer: taker.name, assister: null,
+        time: `${minute}'`, kind: "fk",
       });
-      // Sync scorer's per-match goal counter with the team score.
       this._addStat(taker, "shotsOnTarget");
       this._addStat(taker, "goalsScored");
       if (typeof taker.goals === "number") taker.goals++;
@@ -18934,8 +19640,7 @@ class FootballSimulator {
       this.audio?.goalRoar();
       this.addEvent(
         `⚽ GOAL — <b class="ev-name">${taker.name}</b> curls a stunning free kick into the top corner!`,
-        "goal",
-        team,
+        "goal", team,
       );
       { const _p = this._emitMatchEvent("goal", { team });
         if (!this._nonLive) await _p; }
@@ -18943,25 +19648,166 @@ class FootballSimulator {
     } else if (r < 0.32) {
       this.addEvent(
         `🧱 The wall blocks <b class="ev-name">${taker.name}</b>'s effort!`,
-        "save",
-        team,
+        "save", team,
       );
     } else if (r < 0.55) {
       if (gk) this._addStat(gk, "saves");
       this.addEvent(
         `🧤 <b class="ev-name">${gk?.name || "The keeper"}</b> tips it over for a corner!`,
-        "save",
-        team === "player" ? "cpu" : "player",
+        "save", team === "player" ? "cpu" : "player",
       );
       { const _p = this.cornerEvent(team);
         if (!this._nonLive && _p && typeof _p.then === "function") await _p; }
     } else {
       this.addEvent(
         `❌ <b class="ev-name">${taker.name}</b> launches the free kick high over the bar`,
-        "chance",
-        team,
+        "chance", team,
       );
     }
+  }
+
+  // Midfield — pass / through-ball / long shot, weighted by the
+  // taker's passing + vision (no goalmouth wall, no shot drama unless
+  // they really go for it).
+  async _freekickMidThird(team, taker, teamObj, defTeamObj, gk) {
+    const skill = ((taker.passing || 60) + (taker.vision || 60)) / 200;
+    const r = Math.random();
+    const oppTeam = team === "player" ? "cpu" : "player";
+
+    if (r < 0.55) {
+      // Short pass to a nearby midfielder.
+      const pool = teamObj.onField.filter((p) =>
+        p !== taker && ["CM", "CAM", "CDM", "LM", "RM", "LB", "RB"].includes(p.position));
+      const mate = (pool[Math.floor(Math.random() * pool.length)])
+        || teamObj.onField.find((p) => p !== taker);
+      this._addStat(taker, "passes");
+      if (team === "player") this.stats.playerPasses++;
+      else this.stats.cpuPasses++;
+      if (Math.random() < 0.85 + skill * 0.1) {
+        this._addStat(taker, "passesCompleted");
+        if (team === "player") this.stats.playerPassesCompleted++;
+        else this.stats.cpuPassesCompleted++;
+        this.addEvent(
+          `➡️ <b class="ev-name">${taker.name}</b> rolls it short to <b class="ev-name">${mate?.name || "a teammate"}</b>.`,
+          "pass", team,
+        );
+      } else {
+        this.addEvent(
+          `🚫 <b class="ev-name">${taker.name}</b>'s short pass is cut out!`,
+          "tackle", oppTeam,
+        );
+      }
+    } else if (r < 0.85) {
+      // Through-ball / long pass forward to a forward or attacking mid.
+      const fwd = teamObj.onField.filter((p) =>
+        ["ST", "CF", "LW", "RW", "CAM"].includes(p.position));
+      const target = fwd[Math.floor(Math.random() * fwd.length)]
+        || teamObj.getRandomPlayer(true);
+      this._addStat(taker, "passes");
+      if (team === "player") this.stats.playerPasses++;
+      else this.stats.cpuPasses++;
+      if (Math.random() < 0.45 + skill * 0.3) {
+        this._addStat(taker, "passesCompleted");
+        if (team === "player") this.stats.playerPassesCompleted++;
+        else this.stats.cpuPassesCompleted++;
+        this._addStat(taker, "keyPasses");
+        this.addEvent(
+          `🎯 <b class="ev-name">${taker.name}</b> slides a through-ball for <b class="ev-name">${target?.name || "a runner"}</b>!`,
+          "pass", team, "medium",
+        );
+      } else {
+        this.addEvent(
+          `🚫 <b class="ev-name">${taker.name}</b>'s through-ball is read by the defence.`,
+          "tackle", oppTeam,
+        );
+      }
+    } else {
+      // Long shot from distance — rare from this far out.
+      if (team === "player") this.stats.playerShots++;
+      else this.stats.cpuShots++;
+      this._addStat(taker, "shots");
+      const shotR = Math.random();
+      if (shotR < skill * 0.06) {
+        const minute = this.rules.getMatchMinute(this.timeRemaining);
+        if (team === "player") {
+          this.playerScore++;
+          this.momentum = Math.min(100, this.momentum + 16);
+        } else {
+          this.cpuScore++;
+          this.momentum = Math.max(0, this.momentum - 12);
+        }
+        this.goals.push({
+          team, scorer: taker.name, assister: null,
+          time: `${minute}'`, kind: "long",
+        });
+        this._addStat(taker, "shotsOnTarget");
+        this._addStat(taker, "goalsScored");
+        if (typeof taker.goals === "number") taker.goals++;
+        this._applyPersonality(taker, "goalScored");
+        this.audio?.goalRoar();
+        this.addEvent(
+          `⚽ INCREDIBLE — <b class="ev-name">${taker.name}</b>'s free kick from distance flies in!`,
+          "goal", team,
+        );
+        { const _p = this._emitMatchEvent("goal", { team });
+          if (!this._nonLive) await _p; }
+        this.showCelebration(taker, team);
+      } else if (shotR < 0.45) {
+        if (gk) this._addStat(gk, "saves");
+        this.addEvent(
+          `🧤 <b class="ev-name">${gk?.name || "The keeper"}</b> gathers the long-range free kick.`,
+          "save", oppTeam,
+        );
+      } else {
+        this.addEvent(
+          `❌ <b class="ev-name">${taker.name}</b>'s long-range free kick sails wide.`,
+          "chance", team,
+        );
+      }
+    }
+  }
+
+  // Own third — quiet restart. Mostly a short pass to a nearby
+  // teammate; occasionally hoofed long forward to a forward.
+  async _freekickOwnThird(team, taker, teamObj) {
+    const skill = ((taker.passing || 60) + (taker.composure || 60)) / 200;
+    const oppTeam = team === "player" ? "cpu" : "player";
+
+    if (team === "player") this.stats.playerPasses++;
+    else this.stats.cpuPasses++;
+    this._addStat(taker, "passes");
+
+    if (Math.random() < 0.7) {
+      const pool = teamObj.onField.filter((p) =>
+        p !== taker && ["CB", "LB", "RB", "LWB", "RWB", "CDM", "CM"].includes(p.position));
+      const mate = (pool[Math.floor(Math.random() * pool.length)])
+        || teamObj.onField.find((p) => p !== taker);
+      this._addStat(taker, "passesCompleted");
+      if (team === "player") this.stats.playerPassesCompleted++;
+      else this.stats.cpuPassesCompleted++;
+      this.addEvent(
+        `⚪ <b class="ev-name">${taker.name}</b> plays it short to <b class="ev-name">${mate?.name || "a teammate"}</b>.`,
+        "pass", team,
+      );
+    } else {
+      const fwd = teamObj.onField.filter((p) =>
+        ["ST", "CF", "LW", "RW", "CAM"].includes(p.position));
+      const target = fwd[Math.floor(Math.random() * fwd.length)]
+        || teamObj.getRandomPlayer(true);
+      if (Math.random() < 0.4 + skill * 0.3) {
+        this._addStat(taker, "passesCompleted");
+        if (team === "player") this.stats.playerPassesCompleted++;
+        else this.stats.cpuPassesCompleted++;
+        this.addEvent(
+          `⚡ <b class="ev-name">${taker.name}</b> launches it long — <b class="ev-name">${target?.name || "a runner"}</b> brings it down!`,
+          "pass", team, "medium",
+        );
+      } else {
+        this.addEvent(
+          `💨 <b class="ev-name">${taker.name}</b>'s long ball is cleared out for a goal kick.`,
+          "pass", oppTeam,
+        );
+      }
     }
   }
 

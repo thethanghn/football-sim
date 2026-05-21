@@ -62,23 +62,23 @@
 <script src="https://cdn.jsdelivr.net/npm/@svgdotjs/svg.js@3.2.4/dist/svg.min.js"></script>
 
 <!-- Scene runtime: shared helpers + every scene file -->
-<script src="random.js"></script>
-<script src="audio.js"></script>
+<script src="../random.js"></script>
+<script src="../audio.js"></script>
 <script>
   // Expose a synthesised AudioFx so scenes that play tense sounds (penalty
   // build-up etc.) can find it via `window.audio`. The AudioContext stays
   // suspended until the user interacts with the page (clicking Play counts).
   window.audio = new AudioFx();
 </script>
-<script src="dramatic-scenes/_helpers.js"></script>
-<script src="dramatic-scenes/goal.js"></script>
-<script src="dramatic-scenes/freekick.js"></script>
-<script src="dramatic-scenes/kickoff.js"></script>
-<script src="dramatic-scenes/corner.js"></script>
-<script src="dramatic-scenes/redCard.js"></script>
-<script src="dramatic-scenes/disallowed.js"></script>
-<script src="dramatic-scenes/penalty.js"></script>
-<script src="dramatic-scenes/injury.js"></script>
+<script src="../dramatic-scenes/_helpers.js"></script>
+<script src="../dramatic-scenes/goal.js"></script>
+<script src="../dramatic-scenes/freekick.js"></script>
+<script src="../dramatic-scenes/kickoff.js"></script>
+<script src="../dramatic-scenes/corner.js"></script>
+<script src="../dramatic-scenes/redCard.js"></script>
+<script src="../dramatic-scenes/disallowed.js"></script>
+<script src="../dramatic-scenes/penalty.js"></script>
+<script src="../dramatic-scenes/injury.js"></script>
 
 <!--
   Load football-sim.js inside a hidden iframe to get AvatarGenerator (needed for
@@ -96,7 +96,7 @@
 // replaying it if it's still the active tab.
 (function loadAvatarGenerator() {
   const iframe = document.getElementById('srcFrame');
-  const baseUrl = location.href.replace(/[^/]+$/, '');
+  const baseUrl = new URL('../', location.href).href;
   const srcdoc = `<!doctype html><html><head><base href="${baseUrl}"></head><body>` +
     `<script>window.alert=function(){};<\/script>` +
     `<script src="random.js"><\/script>` +

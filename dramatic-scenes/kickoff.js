@@ -98,6 +98,9 @@
         const defendTeam = Array.isArray(p.defendTeam) ? p.defendTeam : [];
         const takerColor = p.attackColor || p.takerColor || '#FFD700';
         const altColor   = p.defendColor || p.altColor   || '#3B82F6';
+        // Goalkeeper kit — a distinct neon colour, same default the other
+        // scenes use, so the keeper never blends into his outfield team.
+        const gkColor    = p.gkColor     || '#39FF14';
         const ink = '#0a0a0a';
 
         const shuffled = arr => arr.slice().sort(() => 0.5 - Math.random());
@@ -137,9 +140,10 @@
         ];
 
         // Draw all 22 back-to-front so nearer players overlap farther ones.
+        // defSpots[0] is the keeper by the opposition goal — he wears the GK kit.
         const all = [
             ...atkSpots.map((s, i) => ({ ...s, player: atkAll[i], color: takerColor })),
-            ...defSpots.map((s, i) => ({ ...s, player: defAll[i], color: altColor })),
+            ...defSpots.map((s, i) => ({ ...s, player: defAll[i], color: i === 0 ? gkColor : altColor })),
         ].sort((a, b) => a.y - b.y);
 
         // Vary the standing pose so players don't all look identical — the

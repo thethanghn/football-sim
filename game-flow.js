@@ -1,3 +1,70 @@
+// ─── Pitch zone helpers ─────────────────────────────────────────────
+// Side-aware geometry on the 0..100 pitch grid. `side` is the team's
+// perspective ('player' attacks toward x=100, 'cpu' attacks toward
+// x=0). All "own"-anchored queries flip cleanly so no caller has to
+// remember whether their own half is x<50 or x>50.
+//
+//   Pitch.fromOwnGoal(side, d)    — x at distance d (in pitch units)
+//                                   from own goal toward halfway.
+//                                   d=0 is on the goal line, d=50 is
+//                                   the halfway line, d=100 is the
+//                                   opp goal line.
+//   Pitch.intoOwnHalf(side, d)    — x at distance d INTO own half
+//                                   from the halfway line. d=0 is
+//                                   halfway, d=50 is on own goal.
+//   Pitch.attackDir(side)         — +1 (player) / -1 (cpu).
+//   Pitch.isOwnHalf(x, side)      — boolean.
+//   Pitch.isOnFlank(y)            — symmetric, no side.
+//   Pitch.isInOwnPenaltyArea      — boolean.
+const Pitch = {
+    HALFWAY: 50,
+    PEN_AREA_DEPTH: 17,
+    PEN_AREA_Y_MIN: 28,
+    PEN_AREA_Y_MAX: 72,
+    SIX_YARD_DEPTH: 5.5,
+    FLANK_Y_TOP: 25,
+    FLANK_Y_BOTTOM: 75,
+
+    attackDir(side) { return side === 'player' ? 1 : -1; },
+    ownGoalX(side)  { return side === 'player' ? 0 : 100; },
+    oppGoalX(side)  { return side === 'player' ? 100 : 0; },
+
+    fromOwnGoal(side, d) {
+        return this.ownGoalX(side) + this.attackDir(side) * d;
+    },
+    intoOwnHalf(side, d) {
+        return this.HALFWAY - this.attackDir(side) * d;
+    },
+
+    isOwnHalf(x, side) {
+        return side === 'player' ? x < this.HALFWAY : x > this.HALFWAY;
+    },
+    isOppHalf(x, side)  { return !this.isOwnHalf(x, side); },
+    isOwnThird(x, side) {
+        return side === 'player'
+            ? x < this.HALFWAY - this.PEN_AREA_DEPTH
+            : x > this.HALFWAY + this.PEN_AREA_DEPTH;
+    },
+    isAttackingThird(x, side) {
+        return side === 'player'
+            ? x > this.HALFWAY + this.PEN_AREA_DEPTH
+            : x < this.HALFWAY - this.PEN_AREA_DEPTH;
+    },
+
+    isOnFlank(y) {
+        return y < this.FLANK_Y_TOP || y > this.FLANK_Y_BOTTOM;
+    },
+    isInOwnPenaltyArea(x, y, side) {
+        if (y < this.PEN_AREA_Y_MIN || y > this.PEN_AREA_Y_MAX) return false;
+        return Math.abs(x - this.ownGoalX(side)) <= this.PEN_AREA_DEPTH;
+    },
+    isInOppPenaltyArea(x, y, side) {
+        if (y < this.PEN_AREA_Y_MIN || y > this.PEN_AREA_Y_MAX) return false;
+        return Math.abs(x - this.oppGoalX(side)) <= this.PEN_AREA_DEPTH;
+    },
+};
+if (typeof window !== 'undefined') window.Pitch = Pitch;
+
 class MatchFlow {
     // V4 role heatmaps — one anchor point per (role, phase). Coordinates
     // are pitch units for the PLAYER team attacking +X; CPU is mirrored
@@ -453,13 +520,13 @@ class MatchFlow {
         // V4 ball-carrier autonomy is OFF. Both the real match and
         // the test harness drive every carrier decision through an
         // outer event source (football-sim.js's generateEvent in
-        // production, test-match.html's autoTickFire in the harness).
+        // production, tests/test-match.html's autoTickFire in the harness).
         // The legacy `_carrierActV4` helper is kept around for future
         // AI experiments but isn't called from `_driftTickV4`.
         this._carrierAutonomy   = false;
         this._lastCarrierActMs  = 0;
 
-        // Scripted scenarios (test-match.html) add IDs here so their
+        // Scripted scenarios (tests/test-match.html) add IDs here so their
         // explicit _move calls don't fight V4 drift. Drift / winger /
         // GK ticks all skip IDs in this set. Empty by default — pure
         // V4 / V3 / V2 / V1 behaviour for every player.
@@ -1464,11 +1531,81 @@ class MatchFlow {
         // V4 inherits V3's vision-cone overlay for the debug toggle.
         this._renderVisionCones();
 
+        // Strictly-visual carrier idle. The autonomous `_carrierActV4`
+        // is kept dormant (it competed with the outer event loop and
+        // was removed in Save33). This narrower idle only nudges the
+        // carrier's DOT — no event emission, no stat mutation — so
+        // the ball-owner doesn't stand still between event ticks.
+        this._carrierIdleV4();
+
         // Carrier autonomy removed — `_carrierActV4` is no longer
         // invoked here so V4 doesn't race the outer event source
         // (football-sim.js's generateEvent in production, the test
         // harness's autoTickFire in the test page). The method is
         // kept around for future AI experiments only.
+    }
+
+    // Visual-only carrier idle. Fires from `_driftTickV4` every drift
+    // beat. Throttled to ~1500 ms so the carrier doesn't twitch on
+    // every tick. Never emits events; only animates the dot and the
+    // ball glued to it.
+    //
+    // Behaviour mix (per fire):
+    //   70 %  small forward nudge in attacking direction
+    //   25 %  scan / hold beat (no movement)
+    //    5 %  lateral shimmy
+    //
+    // The forward nudge becomes a slow turn when the carrier is back-
+    // to-goal (1-2 unit lateral rather than forward).
+    _carrierIdleV4() {
+        if (this._kickoffMode) return;
+        const carrierId = this._ballOwner;
+        if (carrierId == null) return;
+        // Skip GKs — they have their own movement logic.
+        if (carrierId === 0 || carrierId === 100) return;
+        // Don't yank a player whose movement is scripted by a set
+        // piece, animation chain, or carrier-intent run.
+        if (this._scriptedIds.has(carrierId)) return;
+
+        const now = performance.now();
+        if (this._lastCarrierIdleMs && (now - this._lastCarrierIdleMs) < this._ms(1500)) return;
+        this._lastCarrierIdleMs = now;
+
+        const v = this._vis(carrierId);
+        if (!v) return;
+        const team = carrierId < 100 ? 'player' : 'cpu';
+        const dir  = team === 'player' ? 1 : -1;
+        const facingFwd = this.facingGoal ? this.facingGoal(carrierId, team) : true;
+
+        const r = Math.random();
+        if (r < 0.25) {
+            // Scan beat — no movement. Returning early intentionally
+            // leaves the dot exactly where it is.
+            return;
+        }
+        let dx, dy;
+        if (r < 0.95) {
+            // Forward nudge — or lateral if back-to-goal.
+            if (facingFwd === false) {
+                dx = 0;
+                dy = (Math.random() < 0.5 ? -1 : 1) * (1 + Math.random() * 1.5);
+            } else {
+                dx = dir * (1 + Math.random() * 2);
+                dy = (Math.random() - 0.5) * 1.5;
+            }
+        } else {
+            // Lateral shimmy (no progress, just a shift).
+            dx = (Math.random() - 0.5) * 1.2;
+            dy = (Math.random() < 0.5 ? -1 : 1) * (1.5 + Math.random() * 1.5);
+        }
+
+        const tx = this._clamp(v.pitchX + dx);
+        const ty = this._clamp(v.pitchY + dy);
+        // 850 ms nudge — slow enough to read as "holding up the ball",
+        // fast enough that the dot is animating before the next drift.
+        this._move(carrierId, tx, ty, 850);
+        // Glue the ball to the carrier as they move.
+        this._ballTo(carrierId, 850);
     }
 
     // Heatmap-driven target picker for V4. Each role has a per-phase
@@ -2163,6 +2300,54 @@ class MatchFlow {
                     if (isAttacker) dx = -dir * (6 + Math.random() * 4);
                     else            dx =  dir * (3 + Math.random() * 3);
                     dy = (Math.random() - 0.5) * 6;
+                    break;
+                }
+                case 'throughBall': {
+                    // Forward sprints deep — only the most attacking
+                    // roles peel into the gap behind the defensive
+                    // line. Others hold for the layoff option.
+                    const isFwd = ['ST', 'CF', 'LW', 'RW', 'CAM'].includes(role);
+                    if (isFwd) {
+                        dx = dir * (12 + Math.random() * 6);
+                        dy = (Math.random() - 0.5) * 4;
+                        // Faster sprint, scaled by pace below.
+                        ms = 480 + idx * 60;
+                    } else {
+                        // Holding mid pushes 4-6 units to give a
+                        // recycle option if the ball gets cut out.
+                        dx = dir * (4 + Math.random() * 2);
+                        dy = (Math.random() - 0.5) * 4;
+                    }
+                    break;
+                }
+                case 'longBall': {
+                    // Long ball forward — strikers peel wide / stretch
+                    // the line; midfielders make ground.
+                    const isFwd = ['ST', 'CF', 'LW', 'RW'].includes(role);
+                    if (isFwd) {
+                        dx = dir * (10 + Math.random() * 5);
+                        dy = (Math.random() - 0.5) * 12;
+                    } else {
+                        dx = dir * (5 + Math.random() * 4);
+                        dy = (Math.random() - 0.5) * 6;
+                    }
+                    break;
+                }
+                case 'cross_prep': {
+                    // Carrier is about to cross — attackers crash the
+                    // box now (earlier than the existing 'shot' kind,
+                    // which fires AFTER the shot). Defenders drop.
+                    const isAttacker = ['ST', 'CF', 'CAM', 'LW', 'RW'].includes(role);
+                    if (isAttacker) {
+                        dx = dir * (10 + Math.random() * 6);
+                        dy = (Math.random() - 0.5) * 14;
+                        ms = 520 + idx * 60;
+                    } else {
+                        // Other mid drops to cover the lay-off /
+                        // recycled ball.
+                        dx = -dir * (2 + Math.random() * 3);
+                        dy = (Math.random() - 0.5) * 6;
+                    }
                     break;
                 }
             }
@@ -2932,7 +3117,7 @@ class MatchFlow {
     //        atk wins → header on goal (sim resolves goal/save next tick)
     //        def wins → clearance to box edge, possible second-ball shot
     //        gk wins  → claims it, GK becomes ball owner
-    _evCorner({ team, attackerFormation, defenderFormation }) {
+    _evCorner({ team, attackerFormation, defenderFormation, defenderCounterAttack }) {
         if (!team) return;
         const defTeam = team === 'player' ? 'cpu' : 'player';
         const cornerX = team === 'player' ? 99 : 1;
@@ -3128,26 +3313,27 @@ class MatchFlow {
         }
 
         // ── GK + defenders ───────────────────────────────────────────
-        const gkId = defTeam === 'player' ? 0 : 100;
-        const gkHomeX = defTeam === 'player' ? 8 : 92;
-        const gkV = this._vis(gkId);
+        // EVERY defender's x is expressed as `Pitch.fromOwnGoal(defSide, d)`
+        // where d is the distance from own goal toward halfway. By
+        // construction d ≤ 42 here, so all 11 defenders sit comfortably
+        // in their own half (halfway is at d=50).
+        const defSide = defTeam;
+        const FROM = (d) => Pitch.fromOwnGoal(defSide, d);
+        const oppTouchY = isTopFlag ? 75 : 25;  // touchline opposite the corner flag
+        const sameTouchY = isTopFlag ? 25 : 75; // touchline on the corner-flag side
 
-        // 15 % chance the keeper comes for a punch (only on crosses,
-        // not short corners — short corners are dealt with as a normal
-        // pass and the GK stays on his line).
+        // ── GK on the goal line. 15 % chance to come out and punch
+        //    (only on crosses, not short corners). Comes out 5 units.
+        const gkId = defTeam === 'player' ? 0 : 100;
+        const gkV  = this._vis(gkId);
         const gkComesOut = variation !== 'short' && Math.random() < 0.15;
         if (gkV) {
             const gkY = isTopFlag ? 42 : 58;
-            const gkX = gkComesOut ? gkHomeX - sign * 5 : gkHomeX;
+            const gkX = gkComesOut ? FROM(13) : FROM(8);
             this.anim.animateMove(gkId, gkV.pitchX, gkV.pitchY, gkX, gkY, 480);
         }
 
-        // Defender shape — formation-aware. 'man' style man-marks the
-        // three aerial threats tightly; 'zonal' style packs the 6-yard
-        // box and lets attackers run into zones. The defending team's
-        // own formation drives the choice (read from event payload;
-        // falls back to the attacker's shape's defenderStyle if the
-        // defender formation wasn't passed).
+        // ── Defender shape — formation-aware ('man' or 'zonal').
         const defShape =
             MatchFlow.CORNER_SHAPES[defenderFormation] ||
             MatchFlow.CORNER_SHAPES['442'];
@@ -3157,31 +3343,46 @@ class MatchFlow {
         const defByHeading = allDef.slice().sort(
             (a, b) => (info(b).heading || 60) - (info(a).heading || 60),
         );
+        const defByPace = allDef.slice().sort(
+            (a, b) => (info(b).pace || 60) - (info(a).pace || 60),
+        );
         const usedDef = new Set();
 
+        // ── 3 markers in the 6-yard box (tallest by heading).
+        //    Man-mark: shadow each attacker from the ball-side
+        //    (between them and the corner flag), so the marker
+        //    contests the cross first. We mark the SHAPE TARGET
+        //    (nearPt / farPt / spotPt) — NOT the attacker's current
+        //    visual position. The attacker moveTo()s above only
+        //    SCHEDULE an animation; their pitchX hasn't moved yet.
+        //    Reading the live position would strand the marker at
+        //    wherever the attacker was caught (often midfield, well
+        //    past the halfway line in the wrong half). Zonal style
+        //    skips marking entirely — fixed 6-yd-box anchors.
         if (style === 'man') {
-            // Tallest defenders MAN-MARK the aerial threats. Each marker
-            // stands ~1.5 units behind their attacker (toward own goal).
-            const markers = new Map();
-            [aerialNear, aerialFar, aerialSpot].forEach((atk) => {
-                if (!atk) return;
+            const markPoints = [
+                { atk: aerialNear, pt: nearPt },
+                { atk: aerialFar,  pt: farPt },
+                { atk: aerialSpot, pt: spotPt },
+            ];
+            markPoints.forEach(({ atk, pt }) => {
+                if (!atk || !pt) return;
                 const def = defByHeading.find(id => !usedDef.has(id));
-                if (def) { markers.set(atk, def); usedDef.add(def); }
-            });
-            markers.forEach((defId, atkId) => {
-                const atkV = this._vis(atkId);
-                if (!atkV) return;
-                moveTo(defId, atkV.pitchX + sign * 1.5, atkV.pitchY, 480);
+                if (!def) return;
+                usedDef.add(def);
+                // 1.5 units ball-side of the attacker's target — i.e.
+                // toward the corner flag (sign points the other way:
+                // from flag toward attacker's own goal, so we subtract
+                // sign * 1.5 to step toward the flag).
+                moveTo(def, pt.x - sign * 1.5, pt.y, 480);
             });
         } else {
-            // Zonal — top three defenders take pre-set spots in the
-            // 6-yd box rather than chasing attackers.
-            const zonalPrimary = [
-                [gkHomeX - sign * -4, 44],
-                [gkHomeX - sign * -4, 50],
-                [gkHomeX - sign * -4, 56],
+            const zonalMarkers = [
+                [FROM(10), 44],
+                [FROM(10), 50],
+                [FROM(10), 56],
             ];
-            zonalPrimary.forEach(([zx, zy], i) => {
+            zonalMarkers.forEach(([zx, zy], i) => {
                 const d = defByHeading[i];
                 if (!d) return;
                 usedDef.add(d);
@@ -3189,26 +3390,47 @@ class MatchFlow {
             });
         }
 
-        // One defender tracks the outlet (stays high to cover the
-        // counter-attack threat).
-        const outletTracker = defByHeading.find(id => !usedDef.has(id));
+        // ── Outlet tracker (fastest unused) — 8 units inside own half
+        //    from the halfway line, central. Picked by PACE so they
+        //    can actually keep up with the attacker's outlet on a
+        //    counter break.
+        const outletTracker = defByPace.find(id => !usedDef.has(id));
         if (outletTracker) {
             usedDef.add(outletTracker);
-            moveTo(outletTracker, team === 'player' ? 53 : 47, 50, 540);
+            moveTo(outletTracker, FROM(42), 50, 540);
         }
 
-        // Remaining defenders form the second zonal layer — pack the
-        // edge of the 6-yd box + the edge of the penalty area.
+        // ── Counter outlet — only when defending team's tactic is
+        //    counter-attack. SECOND fastest sits a bit deeper in own
+        //    half (12 units inside) on the opposite touchline from
+        //    the corner so a clearance can find them in open space.
+        if (defenderCounterAttack) {
+            const counterOutlet = defByPace.find(id => !usedDef.has(id));
+            if (counterOutlet) {
+                usedDef.add(counterOutlet);
+                moveTo(counterOutlet, FROM(38), oppTouchY, 560);
+            }
+        }
+
+        // ── Remaining defenders — penalty-area zonal layer. Spots
+        //    listed in priority order; the first N (= remaining count)
+        //    are filled. Total layout in defending team's own half:
+        //      • d=14, y=40/50/60   penalty-spot row
+        //      • d=18, y=50         penalty-area D
+        //      • d=22, y=oppTouchY  wide cover (opposite the corner)
+        //      • d=20, y=sameTouchY wide cover (corner-side, used only
+        //                           when no counter-outlet was placed)
         const zonalDefs = allDef.filter(id => !usedDef.has(id));
         const zonalSpots = [
-            [gkHomeX - sign * -5, 45],
-            [gkHomeX - sign * -5, 50],
-            [gkHomeX - sign * -5, 55],
-            [boxAnchorX + sign * 11, 47],
-            [boxAnchorX + sign * 11, 53],
+            [FROM(14), 40],
+            [FROM(14), 50],
+            [FROM(14), 60],
+            [FROM(18), 50],
+            [FROM(22), oppTouchY],
+            [FROM(20), sameTouchY],
         ];
         zonalDefs.forEach((id, i) => {
-            const [zx, zy] = zonalSpots[i] || [gkHomeX - sign * -3, 50];
+            const [zx, zy] = zonalSpots[i] || [FROM(16), 50];
             moveTo(id, zx, zy, 460 + i * 30);
         });
 
@@ -3614,7 +3836,7 @@ class MatchFlow {
     // 10 pitch units from the ball. GK holds goal line behind wall.
     // After 1.2 s the kick is played.
 
-    _evFreekick({ team, x, y }) {
+    _evFreekick({ team, x, y, takerId, section }) {
         if (!team) return;
         const defTeam = team === 'player' ? 'cpu' : 'player';
 
@@ -3622,86 +3844,191 @@ class MatchFlow {
         const bx = x != null ? x : (team === 'player' ? 62 + Math.random() * 20 : 18 + Math.random() * 20);
         const by = y != null ? y : 28 + Math.random() * 44;
 
+        // Infer section if the caller didn't pass one (legacy callers
+        // sending only x/y still get section-aware behaviour).
+        const sec = section || (() => {
+            if (team === 'player') {
+                if (bx > 67) return 'attacking_third';
+                if (bx > 33) return 'middle_third';
+                return 'own_third';
+            }
+            if (bx < 33) return 'attacking_third';
+            if (bx < 67) return 'middle_third';
+            return 'own_third';
+        })();
+
+        // Resolve the taker. Prefer the slot ID supplied by the outer
+        // sim (so commentary + animated dot stay in sync). Fall back
+        // to the nearest teammate to the ball, then a random outfield
+        // player. Same robustness ladder as _evThrowin.
+        const takerSlotId =
+            (takerId != null && this._vis(takerId))
+                ? takerId
+                : (this._pickNearTeamId(team, bx, by) ?? this._randOf(team));
+
         // Ball placed on the foul spot by the referee — no flight in.
         this._ballOwner = null;
         this._placeBall(bx, by);
 
-        // ── Defending team: wall + GK ─────────────────────────
-        // Wall 10 units in front of ball toward the defending goal
-        const wallX = this._clamp(team === 'player' ? bx + 10 : bx - 10);
-        const wallIds = this._outfield(defTeam).slice(0, 4);
-        wallIds.forEach((id, i) => {
-            // Wall players spread vertically around ball's Y
-            const wallY = this._clamp(by + (i - 1.5) * 3.8);
-            this._move(id, wallX, wallY, 500 + i * 70);
-        });
+        // ── Walk-to-ball cadence ──────────────────────────────
+        // The taker dot walks from wherever they were to the spot a
+        // couple of units behind the ball. Animation + the prep-pause
+        // before the kick BOTH scale with how far they had to walk —
+        // a midfielder taking a kick 30 units away shouldn't feel
+        // instant. Distance is measured in pitch units (0..100).
+        const takerPos = this._vis(takerSlotId);
+        const standX = bx + (team === 'player' ? -3 : 3);
+        const standY = by;
+        const walkDist = takerPos
+            ? Math.hypot(takerPos.pitchX - standX, takerPos.pitchY - standY)
+            : 6;
+        // 30 ms/unit + a 200 ms minimum for short shuffles, capped at
+        // 1400 ms so a wild outlier doesn't stall the match.
+        const walkMs   = Math.min(1400, 200 + Math.round(walkDist * 30));
+        // Sec-aware prep beat after the walk lands: attacking-third
+        // takers compose themselves over the ball; deep restarts are
+        // played quickly.
+        const prepBeat = sec === 'attacking_third' ? 700
+                       : sec === 'middle_third'    ? 420
+                       :                              260;
+        const kickDelay = walkMs + prepBeat;
 
-        // Remaining defenders hold their shape further back
-        this._outfield(defTeam).filter(id => !wallIds.includes(id)).forEach((id, i) => {
-            const t = this._targetPos(id);
-            if (t) this._move(id, t.x, this._clamp(t.y + (Math.random()-0.5)*4), 620 + i * 90);
-        });
-
-        // GK positions behind wall, slightly toward near post
-        const gkId  = defTeam === 'player' ? 0 : 100;
-        const gkHomeX = defTeam === 'player' ? 8 : 92;
-        const gkV   = this._vis(gkId);
-        if (gkV) {
-            this.anim.animateMove(gkId, gkV.pitchX, gkV.pitchY,
-                gkHomeX, this._clamp(by + (Math.random()-0.5)*8), 520);
+        // Only the attacking-third FK gets the wall + GK setup. Other
+        // sections are quiet restarts — no need for the visual drama.
+        if (sec === 'attacking_third') {
+            const wallX = this._clamp(team === 'player' ? bx + 10 : bx - 10);
+            const wallIds = this._outfield(defTeam)
+                .filter(id => id !== takerSlotId)
+                .slice(0, 4);
+            wallIds.forEach((id, i) => {
+                const wallY = this._clamp(by + (i - 1.5) * 3.8);
+                this._move(id, wallX, wallY, 500 + i * 70);
+            });
+            this._outfield(defTeam).filter(id => !wallIds.includes(id)).forEach((id, i) => {
+                const t = this._targetPos(id);
+                if (t) this._move(id, t.x, this._clamp(t.y + (Math.random()-0.5)*4), 620 + i * 90);
+            });
+            const gkId  = defTeam === 'player' ? 0 : 100;
+            const gkHomeX = defTeam === 'player' ? 8 : 92;
+            const gkV   = this._vis(gkId);
+            if (gkV) {
+                this.anim.animateMove(gkId, gkV.pitchX, gkV.pitchY,
+                    gkHomeX, this._clamp(by + (Math.random()-0.5)*8), 520);
+            }
+        } else {
+            // Mid / own third — defenders just hold shape; no wall.
+            this._outfield(defTeam).forEach((id, i) => {
+                const t = this._targetPos(id);
+                if (t) this._move(id, t.x, this._clamp(t.y + (Math.random()-0.5)*4), 520 + i * 50);
+            });
         }
 
         // ── Attacking team: taker + runners ───────────────────
         const atkIds = this._outfield(team);
+        const others = takerSlotId != null
+            ? atkIds.filter(id => id !== takerSlotId)
+            : atkIds.slice();
 
-        // Taker stands over the ball
-        if (atkIds.length > 0) {
-            this._move(atkIds[0], bx + (team === 'player' ? -3 : 3), by, 400);
+        // Taker walks to the ball — duration scaled by distance.
+        if (takerSlotId != null) {
+            this._move(takerSlotId, standX, standY, walkMs);
         }
-        // Second player as decoy/dummy run
-        if (atkIds.length > 1) {
-            this._move(atkIds[1], bx + (team === 'player' ? -5 : 5), this._clamp(by + 5), 420);
+        // Decoy / dummy run alongside the taker — short delivery
+        // option in mid / own third.
+        if (others.length > 0) {
+            this._move(others[0], bx + (team === 'player' ? -5 : 5), this._clamp(by + 5), 420);
         }
 
-        // Rest spread into the penalty box
-        const pBoxAnchorX = team === 'player' ? 83 : 17;
-        atkIds.slice(2, 6).forEach((id, i) => {
-            const px = this._clamp(pBoxAnchorX + (Math.random()-0.5)*12);
-            const py = this._clamp(35 + i * 9 + (Math.random()-0.5)*6);
-            this._move(id, px, py, 560 + i * 80);
-        });
+        // In attacking third, the rest pile into the box. In mid /
+        // own third, they hold their phase shape — no goalmouth
+        // crowd makes sense.
+        if (sec === 'attacking_third') {
+            const pBoxAnchorX = team === 'player' ? 83 : 17;
+            others.slice(1, 5).forEach((id, i) => {
+                const px = this._clamp(pBoxAnchorX + (Math.random()-0.5)*12);
+                const py = this._clamp(35 + i * 9 + (Math.random()-0.5)*6);
+                this._move(id, px, py, 560 + i * 80);
+            });
+        } else {
+            others.slice(1).forEach((id, i) => {
+                const t = this._targetPos(id);
+                if (t) this._move(id, t.x, this._clamp(t.y + (Math.random()-0.5)*4), 560 + i * 60);
+            });
+        }
 
-        // After all setup animations (≤ 800ms), take the kick.
-        // FWDs switch to run mode so they burst into the box.
+        // ── Delivery ──────────────────────────────────────────
+        // attacking_third — lofted ball into the box, FWDs make a run.
+        // middle_third    — flat pass / through-ball into space.
+        // own_third       — short pass; occasional long ball up.
         setTimeout(() => {
-            const targetX = team === 'player'
-                ? 82 + Math.random() * 10
-                : 8  + Math.random() * 10;
-            const targetY = 33 + Math.random() * 34;
-
-            this._fwdMode[team] = 'run';
-            if (this._fwdRunTimer[team]) clearTimeout(this._fwdRunTimer[team]);
-            this._fwdRunTimer[team] = setTimeout(() => {
-                this._fwdMode[team]     = 'hold';
-                this._fwdRunTimer[team] = null;
-                this._snapFwdsOnside(team);
-            }, 2600);
-
             this._ballOwner = null;
-            this._animBall(targetX, targetY, 540, true);
-            this._applyPush(team, 5);
+
+            let targetX, targetY, ballMs, ballArc, postKick;
+            if (sec === 'attacking_third') {
+                targetX = team === 'player' ? 82 + Math.random() * 10 : 8 + Math.random() * 10;
+                targetY = 33 + Math.random() * 34;
+                ballMs  = 540;
+                ballArc = true;
+                this._fwdMode[team] = 'run';
+                if (this._fwdRunTimer[team]) clearTimeout(this._fwdRunTimer[team]);
+                this._fwdRunTimer[team] = setTimeout(() => {
+                    this._fwdMode[team]     = 'hold';
+                    this._fwdRunTimer[team] = null;
+                    this._snapFwdsOnside(team);
+                }, 2600);
+                this._applyPush(team, 5);
+                postKick = 580;
+            } else if (sec === 'middle_third') {
+                // Pick a forward target — long-pass arc.
+                const fwdIds = others.length ? others : atkIds;
+                const aim = fwdIds[Math.floor(Math.random() * fwdIds.length)];
+                const av = aim != null ? this._vis(aim) : null;
+                targetX = av ? av.pitchX : (team === 'player' ? 70 + Math.random()*15 : 15 + Math.random()*15);
+                targetY = av ? av.pitchY : (30 + Math.random()*40);
+                ballMs  = 480;
+                ballArc = true;
+                this._applyPush(team, 3);
+                postKick = 460;
+            } else {
+                // own_third — short flat pass to nearest non-taker.
+                const recvId = others.length
+                    ? (this._pickNearTeamId(team, bx, by) ?? others[0])
+                    : null;
+                const rv = recvId != null ? this._vis(recvId) : null;
+                targetX = rv ? rv.pitchX : (team === 'player' ? bx + 10 : bx - 10);
+                targetY = rv ? rv.pitchY : this._clamp(by + (Math.random()-0.5)*8);
+                ballMs  = 360;
+                ballArc = false;
+                this._applyPush(team, 1.5);
+                postKick = 320;
+            }
+
+            this._animBall(targetX, targetY, ballMs, ballArc);
 
             setTimeout(() => {
-                const recvId = atkIds.length > 2
-                    ? atkIds[2 + Math.floor(Math.random() * Math.max(1, atkIds.length - 2))]
-                    : (atkIds.length > 0 ? atkIds[0] : null);
+                // Receiver — for attacking-third, anyone in the box.
+                // For mid / own third, pick the dot nearest the
+                // landing point so the ball lands on a real player.
+                let recvId;
+                if (sec === 'attacking_third') {
+                    const recvPool = others.length > 0 ? others : atkIds;
+                    recvId = recvPool.length > 0
+                        ? recvPool[Math.floor(Math.random() * recvPool.length)]
+                        : null;
+                } else {
+                    recvId = this._pickNearTeamId(team, targetX, targetY)
+                        ?? (others[0] ?? atkIds[0] ?? null);
+                }
                 if (recvId != null) this._ballTo(recvId, 280);
-            }, 580);
-        }, 1200);
+            }, postKick);
+        }, kickDelay);
 
-        // 1200 raw + 540 ball-arc (scaled) + 580 raw + 280 ball-to-recv
-        // (scaled). Total covers the full setup + delivery visual.
-        return 1200 + this._ms(540) + 580 + this._ms(280) + 60;
+        // kickDelay (raw) + ball arc (scaled) + postKick (raw) +
+        // 280 ball-to-recv (scaled). Total covers the full sequence
+        // so the outer sim's await gaps the next event accordingly.
+        const ballMsEst    = sec === 'attacking_third' ? 540 : sec === 'middle_third' ? 480 : 360;
+        const postKickEst  = sec === 'attacking_third' ? 580 : sec === 'middle_third' ? 460 : 320;
+        return kickDelay + this._ms(ballMsEst) + postKickEst + this._ms(280) + 60;
     }
 
     // ─── Penalty ────────────────────────────────────────────────────────────────

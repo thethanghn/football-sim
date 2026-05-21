@@ -61,6 +61,10 @@ class Match {
             offsides: 0,
             freeKicks: 0,
             possession: 50,
+            // Carrier-pursuit outcomes — summed from per-player stats
+            // at extract time (see fromSimulator below).
+            interceptions: 0,
+            dispossessed: 0,
         };
     }
 
@@ -91,6 +95,15 @@ class Match {
         // sparsely-populated stats object (e.g. legacy stub) maps
         // cleanly.
         const s = simulator.stats || {};
+        // Sum per-player carrier-pursuit counters into team totals.
+        const sumStat = (team, key) => {
+            let n = 0;
+            for (const p of (team?.players || [])) {
+                n += p?.stats?.[key] || 0;
+            }
+            return n;
+        };
+
         m.teamStats.home = {
             shots:           s.playerShots          || 0,
             shotsOnTarget:   s.playerShotsOnTarget  || 0,
@@ -102,6 +115,8 @@ class Match {
             offsides:        s.playerOffsides       || 0,
             freeKicks:       s.playerFreeKicks      || 0,
             possession:      s.playerPossession     || 50,
+            interceptions:   sumStat(simulator.playerTeam, 'interceptions'),
+            dispossessed:    sumStat(simulator.playerTeam, 'dispossessed'),
         };
         m.teamStats.away = {
             shots:           s.cpuShots          || 0,
@@ -114,6 +129,8 @@ class Match {
             offsides:        s.cpuOffsides       || 0,
             freeKicks:       s.cpuFreeKicks      || 0,
             possession:      s.cpuPossession     || 50,
+            interceptions:   sumStat(simulator.cpuTeam, 'interceptions'),
+            dispossessed:    sumStat(simulator.cpuTeam, 'dispossessed'),
         };
 
         // Per-player stats — shallow-clone the live `p.stats` so the

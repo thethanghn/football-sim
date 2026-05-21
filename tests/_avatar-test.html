@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Avatar test — 1000 avatars</title>
+<style>
+  :root { --cell: 88px; }
+  * { box-sizing: border-box; }
+  body { background:#1c1f2b; color:#e8e8ee; font-family:Arial, Helvetica, sans-serif;
+         margin:0; padding:0 0 70px; }
+
+  header { position:sticky; top:0; z-index:20; background:rgba(21,24,43,0.96);
+           border-bottom:1px solid #353a4d; padding:13px 22px; }
+  h1 { color:#F2C84B; margin:0 0 3px; font-size:19px; }
+  .sub { color:#8b90a0; font-size:12px; }
+  .sub code { background:rgba(0,0,0,0.35); padding:1px 5px; border-radius:3px; color:#cdd2e4; }
+
+  .toolbar { display:flex; flex-wrap:wrap; gap:9px; align-items:center; margin-top:11px; }
+  .toolbar label { font-size:11px; color:#7f8498; text-transform:uppercase;
+                   letter-spacing:0.5px; }
+  select, .btn {
+    background:#262a39; color:#e8e8ee; border:1px solid #3a4055; border-radius:6px;
+    padding:5px 11px; font-size:12px; cursor:pointer; font-family:inherit; }
+  .btn:hover, select:hover { border-color:#F2C84B; }
+  .btn.active { background:#F2C84B; color:#1c1f2b; border-color:#F2C84B; font-weight:bold; }
+  .btn:disabled { opacity:0.5; cursor:default; }
+  .seg { display:flex; }
+  .seg .btn { border-radius:0; border-right-width:0; }
+  .seg .btn:first-child { border-radius:6px 0 0 6px; }
+  .seg .btn:last-child { border-radius:0 6px 6px 0; border-right-width:1px; }
+  #stat { margin-left:auto; color:#8b90a0; font-size:12px; }
+
+  #bar { height:3px; background:#F2C84B; width:0%; transition:width .12s ease; }
+
+  #grid { display:grid; gap:6px; padding:16px 22px;
+          grid-template-columns:repeat(auto-fill, minmax(var(--cell), 1fr)); }
+  .cell { background:#262a39; border-radius:8px; padding:5px 5px 4px; text-align:center;
+          cursor:pointer; border:1px solid transparent; transition:border-color .1s; }
+  .cell:hover { border-color:#F2C84B; }
+  .cell img { width:100%; aspect-ratio:1/1; display:block; border-radius:5px; }
+  .cap { font-size:9px; color:#9aa0b4; margin-top:3px; line-height:1.2;
+         white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  body.nocaps .cap { display:none; }
+
+  #err { display:none; margin:24px 22px; background:#5a1f24; color:#ffd9dc;
+         padding:15px 17px; border-radius:8px; line-height:1.6; font-size:13px; }
+  #err code { background:rgba(0,0,0,0.4); padding:1px 5px; border-radius:3px; }
+
+  #ov { display:none; position:fixed; inset:0; z-index:50; background:rgba(8,9,16,0.88);
+        align-items:center; justify-content:center; padding:20px; }
+  #ov.on { display:flex; }
+  .ovcard { background:#22263a; border:1px solid #3a4055; border-radius:14px;
+            padding:22px 24px; width:330px; max-width:94vw; text-align:center; }
+  .ovcard img { width:230px; height:230px; }
+  .ovname { color:#F2C84B; font-size:16px; font-weight:bold; margin:11px 0 1px; }
+  .ovseed { color:#8b90a0; font-size:11px; }
+  .ovmeta { color:#aab1c4; font-size:12px; line-height:1.85; text-align:left;
+            margin-top:11px; border-top:1px solid #353a4d; padding-top:10px; }
+  .ovmeta b { color:#cdd2e4; display:inline-block; min-width:96px; }
+  .sw { display:inline-block; width:11px; height:11px; border-radius:2px;
+        vertical-align:-1px; margin-right:3px; border:1px solid rgba(0,0,0,0.45); }
+  .meter { display:inline-block; width:74px; height:6px; border-radius:3px;
+           background:#1a1d2c; vertical-align:0px; margin-right:6px; overflow:hidden; }
+  .meter > i { display:block; height:100%; background:#F2C84B; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Avatar generator &mdash; 1000 avatars</h1>
+  <div class="sub">Rendered with the live <code>AvatarGenerator</code> extracted straight from
+    <code>football-sim.js</code> &mdash; this page always reflects the current game code.
+    Click any avatar to inspect it.</div>
+  <div class="toolbar">
+    <label>Size</label>
+    <div class="seg" id="sizeSeg">
+      <button class="btn" data-size="64">S</button>
+      <button class="btn active" data-size="88">M</button>
+      <button class="btn" data-size="120">L</button>
+    </div>
+    <label>Nation</label>
+    <select id="natFilter"><option value="">All nations</option></select>
+    <label>Age</label>
+    <div class="seg" id="ageSeg">
+      <button class="btn active" data-age="">All</button>
+      <button class="btn" data-age="u23">&le;22</button>
+      <button class="btn" data-age="mid">23&ndash;31</button>
+      <button class="btn" data-age="vet">32+</button>
+    </div>
+    <button class="btn active" id="capsBtn">Captions</button>
+    <button class="btn" id="regenBtn">Regenerate</button>
+    <span id="stat"></span>
+  </div>
+</header>
+
+<div id="bar"></div>
+
+<div id="err">
+  Couldn't load <code>football-sim.js</code> via <code>fetch()</code>.
+  Browsers block <code>fetch</code> from <code>file://</code> pages, so open this test through a
+  local server instead &mdash; e.g. run <code>python3 -m http.server</code> in the project folder
+  and visit <code>http://localhost:8000/tests/_avatar-test.html</code>.
+</div>
+
+<div id="grid"></div>
+
+<div id="ov"><div class="ovcard" id="ovcard"></div></div>
+
+<script src="https://cdn.jsdelivr.net/npm/@svgdotjs/svg.js@3.2.4/dist/svg.min.js"></script>
+<script src="../random.js"></script>
+<script>
+(async function () {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const err = (msg) => {
+    const e = $("err");
+    e.style.display = "block";
+    e.innerHTML += "<br><br><b>Details:</b> " + msg;
+  };
+
+  // --- Pull the live AvatarGenerator class out of football-sim.js -----------
+  let AvatarGenerator;
+  try {
+    if (typeof SVG === "undefined") throw new Error("SVG.js failed to load (offline?)");
+    if (typeof Random === "undefined") throw new Error("random.js failed to load");
+    const src = await fetch("../football-sim.js").then((r) => {
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.text();
+    });
+    const start = src.indexOf("class AvatarGenerator {");
+    if (start < 0) throw new Error("class AvatarGenerator not found");
+    let depth = 0, end = start;
+    for (; end < src.length; end++) {
+      const c = src[end];
+      if (c === "{") depth++;
+      else if (c === "}") { depth--; if (depth === 0) { end++; break; } }
+    }
+    // eslint-disable-next-line no-eval
+    AvatarGenerator = (0, eval)("(" + src.slice(start, end) + ")");
+  } catch (e) {
+    err(e.message);
+    return;
+  }
+
+  // --- A spread of nations covering every regional appearance profile ------
+  const NATIONS = [
+    { f: "🇬🇧", n: "England" }, { f: "🇪🇸", n: "Spain" }, { f: "🇫🇷", n: "France" },
+    { f: "🇩🇪", n: "Germany" }, { f: "🇮🇹", n: "Italy" }, { f: "🇳🇱", n: "Netherlands" },
+    { f: "🇭🇷", n: "Croatia" }, { f: "🇵🇱", n: "Poland" }, { f: "🇵🇹", n: "Portugal" },
+    { f: "🇧🇷", n: "Brazil" }, { f: "🇦🇷", n: "Argentina" }, { f: "🇺🇾", n: "Uruguay" },
+    { f: "🇨🇴", n: "Colombia" }, { f: "🇲🇽", n: "Mexico" }, { f: "🇳🇬", n: "Nigeria" },
+    { f: "🇸🇳", n: "Senegal" }, { f: "🇪🇬", n: "Egypt" }, { f: "🇲🇦", n: "Morocco" },
+    { f: "🇮🇷", n: "Iran" }, { f: "🇯🇵", n: "Japan" }, { f: "🇰🇷", n: "South Korea" },
+    { f: "🇻🇳", n: "Vietnam" }, { f: "🇦🇺", n: "Australia" }, { f: "🇺🇸", n: "USA" },
+  ];
+
+  const COUNT = 1000;
+  let gen = 0;            // bumped by "Regenerate" to re-seed every avatar
+  let avatars = [];       // { seed, nat, age, av }
+
+  // Build 1000 avatar data objects. Each gets a varied age (16-49) and a
+  // nation, so the grid exercises greying, balding, face lines and the
+  // regional skin / hair / eye weighting all at once.
+  function buildData() {
+    avatars = [];
+    for (let i = 0; i < COUNT; i++) {
+      const seed = i + gen * 1000003;
+      const nat = NATIONS[(i + gen) % NATIONS.length];
+      const ar = Random.seeded(seed * 7 + 13);
+      const age = 16 + Math.floor(ar() * 34);
+      const av = AvatarGenerator.generateAvatar(seed, null, {
+        age,
+        nation: { name: nat.n },
+      });
+      avatars.push({ seed, nat, age, av });
+    }
+  }
+
+  // Wrap an AvatarGenerator SVG string into a data-URI. Using <img> keeps
+  // the DOM at ~1000 nodes (vs ~70k inline SVG nodes) so 1000 avatars stay
+  // smooth to scroll; loading="lazy" defers off-screen decoding.
+  function svgToURI(svg) {
+    if (svg.indexOf("xmlns") < 0)
+      svg = svg.replace("<svg", '<svg xmlns="http://www.w3.org/2000/svg"');
+    return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+  }
+
+  // --- Grid render (chunked so the page never freezes) ----------------------
+  const grid = $("grid"), bar = $("bar"), regenBtn = $("regenBtn");
+  let rendering = false;
+
+  function render() {
+    rendering = true;
+    regenBtn.disabled = true;
+    grid.innerHTML = "";
+    bar.style.width = "0%";
+    let i = 0;
+    const CHUNK = 40;
+    function step() {
+      const end = Math.min(i + CHUNK, COUNT);
+      let html = "";
+      for (; i < end; i++) {
+        const a = avatars[i];
+        const uri = svgToURI(AvatarGenerator.createSVG(a.av, 100));
+        html +=
+          '<div class="cell" data-i="' + i + '" data-nat="' + a.nat.n +
+          '" data-age="' + a.age + '">' +
+          '<img loading="lazy" src="' + uri + '" alt="">' +
+          '<div class="cap">' + a.nat.f + " " + a.nat.n + " &middot; " + a.age + "</div>" +
+          "</div>";
+      }
+      grid.insertAdjacentHTML("beforeend", html);
+      bar.style.width = (i / COUNT) * 100 + "%";
+      if (i < COUNT) {
+        requestAnimationFrame(step);
+      } else {
+        bar.style.width = "100%";
+        setTimeout(() => (bar.style.width = "0%"), 450);
+        rendering = false;
+        regenBtn.disabled = false;
+        applyFilters();
+      }
+    }
+    requestAnimationFrame(step);
+  }
+
+  // --- Filters (cheap — just toggle cell visibility) ------------------------
+  let ageBand = "";
+  function applyFilters() {
+    const nat = $("natFilter").value;
+    let shown = 0;
+    const cells = grid.children;
+    for (let k = 0; k < cells.length; k++) {
+      const c = cells[k];
+      const age = +c.dataset.age;
+      const okN = !nat || c.dataset.nat === nat;
+      const okA =
+        ageBand === "" ||
+        (ageBand === "u23" && age <= 22) ||
+        (ageBand === "mid" && age >= 23 && age <= 31) ||
+        (ageBand === "vet" && age >= 32);
+      const show = okN && okA;
+      c.style.display = show ? "" : "none";
+      if (show) shown++;
+    }
+    $("stat").textContent =
+      shown === COUNT ? COUNT + " avatars" : shown + " of " + COUNT + " shown";
+  }
+
+  // --- Click to enlarge ----------------------------------------------------
+  function showOverlay(idx) {
+    const a = avatars[idx];
+    const fx = AvatarGenerator._ageEffects(a.av);
+    const pct = (v) => Math.round(v * 100);
+    const sw = (c) => '<span class="sw" style="background:' + c + '"></span>' + c;
+    const meter = (v) =>
+      '<span class="meter"><i style="width:' + pct(v) + '%"></i></span>' + pct(v) + "%";
+    $("ovcard").innerHTML =
+      '<img src="' + svgToURI(AvatarGenerator.createSVG(a.av, 320)) + '" alt="">' +
+      '<div class="ovname">' + a.nat.f + " " + a.nat.n + "</div>" +
+      '<div class="ovseed">seed ' + a.seed + " &middot; age " + a.age + "</div>" +
+      '<div class="ovmeta">' +
+      "<div><b>Hair</b>" + a.av.hairStyle + " &nbsp;" + sw(a.av.hair) + "</div>" +
+      "<div><b>Skin</b>" + sw(a.av.skin) + "</div>" +
+      "<div><b>Eyes</b>" + sw(a.av.eyes) + "</div>" +
+      "<div><b>Build / beard</b>" + a.av.build +
+        (a.av.hasBeard ? " &middot; bearded" : " &middot; clean-shaven") + "</div>" +
+      "<div><b>Greying</b>" + meter(fx.grey) + "</div>" +
+      "<div><b>Hairline loss</b>" + meter(fx.recede) + "</div>" +
+      "<div><b>Face lines</b>" + meter(fx.lines) + "</div>" +
+      "</div>";
+    $("ov").classList.add("on");
+  }
+
+  grid.addEventListener("click", (e) => {
+    const cell = e.target.closest(".cell");
+    if (cell) showOverlay(+cell.dataset.i);
+  });
+  $("ov").addEventListener("click", (e) => {
+    if (e.target.id === "ov") $("ov").classList.remove("on");
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") $("ov").classList.remove("on");
+  });
+
+  // --- Toolbar wiring ------------------------------------------------------
+  const natSel = $("natFilter");
+  NATIONS.slice()
+    .sort((a, b) => a.n.localeCompare(b.n))
+    .forEach((nt) => {
+      const o = document.createElement("option");
+      o.value = nt.n;
+      o.textContent = nt.f + " " + nt.n;
+      natSel.appendChild(o);
+    });
+  natSel.addEventListener("change", applyFilters);
+
+  $("sizeSeg").addEventListener("click", (e) => {
+    const b = e.target.closest("button");
+    if (!b) return;
+    document.documentElement.style.setProperty("--cell", b.dataset.size + "px");
+    $("sizeSeg").querySelectorAll(".btn").forEach((x) => x.classList.remove("active"));
+    b.classList.add("active");
+  });
+
+  $("ageSeg").addEventListener("click", (e) => {
+    const b = e.target.closest("button");
+    if (!b) return;
+    ageBand = b.dataset.age;
+    $("ageSeg").querySelectorAll(".btn").forEach((x) => x.classList.remove("active"));
+    b.classList.add("active");
+    applyFilters();
+  });
+
+  $("capsBtn").addEventListener("click", function () {
+    document.body.classList.toggle("nocaps");
+    this.classList.toggle("active");
+  });
+
+  regenBtn.addEventListener("click", () => {
+    if (rendering) return;
+    gen++;
+    buildData();
+    render();
+  });
+
+  // --- Go ------------------------------------------------------------------
+  buildData();
+  render();
+})();
+</script>
+</body>
+</html>
