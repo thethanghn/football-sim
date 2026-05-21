@@ -8409,7 +8409,7 @@ class FootballSimulator {
     // but wrap the name in a clickable link to the player detail
     // view. Morale numbers remain debug-only.
     const wrapPlayerLink = (text) => {
-      const p = socialEvent.player;
+      const p = this._resolveBulletinPlayer(socialEvent);
       if (!p || !p.name || p.id == null) return text;
       const re = new RegExp(p.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g");
       return text.replace(
@@ -8417,8 +8417,21 @@ class FootballSimulator {
         `<a class="se-player-link" data-player-id="${p.id}" href="#">${p.name}</a>`,
       );
     };
-    const headline = wrapPlayerLink(socialEvent.headline);
-    const bodyText = wrapPlayerLink(socialEvent.body);
+    const wrapClubLinks = (text) => {
+      const clubs = Array.isArray(socialEvent.clubs) ? socialEvent.clubs : [];
+      return clubs.reduce((html, club) => {
+        const name = club?.name || club?.clubName || "";
+        if (!name) return html;
+        const re = new RegExp(name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g");
+        return html.replace(
+          re,
+          `<a class="club-link se-club-link" data-club-name="${name}" href="#">${name}</a>`,
+        );
+      }, text);
+    };
+    const wrapLinks = (text) => wrapClubLinks(wrapPlayerLink(text || ""));
+    const headline = wrapLinks(socialEvent.headline);
+    const bodyText = wrapLinks(socialEvent.body);
     const bulletinPlayer = this._resolveBulletinPlayer(socialEvent);
     const bulletinAvatar = this._bulletinPlayerAvatarHTML(bulletinPlayer);
     const avatarLinkAttrs =
@@ -8547,6 +8560,7 @@ class FootballSimulator {
     // open Player Details on click. Lookup falls back to the
     // user squad first (most common), then standard pools.
     this._wirePlayerLinks(body);
+    this._wireClubLinks(body);
 
     // (Bulletin history append happens earlier so the Prev/Next
     // buttons can resolve the new entry's index before render.)
@@ -8710,6 +8724,7 @@ class FootballSimulator {
       headline: socialEvent.headline,
       body: socialEvent.body,
       scope: socialEvent.scope,
+      clubs: Array.isArray(socialEvent.clubs) ? socialEvent.clubs : [],
       playerId: socialEvent.player?.id ?? null,
       playerName: socialEvent.player?.name || null,
       playerAvatar: socialEvent.player?.avatar || null,
@@ -8835,6 +8850,7 @@ class FootballSimulator {
       category: b.category,
       icon: b.icon,
       scope: b.scope,
+      clubs: b.clubs || [],
       player,
       playerId: b.playerId,
       playerName: b.playerName,
@@ -12042,7 +12058,11 @@ class FootballSimulator {
       icon: isStar ? "⭐" : "🔁",
       scope: "info",
       eventType: "transferRumor",
-      player: null,
+      player,
+      clubs: [
+        { name: seller.clubName },
+        { name: buyer.clubName },
+      ],
       _newsRank: (isStar ? 100 : 0) + (newsworthy ? 30 : 0) + Math.max(0, ovr - 60),
       headline: `${flag}${player.name} (OVR ${ovr}) ${seller.clubName} → ${buyer.clubName} · £${feeStr}`,
       body:
@@ -12395,7 +12415,8 @@ class FootballSimulator {
       icon: isStar ? "⭐" : "🔁",
       scope: "info",
       eventType: "transferRumor",
-      player: null,
+      player,
+      clubs: [{ name: signingClub.clubName }],
       _newsRank: player._newsRank || 0,
       headline: `${flag}${player.name} (OVR ${ovr}) signs for ${signingClub.clubName}`,
       body:
@@ -12416,7 +12437,8 @@ class FootballSimulator {
       icon: "🔁",
       scope: "info",
       eventType: "transferRumor", // no morale impact on user squad
-      player: null,
+      player,
+      clubs: [{ name: signingClub.clubName }],
       headline: `${flag}${player.name} signs for ${signingClub.clubName}`,
       body:
         `Your contract talks with ${player.name} have collapsed. ` +

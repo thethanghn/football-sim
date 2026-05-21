@@ -104,16 +104,16 @@
   <!-- Pitch container — required by PitchRenderer even though we don't render anything visible. -->
   <div id="pitch-host" style="position:fixed; visibility:hidden; pointer-events:none; width:1px; height:1px; overflow:hidden;"></div>
 
-  <script src="random.js?v=205"></script>
-  <script src="storage.js?v=205"></script>
-  <script src="seed-data.js?v=205"></script>
-  <script src="screens/onboarding-data.js?v=205"></script>
-  <script src="league-generator.js?v=205"></script>
-  <script src="zone-strength.js?v=205"></script>
-  <script src="personality-system.js?v=205"></script>
-  <script src="game-flow.js?v=205"></script>
-  <script src="match.js?v=205"></script>
-  <script src="football-sim.js?v=205"></script>
+  <script src="random.js?v=207"></script>
+  <script src="storage.js?v=207"></script>
+  <script src="seed-data.js?v=207"></script>
+  <script src="screens/onboarding-data.js?v=207"></script>
+  <script src="league-generator.js?v=207"></script>
+  <script src="zone-strength.js?v=207"></script>
+  <script src="personality-system.js?v=207"></script>
+  <script src="game-flow.js?v=207"></script>
+  <script src="match.js?v=207"></script>
+  <script src="football-sim.js?v=207"></script>
   <script>
     'use strict';
 
@@ -274,6 +274,15 @@
         statDeltaSum.home[k] = 0;
         statDeltaSum.away[k] = 0;
       }
+      // Per-stat dominance agreement — mirrors winner-agreement
+      // ("who did more of this stat: home, away, or tied?"). For
+      // each trial and each stat, compute the "stat-winner" for
+      // A and for B; count agreements. Reported as a % per stat.
+      const statWinnerAgree = {};        // statKey → count
+      for (const k of statDeltaKeys) statWinnerAgree[k] = 0;
+      const statWinner = (home, away) =>
+        home > away ? 'H' : home < away ? 'A' : 'D';
+
       for (const t of trials) {
         const d = t.diff;
         if (d.winnerAgree) winnerAgree++;
@@ -283,12 +292,22 @@
         for (const k of statDeltaKeys) {
           statDeltaSum.home[k] += Math.abs(d.teamStatDeltas.home[k] || 0);
           statDeltaSum.away[k] += Math.abs(d.teamStatDeltas.away[k] || 0);
+          // Stat-winner agreement.
+          const aH = t.a.teamStats.home[k] || 0;
+          const aA = t.a.teamStats.away[k] || 0;
+          const bH = t.b.teamStats.home[k] || 0;
+          const bA = t.b.teamStats.away[k] || 0;
+          if (statWinner(aH, aA) === statWinner(bH, bA)) {
+            statWinnerAgree[k]++;
+          }
         }
       }
       const statDeltaAvg = { home: {}, away: {} };
+      const statAgreePct = {};
       for (const k of statDeltaKeys) {
         statDeltaAvg.home[k] = statDeltaSum.home[k] / N;
         statDeltaAvg.away[k] = statDeltaSum.away[k] / N;
+        statAgreePct[k] = (statWinnerAgree[k] / N) * 100;
       }
 
       return {
@@ -302,6 +321,7 @@
           totalGoalsClosePct: (totalGoalsClose / N) * 100,
           avgGoalDiff: diffSum / N,
           statDeltaAvg,
+          statAgreePct,
           statDeltaKeys,
         },
       };
@@ -311,15 +331,39 @@
       const pct = (n) => n.toFixed(1) + '%';
       const num = (n) => (n == null ? '—' : n.toFixed(2));
       const ab = s.ab;
+      // Render Δ as a percentage of A's mean (avg |B − A| / A × 100).
+      // When A is ~0 the percentage is meaningless — show "—" instead
+      // of Infinity. Threshold for colour-coding: <5 % = green
+      // (engines effectively agree), >=5 % = red.
+      const deltaPct = (absDelta, base) => {
+        if (base == null || Math.abs(base) < 1e-6) return null;
+        return Math.abs(absDelta) / Math.abs(base) * 100;
+      };
+      const fmtDelta = (absDelta, base) => {
+        const p = deltaPct(absDelta, base);
+        return p == null ? '—' : p.toFixed(1) + '%';
+      };
+      const deltaClass = (absDelta, base) => {
+        const p = deltaPct(absDelta, base);
+        return p != null && p < 5 ? 'agree' : 'disagree';
+      };
+      // Per-stat agreement — % of trials where A and B agree on
+      // which side (home / away / tied) had MORE of this stat.
+      // Mirrors winner-agreement: both engines pick the same
+      // "dominant side" for each stat. Green ≥80%, red <50%.
+      const agreeClass = (p) =>
+        p == null ? '' : p >= 80 ? 'agree' : p < 50 ? 'disagree' : '';
+      const fmtAgree = (p) => (p == null ? '—' : p.toFixed(1) + '%');
       const statRow = (label, hKey) => `
         <tr>
           <td class="label">${label}</td>
           <td>${num(s.a[hKey + 'Home'])}</td>
           <td>${num(s.b[hKey + 'Home'])}</td>
-          <td class="${Math.abs(ab.statDeltaAvg.home[hKey] || 0) < 0.5 ? 'agree' : 'disagree'}">${num(ab.statDeltaAvg.home[hKey])}</td>
+          <td class="${deltaClass(ab.statDeltaAvg.home[hKey], s.a[hKey + 'Home'])}">${fmtDelta(ab.statDeltaAvg.home[hKey], s.a[hKey + 'Home'])}</td>
           <td>${num(s.a[hKey + 'Away'])}</td>
           <td>${num(s.b[hKey + 'Away'])}</td>
-          <td class="${Math.abs(ab.statDeltaAvg.away[hKey] || 0) < 0.5 ? 'agree' : 'disagree'}">${num(ab.statDeltaAvg.away[hKey])}</td>
+          <td class="${deltaClass(ab.statDeltaAvg.away[hKey], s.a[hKey + 'Away'])}">${fmtDelta(ab.statDeltaAvg.away[hKey], s.a[hKey + 'Away'])}</td>
+          <td class="${agreeClass(ab.statAgreePct[hKey])}">${fmtAgree(ab.statAgreePct[hKey])}</td>
         </tr>`;
       const html = `
         <h2 style="margin-top:0;">A↔B agreement (${s.N} trials)</h2>
@@ -345,12 +389,13 @@
           <tr><td class="label">Avg events / match</td><td>${num(s.a.eventCount)}</td><td>${num(s.b.eventCount)}</td></tr>
         </table>
 
-        <h2>Team stats — avg per match + avg |Δ| between A and B</h2>
+        <h2>Team stats — distribution, Δ%, and dominance agreement</h2>
         <table>
           <tr>
             <th class="label"></th>
             <th>A home</th><th>B home</th><th>Δ home</th>
             <th>A away</th><th>B away</th><th>Δ away</th>
+            <th>Agree</th>
           </tr>
           ${statRow('Shots',          'shots')}
           ${statRow('Shots on tgt',   'shotsOnTarget')}
@@ -360,11 +405,19 @@
           ${statRow('Fouls',          'fouls')}
         </table>
         <p class="muted">
-          Δ columns show the average absolute difference between A and B
-          per match for that stat. Green = small (&lt;0.5), red = larger.
-          Per-player stats are stored on each Match (<code>match.playerStats</code>)
-          but excluded from this aggregate diff by design — inspect them
-          per-trial via the browser console if needed.
+          <b>Δ columns</b> — average |B − A| per match expressed as a
+          percentage of A's mean for that stat. Green &lt;5 % (engines
+          effectively agree), red ≥5 %. "—" means A's mean is ~0.
+          <br>
+          <b>Agree column</b> — % of trials where A and B pick the
+          same dominant side (home / away / tied) for that stat.
+          Mirrors winner-agreement at the stat level. Green ≥80 %,
+          red &lt;50 %.
+          <br>
+          Per-player stats are stored on each Match
+          (<code>match.playerStats</code>) but excluded from this
+          aggregate diff by design — inspect them per-trial via the
+          browser console if needed.
         </p>
       `;
       document.getElementById('results').innerHTML = html;
