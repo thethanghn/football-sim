@@ -66,41 +66,6 @@ const Pitch = {
 if (typeof window !== 'undefined') window.Pitch = Pitch;
 
 class MatchFlow {
-    // V4 role heatmaps — one anchor point per (role, phase). Coordinates
-    // are pitch units for the PLAYER team attacking +X; CPU is mirrored
-    // on X only at lookup time (Y stays — touchlines are the same for
-    // both teams). y === 'home' means "preserve the player's natural
-    // home Y so the top CB stays top and the bottom CB stays bottom".
-    //
-    // Three phases: defend / midfield / attack. Discrete — when a phase
-    // boundary is crossed (e.g. ball reaches the opp half) the target
-    // jumps; the move-animation duration (700-1400 ms) smooths the
-    // transition visually.
-    //
-    // Wingbacks are deliberately MUCH higher in the attack phase than
-    // plain fullbacks (LB.attack.x = 52 vs LWB.attack.x = 68) — that's
-    // the whole point of the role.
-    static V4_HEATMAPS = {
-        GK:  { defend: { x:  8, y: 50 },     midfield: { x: 12, y: 50 },     attack: { x: 18, y: 50 }     },
-        CB:  { defend: { x: 20, y: 'home' }, midfield: { x: 28, y: 'home' }, attack: { x: 40, y: 'home' } },
-        LB:  { defend: { x: 22, y: 12 },     midfield: { x: 35, y: 10 },     attack: { x: 52, y:  8 }     },
-        RB:  { defend: { x: 22, y: 88 },     midfield: { x: 35, y: 90 },     attack: { x: 52, y: 92 }     },
-        LWB: { defend: { x: 25, y: 12 },     midfield: { x: 50, y:  8 },     attack: { x: 68, y:  5 }     },
-        RWB: { defend: { x: 25, y: 88 },     midfield: { x: 50, y: 92 },     attack: { x: 68, y: 95 }     },
-        CDM: { defend: { x: 32, y: 50 },     midfield: { x: 42, y: 50 },     attack: { x: 50, y: 50 }     },
-        CM:  { defend: { x: 38, y: 'home' }, midfield: { x: 50, y: 'home' }, attack: { x: 60, y: 'home' } },
-        CAM: { defend: { x: 45, y: 50 },     midfield: { x: 58, y: 50 },     attack: { x: 72, y: 50 }     },
-        LM:  { defend: { x: 40, y: 14 },     midfield: { x: 55, y: 12 },     attack: { x: 70, y:  8 }     },
-        RM:  { defend: { x: 40, y: 86 },     midfield: { x: 55, y: 88 },     attack: { x: 70, y: 92 }     },
-        LW:  { defend: { x: 45, y: 10 },     midfield: { x: 60, y:  8 },     attack: { x: 80, y:  5 }     },
-        RW:  { defend: { x: 45, y: 90 },     midfield: { x: 60, y: 92 },     attack: { x: 80, y: 95 }     },
-        ST:  { defend: { x: 60, y: 'home' }, midfield: { x: 70, y: 'home' }, attack: { x: 85, y: 'home' } },
-        CF:  { defend: { x: 55, y: 50 },     midfield: { x: 65, y: 50 },     attack: { x: 80, y: 50 }     },
-    };
-
-    // Roles that count as forwards for the offside-clamp rule.
-    static V4_FORWARD_ROLES = new Set(['ST', 'CF', 'LW', 'RW', 'LM', 'RM', 'CAM']);
-
     // ── Formation-aware corner-kick shapes ──────────────────────
     // Per-formation attacker target positions for a corner-kick.
     // Stored in canonical orientation: player team attacking RIGHT
@@ -482,7 +447,6 @@ class MatchFlow {
         this._speedMult = 1;
 
         this._idle       = null;
-        this._winger     = null;
         this._gkTimer    = null;
         this._ballCancel = null;
 
@@ -491,18 +455,15 @@ class MatchFlow {
         this._ballOwner = null;
 
         // Per-id player info (position, instructions) — set by the simulator after init().
-        // Used by _pushMult, _driftTick, _wingerTick to apply individual instructions.
+        // Used by _pushMult, _driftTick to apply individual instructions.
         this._playerInfo = {};
 
         // When true, the kickoff is being set up / hasn't been taken yet.
         // Drift / winger / GK ticks are suspended; the simulator also skips events.
-        this._kickoffMode = false;
 
         // Attacker movement mode per team.
         // 'hold' → FWDs hover just behind the defensive line (onside).
         // 'run'  → FWDs are making a timed run past the line (off the ball or through ball).
-        this._fwdMode     = { player: 'hold', cpu: 'hold' };
-        this._fwdRunTimer = { player: null,   cpu: null   };
 
         // ── Movement engine A/B ────────────────────────────────────────
         // V1 — legacy drift: 4 random outfielders per team per tick, fixed
@@ -517,16 +478,7 @@ class MatchFlow {
         // reloads.
         this.engineVersion = this._loadEngineVersion();
 
-        // V4 ball-carrier autonomy is OFF. Both the real match and
-        // the test harness drive every carrier decision through an
-        // outer event source (football-sim.js's generateEvent in
-        // production, tests/test-match.html's autoTickFire in the harness).
-        // The legacy `_carrierActV4` helper is kept around for future
-        // AI experiments but isn't called from `_driftTickV4`.
-        this._carrierAutonomy   = false;
-        this._lastCarrierActMs  = 0;
-
-        // Scripted scenarios (tests/test-match.html) add IDs here so their
+        // Scripted scenarios (test-match.html) add IDs here so their
         // explicit _move calls don't fight V4 drift. Drift / winger /
         // GK ticks all skip IDs in this set. Empty by default — pure
         // V4 / V3 / V2 / V1 behaviour for every player.
@@ -546,6 +498,34 @@ class MatchFlow {
         // receiver is facing the opponent goal or their own. Set in
         // _evPass when a receiver is resolved.
         this._lastReceivedFrom = {};
+
+        // Per-team tactics in CLUBHOUSE-STRING form (the test-page panels and
+        // the real game's Tactic view write these). _tacticEffects() converts
+        // them to the numeric modifiers the intent model consumes.
+        const _defTac = () => ({
+            mentality: 'normal', closingDown: 'standard', tackling: 'normal',
+            passing: 'mixed', marking: 'zonal', timeWasting: 'mixed', counterAttack: 'no',
+        });
+        this._teamTactics = { player: _defTac(), cpu: _defTac() };
+
+        // ── Agent engine (V6) state ────────────────────────────────────
+        // _agentDNA: per-id movement profile derived from attributes+role
+        //   in setPlayerInfo(). _agentLast: last chosen intent per id (for
+        //   hysteresis). The turnover fields drive the transition window.
+        this._agentDNA           = {};
+        this._agentLast          = {};
+        this._agentIntent        = {};    // id → { action, category, until } committed intent
+        this._forceReroll        = false; // set on events → re-roll intents this sweep
+        this._teamAttackUrge     = {};    // team → 0..1 situational attack lean (for analysis)
+        this._agentLastOwnerTeam = null;
+        this._agentTurnoverMs    = 0;
+        this._agentWonTeam       = null;
+        // _agentStun: id → wall-clock ms until the player recovers from a
+        // dispossession. While stunned he is OUT OF ACTION — skipped in the
+        // off-ball sweep, so he can't instantly chase/press the player who
+        // just beat him. Stamped via _stunPlayer (called from the walker's
+        // markRecoveryGrace at every turnover).
+        this._agentStun          = {};
     }
 
     // ─── Pitch + speed reference values ────────────────────────────────
@@ -563,34 +543,99 @@ class MatchFlow {
     //                 pace 40 (slow CB)         → 4.0 m/s
     //                 pace 70 (average runner)  → 5.5 m/s
     //                 pace 99 (top sprinter)    → 7.0 m/s
-    //   Time:       Game time runs ~60× faster than wall-clock at fast
-    //               match-speed (90 min in ~90 s). Pure compression would
-    //               put a typical player at 330 m/s on screen — invisible.
-    //               We slow the visual to ~1/7 of pure compression so the
-    //               eye can follow each run: VISIBILITY = 9, meaning
-    //                 screen m/s = real m/s × 9
+    //   Time:       On-screen motion speed relative to real life is
+    //                 PACE_VISIBILITY / _speedMult.
+    //               VISIBILITY is set equal to the 'normal' _speedMult (2.8)
+    //               so that AT NORMAL SPEED the ratio is 1 — i.e. a player
+    //               crosses the pitch in real-world time (a pace-70 run ≈ 23 s,
+    //               a sprint ≈ 13.5 s), matching a live broadcast. The decision
+    //               beat stays a healthy 500×2.8 = 1.4 s. (Raising _speedMult
+    //               to hit real-life this way is impossible — it's clamped to
+    //               8 — and would also blow the beat out to 4 s, so we anchor
+    //               via VISIBILITY instead.)  Faster buttons run above real
+    //               (fast×1 → 2.8× real), slower below (slow×3 → 0.93× real).
     static REAL_PITCH_LENGTH_M = 105;
     static REAL_PITCH_WIDTH_M  = 68;
     static M_PER_UNIT          = MatchFlow.REAL_PITCH_LENGTH_M / 100;   // 1.05 m
-    static PACE_VISIBILITY     = 9;
+    static PACE_VISIBILITY     = 2.8;   // = normal _speedMult → real-life motion at Normal
 
-    // Real-life movement speed in m/s for a given pace attribute.
-    static realMpsForPace(pace) {
-        const p = Math.max(40, Math.min(99, pace || 70));
-        return 4.0 + (p - 40) / 59 * 3.0;     // 4.0 → 7.0 m/s
+    // ─── Unified player-speed model ─────────────────────────────────────
+    // ONE source of truth for how fast a player moves. Anchored to the
+    // fastest-footballer top sprint (the constant); everyone else scales off
+    // it by pace, then live modifiers apply. Real m/s flows through the
+    // canvas↔pitch ratio (M_PER_UNIT) × VISIBILITY to screen units. The
+    // walker's run/race timing routes through here too (see _runMsFor), so
+    // movement and event animations share one speed model.
+    static SPEED = {
+        topSprintMps:  10.5,   // pace 100 — fastest footballer (~38 km/h): the constant
+        baseSprintMps:  6.0,   // pace 20  — slowest pro top sprint
+        // Convex pace→speed curve (exponent > 1): speed grows slowly through
+        // the middle and steepens at the top, so an AVERAGE player (pace 70)
+        // tops ~7.8 m/s and only the genuinely fast (90+) approach Mbappé —
+        // a linear curve made everyone near-elite ("all moving like Mbappé").
+        paceCurve:      2.0,
+        // Effort: fraction of top sprint by movement intent, calibrated to
+        // real match pace (top ≈ 9.3 m/s for pace 75): walk ≈ 1.5, jog ≈ 3.4,
+        // run ≈ 5.5, sprint ≈ top. Most off-ball movement is jog/run, so
+        // these set the "general" pace; only actual chases/runs hit sprint.
+        effort: { sprint: 1.00, run: 0.59, jog: 0.37, walk: 0.16 },
+        ball:   { penalty: 0.88, eliteRecover: 0.10 },  // carrier: 0.88→0.98 by dribbling
+        pressure: 0.90,        // contested / closed down (applied where pressure is known)
+        fatigueFloor: 0.60,    // a fully-drained player keeps 60% of his speed
+        // FUTURE modifiers (researched, not yet wired): acceleration ramp
+        // (burst from a standstill), backpedal/recovery-run direction penalty,
+        // agility turn loss.
+    };
+
+    // Top sprint speed (real m/s) for a pace rating — anchored base, convex.
+    //   pace 30 ≈ 6.1,  pace 50 ≈ 6.6,  pace 70 ≈ 7.8,  pace 90 ≈ 9.6,  pace 99 ≈ 10.4
+    static topSprintMps(pace) {
+        const p = Math.max(20, Math.min(100, pace || 70));
+        const S = MatchFlow.SPEED;
+        const f = Math.pow((p - 20) / 80, S.paceCurve || 1);   // 0..1, convex
+        return S.baseSprintMps + f * (S.topSprintMps - S.baseSprintMps);
     }
 
-    // Screen speed in pitch units per millisecond (before _speedMult
-    // scaling, which stretches durations at slow/normal match-speed).
-    //   units/ms = real m/s × VISIBILITY ÷ 1000 ÷ m_per_unit
-    //
-    //   pace 40 → 4.0 × 9 / 1.05 / 1000 ≈ 0.034 u/ms = 34 u/sec
-    //   pace 70 → 5.5 × 9 / 1.05 / 1000 ≈ 0.047 u/ms = 47 u/sec
-    //   pace 99 → 7.0 × 9 / 1.05 / 1000 ≈ 0.060 u/ms = 60 u/sec
+    // Fatigue speed multiplier from rolling `condition` (else stamina).
+    static fatigueSpeedMult(player) {
+        const c = (typeof player?.condition === 'number') ? player.condition
+                : (typeof player?.stamina   === 'number') ? player.stamina : 100;
+        const f = MatchFlow.SPEED.fatigueFloor;
+        return Math.max(f, f + (Math.max(0, Math.min(100, c)) / 100) * (1 - f));
+    }
+
+    // Effective real m/s with the live modifiers: effort, fatigue, has-ball,
+    // pressure. This is the heart of the model — every speed derives from it.
+    _effectiveMps(player, { effort = 'run', hasBall = false, pressured = false } = {}) {
+        const S = MatchFlow.SPEED;
+        let mps = MatchFlow.topSprintMps(player?.pace ?? 70);
+        mps *= (S.effort[effort] ?? S.effort.run);          // jog / run / sprint
+        mps *= MatchFlow.fatigueSpeedMult(player);          // condition / fatigue
+        if (hasBall) {                                       // dribbling penalty
+            const drib = Math.max(0, Math.min(100, player?.dribbling ?? 60));
+            mps *= S.ball.penalty + S.ball.eliteRecover * (drib / 100);
+        }
+        if (pressured) mps *= S.pressure;                   // contested
+        return mps;
+    }
+
+    // real m/s → screen pitch-units per millisecond (VISIBILITY-amplified so
+    // motion is watchable; same mapping the ball model uses).
+    _unitsPerMs(mps) {
+        return (mps * MatchFlow.PACE_VISIBILITY) / MatchFlow.M_PER_UNIT / 1000;
+    }
+
+    // Animation duration (base ms, pre _speedMult) for `player` to cover
+    // `distUnits` at the given effort/state. Used by player movement AND the
+    // walker's loose-ball runs, so both share one speed model.
+    _runMsFor(player, distUnits, opts = {}) {
+        const upms = this._unitsPerMs(this._effectiveMps(player, opts));
+        return distUnits / Math.max(1e-4, upms);
+    }
+
+    // Back-compat: screen units/ms for a pace at default 'run' effort.
     _paceSpeed(pace) {
-        const realMps  = MatchFlow.realMpsForPace(pace);
-        const screenMs = realMps * MatchFlow.PACE_VISIBILITY;     // screen m/s
-        return screenMs / MatchFlow.M_PER_UNIT / 1000;            // units/ms
+        return this._unitsPerMs(MatchFlow.topSprintMps(pace) * MatchFlow.SPEED.effort.run);
     }
 
     // ─── Ball speed model ──────────────────────────────────────────────
@@ -605,8 +650,21 @@ class MatchFlow {
     //
     // (Real-world pass speeds vary 12-22 m/s, shots 22-32 m/s. We use
     // slightly conservative values so the ball motion stays observable.)
-    static BALL_AVG_MPS  = 13;     // pass / cross / through ball
-    static BALL_SHOT_MPS = 18;     // shot / drive / hard ball
+    // Ball speeds, anchored to the player-speed reference (the fastest player
+    // sprints at topSprintMps = 10.5 m/s; an average player ≈ 7.8). Units ≈
+    // metres (M_PER_UNIT = 1.05). Real-life ball-to-player speed ratios:
+    //   firm pass    16–20 m/s ≈ 1.5–1.9× the fastest sprinter
+    //   long ball    20–25     ≈ 2.0–2.4×
+    //   cross        18–24     ≈ 1.7–2.3×
+    //   hard shot    28–36     ≈ 2.7–3.4×  (record strikes ~38)
+    //   header       10–15     ≈ 1.0–1.4×
+    // So a pass moves ~2× a runner, a shot ~3×. Standards below sit mid-range;
+    // shot speed then scales with the shooter's power/pressure/fatigue
+    // (see _shotPipeline). Cross derives as SHOT × 0.7.
+    static BALL_AVG_MPS    = 18;   // firm ground pass  (1.7× — ~65 km/h)
+    static BALL_LONG_MPS   = 22;   // driven long ball  (2.1×)
+    static BALL_SHOT_MPS   = 30;   // baseline shot     (2.85× — ~108 km/h)
+    static BALL_HEADER_MPS = 15;   // header off the head (1.4× — much softer than a boot)
 
     // Screen-ms duration for the ball to travel `distInUnits` at `mps`
     // real-life metres-per-second. Same VISIBILITY scaling as _paceSpeed.
@@ -678,7 +736,7 @@ class MatchFlow {
     // if the new target is within 3 units of the in-flight target, the
     // existing animation is left alone. That stops V4's per-tick small
     // adjustments from restarting the run every 1.3 s.
-    _moveAtPaceV4(id, toX, toY) {
+    _moveAtPaceV4(id, toX, toY, effort = 'run') {
         const v = this._vis(id);
         if (!v) return;
         const tx = this._clamp(toX);
@@ -695,8 +753,10 @@ class MatchFlow {
             if (drift < 3) return;
         }
 
-        const pace = this._playerInfo?.[id]?.pace ?? 70;
-        const baseMs = dist / this._paceSpeed(pace);
+        // Unified speed model — effort (jog/run/sprint) from the caller's
+        // intent, plus auto has-ball + fatigue inside _effectiveMps.
+        const info = this._playerInfo?.[id];
+        const baseMs = this._runMsFor(info, dist, { effort, hasBall: id === this._ballOwner });
         const ms = Math.max(250, baseMs);
 
         this._activeTarget[id] = { x: tx, y: ty, eta: now + this._ms(ms) };
@@ -704,29 +764,85 @@ class MatchFlow {
     }
 
     _loadEngineVersion() {
-        try {
-            const v = window?.localStorage?.getItem('fsim_engine');
-            if (v === 'V1' || v === 'V2' || v === 'V3' || v === 'V4') return v;
-            return 'V4';      // new default — phase-aware "real life" engine
-        } catch (e) { return 'V4'; }
+        // The match runs on the V1 drift engine. The debug engine badge
+        // can still switch V1/V2/V3 live within a match for A/B testing.
+        return 'V1';
     }
 
-    // Switch the movement engine live. Reschedules the drift cadence so the
-    // change kicks in immediately, and persists the choice. Four versions:
+    // Switch the LEGACY drift engine live (only relevant when no V5 walker
+    // is mounted — the walker drives off-ball movement itself via the agent
+    // step, see _agentOffBallStep). Reschedules the drift cadence and
+    // persists the choice. Versions:
     //   V1 — legacy 4-of-10 random drift around home positions
     //   V2 — full-team CM 03/04 drift with ball-pull + tactic amplitude
     //   V3 — V2 + vision cones, dribble swerve, GK rush, ball juggle
-    //   V4 — phase-aware "real football" engine. Targets are computed each
-    //        tick from team possession state + ball position + role, not
-    //        from a fixed home spot. Back line, midfield, and forward
-    //        lines move TOGETHER, stretching in attack and compacting in
-    //        defence. Cones + rich event animations inherited from V3.
     setEngineVersion(v) {
-        const next = (v === 'V1' || v === 'V2' || v === 'V3' || v === 'V4') ? v : 'V4';
+        const next = (v === 'V1' || v === 'V2' || v === 'V3') ? v : 'V3';
         if (next === this.engineVersion) return;
         this.engineVersion = next;
         try { window?.localStorage?.setItem('fsim_engine', next); } catch (e) {}
         if (this._idle) this._rescheduleIntervals();
+    }
+
+    // Suspend MatchFlow's autonomous movers (legacy drift + GK homing).
+    // Called by the V5 walker when it mounts: the walker is the single
+    // engine and moves every player itself via the unified per-player tick,
+    // so these standalone intervals must stand down.
+    _suspendAutoMovers() {
+        clearInterval(this._idle);    this._idle    = null;
+        clearInterval(this._gkTimer); this._gkTimer = null;
+    }
+
+    // ── Per-tick world snapshot (fairness) ─────────────────────────────
+    // The walker freezes the world once per tick so every player decides
+    // against the SAME positions — a player evaluated later in the sweep
+    // can't react to teammates/opponents that already moved this tick.
+    // Decision code reads _posAt(id) / _tickBall; movement (_moveAtPaceV4)
+    // still animates from each dot's LIVE position, which is correct.
+    _beginTickSnapshot() {
+        const snap = {};
+        for (const idStr of Object.keys(this.pitch?.playerVisuals || {})) {
+            const id = +idStr;
+            const v = this._vis(id);
+            if (v) snap[id] = { pitchX: v.pitchX, pitchY: v.pitchY };
+        }
+        this._tickPos  = snap;
+        this._tickBall = this._ballPos();
+    }
+    _endTickSnapshot() { this._tickPos = null; this._tickBall = null; }
+
+    // Mark a player out of action (recovering / off-balance) for `ms` of
+    // wall-clock (engine-speed scaled). Called from the walker's
+    // markRecoveryGrace at every dispossession. The off-ball sweep skips
+    // stunned players so a beaten player can't instantly re-engage.
+    _stunPlayer(id, ms) {
+        if (id == null) return;
+        const dur = this._ms(ms ?? MatchFlow.AGENT_TUNING.stunMs);
+        (this._agentStun || (this._agentStun = {}))[id] = performance.now() + dur;
+    }
+    _isStunned(id) {
+        const t = this._agentStun && this._agentStun[id];
+        return t != null && t > performance.now();
+    }
+
+    // Immediate off-ball re-evaluation, OUTSIDE the regular tick. Called the
+    // instant an event changes the game state (esp. a turnover) so every
+    // off-ball player updates NOW — e.g. a striker mid-run cancels it the
+    // moment his team loses the ball, rather than completing the stale run
+    // until the next beat. Self-contained snapshot so it's safe to call
+    // mid-event; falls through harmlessly if a tick snapshot is already open.
+    _agentReactNow() {
+        const had = this._tickPos;
+        if (!had) this._beginTickSnapshot();
+        this._forceReroll = true;   // an event changed the state → re-roll intents now
+        try { this._agentOffBallStep(); } catch (e) {}
+        if (!had) this._endTickSnapshot();
+    }
+
+    // Frozen position during a tick snapshot, else the live render position.
+    _posAt(id) {
+        const s = this._tickPos && this._tickPos[id];
+        return s || this._vis(id);
     }
 
     // Store the formation base positions.
@@ -739,7 +855,7 @@ class MatchFlow {
 
     // Map from id → player object (with .position and .instructions).
     // The simulator calls this after init() and re-calls it on substitutions.
-    setPlayerInfo(map) { this._playerInfo = map || {}; }
+    setPlayerInfo(map) { this._playerInfo = map || {}; this._buildAgentDNA(); }
     _instruction(id, key) { return this._playerInfo?.[id]?.instructions?.[key]; }
 
     // Set the animation speed multiplier. Mirrors the simulator's matchSpeed
@@ -760,7 +876,6 @@ class MatchFlow {
         // V2 & V3 share the same drift cadence (1300 ms); V1 keeps its 1900.
         const driftMs = (this.engineVersion === 'V1') ? 1900 : 700;
         clearInterval(this._idle);   this._idle   = setInterval(() => this._driftTick(),  this._ms(driftMs));
-        clearInterval(this._winger); this._winger = setInterval(() => this._wingerTick(), this._ms( 950));
         clearInterval(this._gkTimer);this._gkTimer= setInterval(() => this._gkTick(),     this._ms( 850));
     }
 
@@ -768,26 +883,300 @@ class MatchFlow {
         this._push      = { player: 0, cpu: 0 };
         this._ballOwner = null;
         this._coneHost  = null;   // SVG was rebuilt by createPitchSVG; re-attach lazily
+        this._speedHost = null;   // speed-label overlay re-attaches lazily too
+        this._speedTexts = {};
         this._activeTarget = {};  // fresh match — drop any stale drift targets
+        this._gkBallSmooth = null; // fresh match — reset keeper ball-tracking EMA
+        this._receivingId  = null; // fresh match — no pending reception
+        this._ballAimOverride = null; // fresh match — no pending ball-to-spot
+        this._supportPulse = {};   // fresh match — clear transient support pulses
+        this._gkIntent = {};       // fresh match — clear keeper depth postures
+        this._agentLast = {};     // fresh match — drop stale agent intents
+        this._agentIntent = {};   // fresh match — drop committed intents
+        this._agentStun = {};     // fresh match — drop stale stun timers
+        this._agentLastOwnerTeam = null;
+        this._agentTurnoverMs = 0;
         // Cadence depends on engine version (see _rescheduleIntervals).
         // V2 & V3 share the same drift cadence (1300 ms); V1 keeps its 1900.
         const driftMs = (this.engineVersion === 'V1') ? 1900 : 700;
         this._idle    = setInterval(() => this._driftTick(),  this._ms(driftMs));
-        this._winger  = setInterval(() => this._wingerTick(), this._ms( 950));
         this._gkTimer = setInterval(() => this._gkTick(),     this._ms( 850));
-        // Match opens with a kick-off — players go to their halves, then start moving.
-        setTimeout(() => this._doKickoff('player'), this._ms(150));
+        // Initial kickoff is V5 walker's job — walker.run() calls
+        // walker.kickoff() at match start. Scheduling _doKickoff here
+        // would duplicate it ~150 ms in and re-position the ball.
+        // Start the ball frame loop — reads walker.ball every frame
+        // and paints. Walker is the single mutator. See _ballFrameTick.
+        this._startBallFrameLoop();
+    }
+
+    // ─── Ball frame loop (Phase 1: state-driven ball) ──────────────
+    // Reads walker.ball every animation frame and updates the SVG ball
+    // element. Walker mutates walker.ball; the renderer never does.
+    // Cancels itself when matchFlow.stop() is called.
+    _startBallFrameLoop() {
+        if (this._ballFrameRaf) cancelAnimationFrame(this._ballFrameRaf);
+        const tick = () => {
+            this._playerFrameTick();
+            this._ballFrameTick();
+            this._ballFrameRaf = requestAnimationFrame(tick);
+        };
+        this._ballFrameRaf = requestAnimationFrame(tick);
+    }
+
+    _stopBallFrameLoop() {
+        if (this._ballFrameRaf) {
+            cancelAnimationFrame(this._ballFrameRaf);
+            this._ballFrameRaf = null;
+        }
+    }
+
+    // Per-frame: paint every player at the interpolated position from
+    // walker.players. Walker mutates state; renderer is read-only.
+    _playerFrameTick() {
+        const walker = this._walker;
+        if (!walker?.players) return;
+        const now = performance.now();
+        const debug = this._debugOn();
+        for (const idStr in walker.players) {
+            const p = walker.players[idStr];
+            if (!p) continue;
+            let x = p.x, y = p.y;
+            if (p.to && p.from) {
+                const dur = Math.max(1, p.to.t - p.from.t);
+                const t = Math.min(1, Math.max(0, (now - p.from.t) / dur));
+                // Linear interpolation — constant speed (matches
+                // AnimationEngine.animateMove characteristic).
+                x = p.from.x + (p.to.x - p.from.x) * t;
+                y = p.from.y + (p.to.y - p.from.y) * t;
+                p.x = x; p.y = y;
+                if (t >= 1) { p.from = null; p.to = null; p.state = 'idle'; }
+            }
+            this.pitch.updatePlayerPosition(+idStr, x, y);
+            if (debug) this._updateSpeedLabel(+idStr, x, y, p, now);
+        }
+        if (this._speedHost) this._speedHost.style.display = debug ? '' : 'none';
+    }
+
+    _debugOn() {
+        try { return window?.localStorage?.getItem('fsim_debug') === '1'; } catch (e) { return false; }
+    }
+
+    // DEBUG: paint each player's real-time speed (m/s) above his dot. Speed
+    // is read from the active tween and de-scaled back through _speedMult and
+    // VISIBILITY to the MODELLED real-world m/s (so a sprint reads ~9, a jog
+    // ~3.5) — a live check on the speed model. Labels are reused per id.
+    _updateSpeedLabel(id, x, y, p, now) {
+        const svg = this.pitch?.svg;
+        if (!svg) return;
+        if (!this._speedHost) {
+            const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+            g.setAttribute('class', 'speed-labels');
+            g.style.pointerEvents = 'none';
+            svg.appendChild(g);                 // on top of player visuals
+            this._speedHost = g;
+            this._speedTexts = {};
+        }
+        let txt = this._speedTexts[id];
+        if (!txt) {
+            txt = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+            txt.setAttribute('text-anchor', 'middle');
+            txt.setAttribute('font-size', '11');
+            txt.setAttribute('font-family', 'monospace');
+            txt.setAttribute('font-weight', 'bold');
+            txt.setAttribute('fill', id < 100 ? '#bfdbfe' : '#fecaca');
+            txt.setAttribute('stroke', '#0b1020');
+            txt.setAttribute('stroke-width', '2.5');
+            txt.setAttribute('paint-order', 'stroke');   // outline behind the fill
+            txt.style.pointerEvents = 'none';
+            this._speedHost.appendChild(txt);
+            this._speedTexts[id] = txt;
+        }
+        let mps = 0;
+        if (p.to && p.from && now < p.to.t) {
+            const distU = Math.hypot(p.to.x - p.from.x, p.to.y - p.from.y);
+            const durMs = Math.max(1, p.to.t - p.from.t);
+            mps = (distU / durMs * 1000) * (this._speedMult || 1)
+                * MatchFlow.M_PER_UNIT / MatchFlow.PACE_VISIBILITY;
+        }
+        const px = this.pitch.getPixelCoords(x, y);
+        txt.setAttribute('x', px.x.toFixed(1));
+        txt.setAttribute('y', (px.y - 13).toFixed(1));
+        // "<intent code> <speed>" — e.g. "RUN 9.3" — so the off-ball decision
+        // and its resulting speed are both visible over the head.
+        const it = this._agentIntent && this._agentIntent[id];
+        const code = it ? (MatchFlow.INTENT_CODE[it.action] || '') : '';
+        txt.textContent = (code ? code + ' ' : '') + mps.toFixed(1);
+    }
+
+    // Per-frame: compute ball pos from walker.ball state, paint SVG.
+    _ballFrameTick() {
+        const walker = this._walker || (window.sim && window.sim.walker);
+        if (!walker || !walker.ball) return;
+        const b = walker.ball;
+        const ballEl = this.pitch?.ballElement;
+        if (!ballEl) return;
+
+        // Compute pitch-space (x, y) and pixel lift this frame.
+        let pitchX = b.x, pitchY = b.y, lift = 0;
+
+        if (b.physics) {
+            // Integrate the 3D ball physics sim. Walker hands this off
+            // via startBallPhysics / shootPhysical; renderer drives the
+            // step. State: vx, vy, vz, z, friction, gravity, bounce.
+            const ph = b.physics;
+            const now = performance.now();
+            if (ph.lastT == null) ph.lastT = now;
+            const dtRaw = Math.min(0.05, (now - ph.lastT) / 1000);
+            const dt = dtRaw / (this._speedMult || 1);
+            ph.lastT = now;
+            ph.elapsed = (ph.elapsed || 0) + dtRaw * 1000;
+
+            // Initialise z fields if walker didn't set them (back-compat).
+            if (ph.z == null) ph.z = 0;
+            if (ph.vz == null) ph.vz = 0;
+
+            const speed = Math.hypot(ph.vx, ph.vy);
+            const settled = speed < ph.minSpeed
+                          && ph.z < 0.5
+                          && Math.abs(ph.vz) < 0.5;
+            if (settled || ph.elapsed > ph.maxMs) {
+                b.physics = null;
+            } else {
+                // Vertical: gravity decelerates vz; integrate z.
+                // Units: vz/vx/vy are pitch-units PER SECOND; dt is in
+                // seconds → displacement = velocity × dt (no scaling).
+                ph.vz -= ph.gravity * dt;
+                let nz = ph.z + ph.vz * dt;
+                if (nz <= 0 && ph.vz < 0) {
+                    // Ground bounce
+                    nz = 0;
+                    ph.vz = -ph.vz * (ph.bounceZ || 0.35);
+                    if (Math.abs(ph.vz) < 1.5) ph.vz = 0;
+                    // Horizontal also loses some energy on impact.
+                    ph.vx *= 0.78;
+                    ph.vy *= 0.78;
+                }
+                ph.z = nz;
+
+                // Curl: lateral acceleration perpendicular to velocity
+                // (Magnus-like spin used for in-/out-swinging crosses).
+                if (ph.curl && Math.abs(ph.curl) > 0.01) {
+                    const sp = Math.hypot(ph.vx, ph.vy);
+                    if (sp > 0.1) {
+                        // Perpendicular to velocity direction (90° CCW).
+                        const perpX = -ph.vy / sp;
+                        const perpY =  ph.vx / sp;
+                        ph.vx += perpX * ph.curl * dt;
+                        ph.vy += perpY * ph.curl * dt;
+                    }
+                }
+                // Horizontal: friction decelerates vx, vy.
+                const newSpeed = Math.max(0, speed - ph.friction * dt);
+                const scale = newSpeed / (speed || 1);
+                ph.vx *= scale; ph.vy *= scale;
+                let nx = b.x + ph.vx * dt;
+                let ny = b.y + ph.vy * dt;
+
+                // Goal-mouth absorber — ball "enters" goal, freeze sim.
+                let absorbed = false;
+                if (ph.goalMouth) {
+                    const gm = ph.goalMouth;
+                    if ((gm.side === 'left' && nx < 2) || (gm.side === 'right' && nx > 98)) {
+                        // Goal only counts if the ball is BELOW the bar
+                        // (z within crossbar height ~5 units).
+                        if (ny >= gm.yMin && ny <= gm.yMax && ph.z < 6) {
+                            b.physics = null;
+                            absorbed = true;
+                        }
+                    }
+                }
+
+                if (!absorbed) {
+                    // For shots that go wide / over the bar, the ball
+                    // exits the pitch and shouldn't bounce back off
+                    // an invisible wall. `stopAtPitchExit` lets walker
+                    // request "settle when past the byline".
+                    if (ph.stopAtPitchExit) {
+                        if (nx < -2 || nx > 102 || ny < -2 || ny > 102) {
+                            // Continue a bit but stop physics — ball
+                            // is "out of play".
+                            b.physics = null;
+                        }
+                    } else {
+                        // Wall-bounces (used by parry / spill physics).
+                        if (nx < 1)  { nx = 1;  ph.vx = -ph.vx * ph.bounce; }
+                        if (nx > 99) { nx = 99; ph.vx = -ph.vx * ph.bounce; }
+                        if (ny < 1)  { ny = 1;  ph.vy = -ph.vy * ph.bounce; }
+                        if (ny > 99) { ny = 99; ph.vy = -ph.vy * ph.bounce; }
+                    }
+                }
+
+                pitchX = nx; pitchY = ny;
+                b.x = nx; b.y = ny;
+                // Convert ph.z (pitch-units) to pixel lift. Use the
+                // same scale the existing arc renderer uses (~3.4 px
+                // per pitch-unit at typical pitch size).
+                lift = ph.z * 3.4;
+            }
+        }
+
+        if (!b.physics && b.ownerId != null) {
+            // Glued to a player — read their current pitch pos.
+            const v = this._vis(b.ownerId);
+            if (v) { pitchX = v.pitchX; pitchY = v.pitchY; }
+            b.x = pitchX; b.y = pitchY;
+        } else if (!b.physics && b.to && b.from) {
+            const now = performance.now();
+            const dur = Math.max(1, b.to.t - b.from.t);
+            const t = Math.min(1, Math.max(0, (now - b.from.t) / dur));
+            const arced = b.arc || (b.arcHeight || 0) > 0;
+            // Horizontal motion. A LOFTED ball travels at ~constant velocity
+            // through the air (no friction until it lands), so it must be
+            // LINEAR — otherwise an ease-out makes it float to a stop in mid-air
+            // and the parabola's apex drifts past the midpoint (the old, bad
+            // look). A GROUND ball keeps the cubic ease-out: a struck pass that
+            // decelerates with friction as it rolls.
+            const hx = arced ? t : (1 - Math.pow(1 - t, 3));
+            pitchX = b.from.x + (b.to.x - b.from.x) * hx;
+            pitchY = b.from.y + (b.to.y - b.from.y) * hx;
+            // Parabolic arc (pixel space). Height scales with distance so a
+            // long ball is genuinely lofted; arcHeight multiplies it (0.35 =
+            // driven low, 1.0 = std, 1.6 = high lob / goal kick). With linear
+            // horizontal motion the sine arc is symmetric about the midpoint —
+            // a clean parabola, peaking exactly halfway.
+            if (arced) {
+                const px0 = this.pitch.getPixelCoords(b.from.x, b.from.y);
+                const px1 = this.pitch.getPixelCoords(b.to.x,   b.to.y);
+                const dist = Math.hypot(px1.x - px0.x, px1.y - px0.y);
+                const baseArcH = Math.min(110, dist * 0.30);
+                const arcH = baseArcH * (b.arcHeight || 1);
+                // Skew the apex slightly past the midpoint (t^1.15) so the ball
+                // CARRIES then DROPS more steeply into the target — a driven,
+                // dipping flight rather than a perfectly symmetric balloon.
+                lift = arcH * Math.sin(Math.PI * Math.pow(t, 1.15));
+            }
+            b.x = pitchX; b.y = pitchY;
+            if (t >= 1) { b.from = null; b.to = null; b.arc = false; b.arcHeight = 0; }
+        }
+
+        // Expose the ball's height (pitch-units) on the state so game logic —
+        // e.g. the Phase-A flight collision monitor — knows when it's low
+        // enough to be played vs sailing overhead. (lift is px; ÷3.4 ≈ units.)
+        b.z = lift / 3.4;
+
+        // Paint
+        const px = this.pitch.getPixelCoords(pitchX, pitchY);
+        ballEl.setAttribute('cx', px.x);
+        ballEl.setAttribute('cy', px.y - lift);
+        this.pitch?.setBallLift?.(lift, px.x, px.y);
     }
 
     stop() {
         clearInterval(this._idle);
-        clearInterval(this._winger);
         clearInterval(this._gkTimer);
         this._idle = this._gkTimer = null;
+        this._stopBallFrameLoop();
         if (this._ballCancel) this._ballCancel();
-        ['player', 'cpu'].forEach(t => {
-            if (this._fwdRunTimer[t]) { clearTimeout(this._fwdRunTimer[t]); this._fwdRunTimer[t] = null; }
-        });
     }
 
     // Dispatches an event to its `_ev*` handler. Each handler now
@@ -804,6 +1193,8 @@ class MatchFlow {
             miss:        () => this._evMiss(data),
             bar:         () => this._evBar(data),
             save:        () => this._evSave(data),
+            shot:        () => this._evShot(data),
+            goalkick:    () => this._evGoalKick(data),
             pass:        () => this._evPass(data),
             tackle:      () => this._evTackle(data),
             corner:      () => this._evCorner(data),
@@ -818,11 +1209,22 @@ class MatchFlow {
             carry:       () => this._evCarry(data),
         }[type];
         if (!handler) return Promise.resolve();
+        // Declare this event's moves as the 'event' writer source — mirrors the
+        // walker's _animate so set-pieces dispatched here (corner / throw-in /
+        // penalty / goal kick) are part of the single-writer model, not rogue
+        // puppets. Depth counter survives overlapping events + the agent beat.
+        const w = this._walker;
+        if (w) w._eventWriteDepth = (w._eventWriteDepth || 0) + 1;
+        const release = () => { if (w && w._eventWriteDepth > 0) w._eventWriteDepth--; };
         const result = handler();
-        if (result && typeof result.then === 'function') return result;
+        if (result && typeof result.then === 'function') {
+            return Promise.resolve(result).finally(release);
+        }
         if (typeof result === 'number' && result > 0) {
+            setTimeout(release, result + 60);
             return new Promise(r => setTimeout(r, result));
         }
+        release();
         return Promise.resolve();
     }
 
@@ -867,9 +1269,18 @@ class MatchFlow {
     // is PLACED by the referee — it doesn't fly to the restart point.
     // Cancels any in-flight ball animation so the snap is clean.
     _placeBall(pitchX, pitchY) {
+        // Phase 1: route through walker.ball state. The frame loop
+        // paints next tick. The old per-call SVG mutation is gone.
+        const walker = this._walker || (window.sim && window.sim.walker);
+        if (walker?.placeBall) {
+            walker.placeBall(pitchX, pitchY);
+            return;
+        }
+        // Fallback when walker isn't mounted (test harness / NonLive).
         if (this._ballCancel) this._ballCancel();
         const ball = this.pitch.ballElement;
         if (!ball) return;
+        this.pitch?.setBallLift?.(0);
         const px = this.pitch.getPixelCoords(pitchX, pitchY);
         ball.setAttribute('cx', px.x);
         ball.setAttribute('cy', px.y);
@@ -882,36 +1293,151 @@ class MatchFlow {
     //   "drifting out of the passer's foot" rather than a kick.
     //   Vertical arc on top is a half-sine wave (peak at t=0.5), which
     //   already reads correctly because gravity is symmetric.
-    _animBall(toPX, toPY, ms = 300, arc = false) {
+    // Real-time 2D ball physics. Used for parry deflections where the
+    // ball retains velocity, decelerates from friction, and can bounce
+    // off the pitch walls or pass through the goal mouth.
+    //   start: { x, y } in pitch coords
+    //   vel:   { x, y } in pitch units per second
+    //   opts:  { friction, maxMs, goalMouth?: { side, yMin, yMax }, bounce? }
+    // Returns a Promise resolving when ball stops or exits.
+    _animBallPhysics(start, vel, opts = {}) {
+        const ball = this.pitch.ballElement;
+        if (!ball) return Promise.resolve();
+        if (this._ballCancel) this._ballCancel();
+        this.pitch?.setBallLift?.(0); // ground physics — clear any lift
+        const friction = opts.friction ?? 22;         // u/s² (grass-like)
+        const maxMs    = opts.maxMs    ?? 4000;
+        const minSpeed = opts.minSpeed ?? 0.4;        // u/s — call it stopped
+        const bounce   = opts.bounce   ?? 0.5;        // energy retained per wall bounce
+        const goalMouth = opts.goalMouth || null;
+
+        let x = start.x, y = start.y;
+        let vx = vel.x,  vy = vel.y;
+        let elapsed = 0;
+        let dead = false;
+        let raf  = null;
+        let lastTs = null;
+
+        return new Promise((resolve) => {
+            this._ballCancel = () => {
+                dead = true;
+                if (raf) cancelAnimationFrame(raf);
+                resolve({ stopped: true, x, y });
+            };
+
+            const tick = (ts) => {
+                if (dead) return;
+                if (lastTs == null) lastTs = ts;
+                // dt scaled by speed multiplier so physics time
+                // matches the rest of the engine's pacing.
+                const dtRaw = Math.min(0.05, (ts - lastTs) / 1000);
+                const dt = dtRaw / (this._speedMult || 1);
+                lastTs = ts;
+                elapsed += dtRaw * 1000;
+
+                const speed = Math.hypot(vx, vy);
+                if (speed < minSpeed) {
+                    resolve({ stopped: true, x, y });
+                    return;
+                }
+
+                // Friction — decel along velocity direction.
+                const newSpeed = Math.max(0, speed - friction * dt);
+                const scale = newSpeed / speed;
+                vx *= scale; vy *= scale;
+
+                // Step.
+                let nx = x + vx * dt * 60;            // ×60 → game-units feel
+                let ny = y + vy * dt * 60;
+
+                // Goal-mouth absorber — ball enters the goal, animation ends.
+                if (goalMouth) {
+                    const inMouthY = ny >= goalMouth.yMin && ny <= goalMouth.yMax;
+                    if (goalMouth.side === 'home' && nx <= 0 && inMouthY) {
+                        x = nx; y = ny;
+                        const px = this.pitch.getPixelCoords(x, y);
+                        ball.setAttribute('cx', px.x);
+                        ball.setAttribute('cy', px.y);
+                        resolve({ goal: true, x, y });
+                        return;
+                    }
+                    if (goalMouth.side === 'away' && nx >= 100 && inMouthY) {
+                        x = nx; y = ny;
+                        const px = this.pitch.getPixelCoords(x, y);
+                        ball.setAttribute('cx', px.x);
+                        ball.setAttribute('cy', px.y);
+                        resolve({ goal: true, x, y });
+                        return;
+                    }
+                }
+
+                // Pitch boundary walls — concrete reflection with
+                // energy loss. Honors goalMouth opening if present.
+                if (nx < 0) {
+                    if (goalMouth?.side === 'home' && ny >= goalMouth.yMin && ny <= goalMouth.yMax) {
+                        // Through the mouth — keep going (will resolve next tick).
+                    } else {
+                        vx = -vx * bounce; nx = 0.01;
+                    }
+                } else if (nx > 100) {
+                    if (goalMouth?.side === 'away' && ny >= goalMouth.yMin && ny <= goalMouth.yMax) {
+                        // Through the mouth.
+                    } else {
+                        vx = -vx * bounce; nx = 99.99;
+                    }
+                }
+                if (ny < 0)        { vy = -vy * bounce; ny = 0.01; }
+                else if (ny > 100) { vy = -vy * bounce; ny = 99.99; }
+
+                x = nx; y = ny;
+                const px = this.pitch.getPixelCoords(x, y);
+                ball.setAttribute('cx', px.x);
+                ball.setAttribute('cy', px.y);
+
+                if (elapsed > maxMs) {
+                    resolve({ stopped: true, x, y });
+                    return;
+                }
+                raf = requestAnimationFrame(tick);
+            };
+            raf = requestAnimationFrame(tick);
+        });
+    }
+
+    _animBall(toPX, toPY, ms = 300, arc = false, arcHeight = null) {
+        // Phase 1: route through walker.ball. Frame loop reads + paints.
+        // arcHeight (optional) overrides the default 1.0× arc. 0.3 = driven
+        // low, 1.6 = high lob.
+        ms = this._ms(ms);
+        const walker = this._walker || (window.sim && window.sim.walker);
+        if (walker?.moveBall) {
+            const opts = { arc };
+            if (arcHeight != null) opts.arcHeight = arcHeight;
+            walker.moveBall(toPX, toPY, ms, opts);
+            return;
+        }
+        // Fallback (no walker): keep the legacy per-call rAF tween.
         if (this._ballCancel) this._ballCancel();
         const ball = this.pitch.ballElement;
         if (!ball) return;
-
-        // Scale animation duration by the global speed multiplier so ball
-        // travel stays in lockstep with the event-tick cadence.
-        ms = this._ms(ms);
-
         const fromX = parseFloat(ball.getAttribute('cx'));
         const fromY = parseFloat(ball.getAttribute('cy'));
         const to    = this.pitch.getPixelCoords(toPX, toPY);
         const dist  = Math.hypot(to.x - fromX, to.y - fromY);
         const arcH  = arc ? Math.min(62, dist * 0.22) : 0;
-
         let dead = false, raf = null;
-        this._ballCancel = () => {
-            dead = true;
-            if (raf) cancelAnimationFrame(raf);
-            this._ballCancel = null;
-        };
-
+        this._ballCancel = () => { dead = true; if (raf) cancelAnimationFrame(raf); this._ballCancel = null; };
         const t0 = performance.now();
         const tick = now => {
             if (dead) return;
             const t    = Math.min((now - t0) / ms, 1);
-            // Cubic ease-out — fast off the foot, decelerating into the target.
             const ease = 1 - Math.pow(1 - t, 3);
-            ball.setAttribute('cx', fromX + (to.x - fromX) * ease);
-            ball.setAttribute('cy', (fromY + (to.y - fromY) * ease) - arcH * Math.sin(Math.PI * t));
+            const cx       = fromX + (to.x - fromX) * ease;
+            const groundCy = fromY + (to.y - fromY) * ease;
+            const lift     = arcH * Math.sin(Math.PI * t);
+            ball.setAttribute('cx', cx);
+            ball.setAttribute('cy', groundCy - lift);
+            this.pitch?.setBallLift?.(lift, cx, groundCy);
             if (t < 1) raf = requestAnimationFrame(tick);
             else        this._ballCancel = null;
         };
@@ -919,15 +1445,39 @@ class MatchFlow {
     }
 
     _ballTo(id, ms = 300, arc = false) {
+        // Phase 1: walker.attachBall + walker.moveBall combo. Frame
+        // loop reads walker.ball.ownerId for live attachment.
         const v = this._vis(id);
         if (!v) return;
         this._ballOwner = id;
+        const walker = this._walker || (window.sim && window.sim.walker);
+        if (walker?.moveBall) {
+            walker.moveBall(v.pitchX, v.pitchY, this._ms(ms), { arc });
+            // After the tween lands, the carrier attaches.
+            const seq = walker.ball.seq;
+            setTimeout(() => {
+                if (walker.ball.seq === seq) walker.attachBall(id);
+            }, this._ms(ms));
+            return;
+        }
         this._animBall(v.pitchX, v.pitchY, ms, arc);
     }
 
     // ─── Helpers ─────────────────────────────────────────────────────────────────
 
-    _vis(id)  { return this.pitch.playerVisuals[id]; }
+    // Raw vis — bypasses walker; reads the renderer's own visual map.
+    // Used as a fallback when walker.players hasn't been seeded yet.
+    _visRaw(id) { return this.pitch.playerVisuals[id]; }
+    // Vis — Phase 2 prefers walker.players. The renderer is no longer
+    // the source of truth for positions, only a paint target.
+    _vis(id)  {
+        const w = this._walker;
+        if (w && w.players[id]) {
+            const p = w.players[id];
+            return { ...this.pitch.playerVisuals[id], pitchX: p.x, pitchY: p.y };
+        }
+        return this.pitch.playerVisuals[id];
+    }
     _clamp(v, lo = 3, hi = 97) { return Math.max(lo, Math.min(hi, v)); }
 
     _ids(team) {
@@ -945,10 +1495,13 @@ class MatchFlow {
     }
 
     _move(id, toX, toY, ms = 500) {
-        const v = this._vis(id);
+        // Phase 2: route through walker.movePlayer. Frame loop paints.
+        const walker = this._walker;
+        if (walker?.movePlayer) {
+            return walker.movePlayer(id, this._clamp(toX), this._clamp(toY), this._ms(ms));
+        }
+        const v = this._visRaw(id);
         if (!v) return;
-        // Scale by speed multiplier so player motion stays in sync with
-        // ball animation + event ticks.
         this.anim.animateMove(id, v.pitchX, v.pitchY, this._clamp(toX), this._clamp(toY), this._ms(ms));
     }
 
@@ -1094,15 +1647,19 @@ class MatchFlow {
     _pushMult(id) {
         const h = this._home.get(id);
         if (!h) return 0;
+        // How much of the team vertical shift each role takes. Defenders now
+        // step up meaningfully (so the back line reaches ~halfway when the
+        // team attacks, and drops onto its own box when defending); forwards
+        // take the most (pin the last line / drop to midfield).
         let base;
         if (id < 100) {
-            if      (h.x < 15) base = 0.04;
-            else if (h.x < 35) base = 0.50;
-            else if (h.x < 60) base = 1.00;
-            else               base = 1.30;
+            if      (h.x < 15) base = 0.35;   // deepest CB / sweeper
+            else if (h.x < 35) base = 0.85;   // centre-backs, full-backs
+            else if (h.x < 60) base = 1.00;   // midfield
+            else               base = 1.30;   // forwards
         } else {
-            if      (h.x > 85) base = 0.04;
-            else if (h.x > 65) base = 0.50;
+            if      (h.x > 85) base = 0.35;
+            else if (h.x > 65) base = 0.85;
             else if (h.x > 40) base = 1.00;
             else               base = 1.30;
         }
@@ -1137,54 +1694,6 @@ class MatchFlow {
             if (line != null) return Math.max(x, line + 2);
         }
         return x;
-    }
-
-    // IDs of forward-row players (home X ≥ 60 for player team, ≤ 40 for CPU).
-    _fwdIds(team) {
-        return this._ids(team).filter(id => {
-            const h = this._home.get(id);
-            return h && (team === 'player' ? h.x >= 60 : h.x <= 40);
-        });
-    }
-
-    // Switch FWDs to 'run' mode: animate them bursting past the defensive line.
-    // Auto-reverts to 'hold' after durationMs and snaps them back onside.
-    _triggerRun(team, durationMs = 1600) {
-        if (this._fwdRunTimer[team]) clearTimeout(this._fwdRunTimer[team]);
-        this._fwdMode[team] = 'run';
-        const line = this.getOffsideLine(team);
-        this._fwdIds(team).forEach(id => {
-            const v = this._vis(id);
-            if (!v) return;
-            const runX = team === 'player'
-                ? this._clamp((line ?? 75) + 2 + Math.random() * 10, 50, 96)
-                : this._clamp((line ?? 25) - 2 - Math.random() * 10,  4, 50);
-            this.anim.animateMove(id, v.pitchX, v.pitchY,
-                runX, this._clamp(v.pitchY + (Math.random() - 0.5) * 14),
-                320 + Math.random() * 180);
-        });
-        this._fwdRunTimer[team] = setTimeout(() => {
-            this._fwdMode[team]     = 'hold';
-            this._fwdRunTimer[team] = null;
-            this._snapFwdsOnside(team);
-        }, durationMs);
-    }
-
-    // Move any FWDs that have strayed offside back to just behind the defensive line.
-    _snapFwdsOnside(team) {
-        const line = this.getOffsideLine(team);
-        this._fwdIds(team).forEach(id => {
-            const v = this._vis(id);
-            if (!v) return;
-            const onX = team === 'player'
-                ? Math.min(v.pitchX, (line ?? 78) - 2)
-                : Math.max(v.pitchX, (line ?? 22) + 2);
-            if (Math.abs(onX - v.pitchX) > 0.8) {
-                this.anim.animateMove(id, v.pitchX, v.pitchY,
-                    this._clamp(onX), this._clamp(v.pitchY + (Math.random() - 0.5) * 4),
-                    380 + Math.random() * 220);
-            }
-        });
     }
 
     _targetPos(id) {
@@ -1227,27 +1736,27 @@ class MatchFlow {
             }
         }
 
-        // In hold mode, FWDs' target position is also bounded by the offside line.
-        if (this._fwdMode[team] === 'hold') x = this._onside(id, x);
+        // FWDs' target position is bounded by the offside line.
+        x = this._onside(id, x);
         return { x: this._clamp(x), y: this._clamp(y) };
     }
 
-    _reshape(team, ms = 650) {
-        this._ids(team).forEach(id => {
-            const t = this._targetPos(id);
-            const v = this._vis(id);
-            if (!t || !v) return;
-            const jY = this._clamp(t.y + (Math.random() - 0.5) * 6);
-            this.anim.animateMove(id, v.pitchX, v.pitchY, t.x, jY, ms + Math.random() * 350);
-        });
-    }
+    // DEPRECATED — was a second writer that snapped players to their pushed
+    // home each event, fighting the agent step. Team shape is now driven purely
+    // by the _push PARAMETER (read by _targetPos + the accordion in
+    // _agentOffBallStep), so reshaping is the agent's job. Kept as an inert
+    // no-op so any stray call can never write positions again.
+    _reshape(_team, _ms = 650) { /* no-op: shape is a parameter, not a write */ }
 
+    // Nudge the team vertical-shift PARAMETER. _push is read by _targetPos and
+    // the accordion in _agentOffBallStep, which move the players themselves —
+    // we no longer _reshape (directly write positions) here. (The continuous
+    // accordion eases _push toward its phase target each tick, so this is just
+    // a small transient bump on an event.)
     _applyPush(team, delta) {
         const opp = team === 'player' ? 'cpu' : 'player';
-        this._push[team] = Math.max(-10, Math.min(15, this._push[team] + delta));
-        this._push[opp]  = Math.max(-10, Math.min(15, this._push[opp]  - delta * 0.45));
-        this._reshape(team, 650);
-        this._reshape(opp,  820);
+        this._push[team] = Math.max(-22, Math.min(26, this._push[team] + delta));
+        this._push[opp]  = Math.max(-22, Math.min(26, this._push[opp]  - delta * 0.45));
     }
 
     // ─── Idle drift ───────────────────────────────────────────────────────────────
@@ -1268,13 +1777,778 @@ class MatchFlow {
         return wide && forward;
     }
 
-    // Dispatch — picks the V1/V2/V3/V4 implementation each tick.
+    // Dispatch — picks the V1/V2/V3 implementation each tick.
     _driftTick() {
-        if (this._kickoffMode) return;
+        // Keep the on-pitch ball-carrier highlight in sync with whoever
+        // currently owns the ball (no-ops when the carrier is unchanged).
+        this.pitch?.setBallCarrier?.(this._ballOwner);
+        // Legacy drift movement stands down when the V5 walker is the engine
+        // (it moves every outfielder itself via _agentOffBallStep).
+        if (this._walker) return;
         if (this.engineVersion === 'V1')      this._driftTickV1();
         else if (this.engineVersion === 'V2') this._driftTickV2();
-        else if (this.engineVersion === 'V3') this._driftTickV3();
-        else                                  this._driftTickV4();
+        else                                  this._driftTickV3();
+    }
+
+    // ════════════════════════════════════════════════════════════════════
+    //  Agent-based off-ball movement — part of the V5 walker.
+    //  The walker (V5) drives this step on its own cadence via
+    //  _agentOffBallStep() while it owns the on-ball / event side. It is NOT
+    //  a standalone drift-engine version: when the walker mounts it suspends
+    //  MatchFlow's autonomous movers (_suspendAutoMovers) and calls this from
+    //  its unified per-player tick instead, so one engine moves all 22
+    //  players — the carrier through events, the others through these intents.
+    //  Each non-carrier outfielder evaluates a menu of movement intents and
+    //  steers toward the best, weighted by his personal movement DNA
+    //  (attributes), team tactics, and the current phase. The GK is left to
+    //  _gkTick; the ball-carrier is left to the walker's event decisions.
+    // ════════════════════════════════════════════════════════════════════
+
+    // Movement effort (jog/run/sprint) per off-ball intent — feeds the speed
+    // model so chases/runs are flat-out while holding shape is a jog.
+    static AGENT_EFFORT = {
+        RUN_IN_BEHIND: 'sprint', RUN_CHANNEL: 'sprint', OVERLAP: 'sprint', CRASH_BOX: 'sprint',
+        PRESS_CARRIER: 'sprint', RECOVER_GOALSIDE: 'sprint', TRACK_RUNNER: 'sprint',
+        SUPPORT_ANGLE: 'run', MARK_MAN: 'run', COVER_SPACE: 'run', DROP_TO_RECEIVE: 'run',
+        STRETCH_WIDE: 'run', PUSH_UP: 'run', SHIFT_ACROSS: 'run', PIN_LINE: 'run', DROP_AND_DELAY: 'run',
+        HOLD_POSITION: 'jog', HOLD_BLOCK: 'jog',
+    };
+
+    // Map each position to a role group for the intent-probability tables.
+    static ROLE_GROUP = {
+        GK: 'GK', CB: 'CB', LB: 'FB', RB: 'FB', LWB: 'WB', RWB: 'WB',
+        CDM: 'CDM', CM: 'CM', CAM: 'CAM', LM: 'WM', RM: 'WM',
+        LW: 'W', RW: 'W', ST: 'ST', CF: 'ST',
+    };
+
+    // Per-role base % distribution over off-ball intents, per phase
+    // (possess / defend). These are the resting tendencies; attributes,
+    // tactics, and instructions tilt them at selection time.
+    static INTENT_BASE = {
+        GK:  { possess: { HOLD_POSITION: 90, SUPPORT_ANGLE: 10 },
+               defend:  { HOLD_BLOCK: 85, COVER_SPACE: 15 } },
+        CB:  { possess: { HOLD_POSITION: 55, SUPPORT_ANGLE: 25, PUSH_UP: 15, PIN_LINE: 5 },
+               defend:  { HOLD_BLOCK: 40, MARK_MAN: 25, COVER_SPACE: 20, DROP_AND_DELAY: 10, PRESS_CARRIER: 5 } },
+        FB:  { possess: { STRETCH_WIDE: 25, SUPPORT_ANGLE: 20, HOLD_POSITION: 20, OVERLAP: 20, PUSH_UP: 15 },
+               defend:  { HOLD_BLOCK: 30, MARK_MAN: 25, SHIFT_ACROSS: 20, COVER_SPACE: 15, PRESS_CARRIER: 10 } },
+        WB:  { possess: { STRETCH_WIDE: 30, OVERLAP: 25, RUN_CHANNEL: 15, SUPPORT_ANGLE: 15, HOLD_POSITION: 15 },
+               defend:  { RECOVER_GOALSIDE: 30, MARK_MAN: 25, SHIFT_ACROSS: 20, HOLD_BLOCK: 15, PRESS_CARRIER: 10 } },
+        CDM: { possess: { HOLD_POSITION: 40, SUPPORT_ANGLE: 30, DROP_TO_RECEIVE: 20, PUSH_UP: 10 },
+               defend:  { COVER_SPACE: 30, PRESS_CARRIER: 25, MARK_MAN: 20, HOLD_BLOCK: 25 } },
+        CM:  { possess: { SUPPORT_ANGLE: 30, HOLD_POSITION: 20, DROP_TO_RECEIVE: 15, RUN_CHANNEL: 15, PUSH_UP: 10, CRASH_BOX: 10 },
+               defend:  { PRESS_CARRIER: 25, MARK_MAN: 25, SHIFT_ACROSS: 20, RECOVER_GOALSIDE: 15, COVER_SPACE: 15 } },
+        CAM: { possess: { RUN_CHANNEL: 25, SUPPORT_ANGLE: 25, DROP_TO_RECEIVE: 20, CRASH_BOX: 15, HOLD_POSITION: 15 },
+               defend:  { PRESS_CARRIER: 35, HOLD_BLOCK: 25, RECOVER_GOALSIDE: 25, MARK_MAN: 15 } },
+        WM:  { possess: { STRETCH_WIDE: 25, SUPPORT_ANGLE: 20, RUN_CHANNEL: 20, HOLD_POSITION: 15, CRASH_BOX: 10, OVERLAP: 10 },
+               defend:  { RECOVER_GOALSIDE: 30, MARK_MAN: 25, SHIFT_ACROSS: 25, PRESS_CARRIER: 20 } },
+        W:   { possess: { STRETCH_WIDE: 30, RUN_IN_BEHIND: 25, RUN_CHANNEL: 20, CRASH_BOX: 15, SUPPORT_ANGLE: 10 },
+               defend:  { RECOVER_GOALSIDE: 35, PRESS_CARRIER: 25, SHIFT_ACROSS: 20, MARK_MAN: 20 } },
+        ST:  { possess: { RUN_IN_BEHIND: 30, CRASH_BOX: 20, PIN_LINE: 20, SUPPORT_ANGLE: 15, RUN_CHANNEL: 15 },
+               defend:  { PRESS_CARRIER: 50, HOLD_BLOCK: 30, COVER_SPACE: 20 } },
+    };
+
+    // Per-intent drivers: attributes that raise its weight + the per-player
+    // instruction key that boosts it.
+    static INTENT_DRIVERS = {
+        HOLD_POSITION:    { attrs: ['positioning'], instr: null },
+        SUPPORT_ANGLE:    { attrs: ['decisions', 'vision'], instr: 'holdUpBall' },
+        DROP_TO_RECEIVE:  { attrs: ['creativity', 'vision'], instr: 'freeRole' },
+        RUN_IN_BEHIND:    { attrs: ['offTheBall', 'pace', 'anticipation'], instr: 'forwardRuns' },
+        RUN_CHANNEL:      { attrs: ['offTheBall', 'acceleration'], instr: 'forwardRuns' },
+        OVERLAP:          { attrs: ['pace', 'stamina', 'workRate'], instr: 'forwardRuns' },
+        STRETCH_WIDE:     { attrs: ['pace'], instr: null },
+        PUSH_UP:          { attrs: ['positioning', 'stamina'], instr: null },
+        CRASH_BOX:        { attrs: ['offTheBall', 'anticipation', 'heading'], instr: 'getInBox' },
+        PIN_LINE:         { attrs: ['strength', 'positioning'], instr: null },
+        HOLD_BLOCK:       { attrs: ['positioning', 'concentration'], instr: null },
+        PRESS_CARRIER:    { attrs: ['workRate', 'aggression', 'determination', 'anticipation'], instr: null },
+        MARK_MAN:         { attrs: ['marking', 'positioning', 'concentration'], instr: null },
+        COVER_SPACE:      { attrs: ['positioning', 'decisions'], instr: null },
+        TRACK_RUNNER:     { attrs: ['anticipation', 'pace', 'concentration'], instr: null },
+        DROP_AND_DELAY:   { attrs: ['positioning', 'composure'], instr: null },
+        SHIFT_ACROSS:     { attrs: ['positioning', 'stamina'], instr: null },
+        RECOVER_GOALSIDE: { attrs: ['pace', 'workRate', 'determination'], instr: null },
+    };
+
+    // Broad category each intent belongs to. The situation picks the category
+    // (near-deterministically); the role/attributes pick the intent within it.
+    static INTENT_CATEGORY = {
+        RUN_IN_BEHIND: 'ATTACK', RUN_CHANNEL: 'ATTACK', OVERLAP: 'ATTACK',
+        CRASH_BOX: 'ATTACK', PIN_LINE: 'ATTACK',
+        SUPPORT_ANGLE: 'SUPPORT', DROP_TO_RECEIVE: 'SUPPORT', HOLD_POSITION: 'SUPPORT',
+        STRETCH_WIDE: 'SUPPORT', PUSH_UP: 'SUPPORT',
+        HOLD_BLOCK: 'DEFEND', PRESS_CARRIER: 'DEFEND', MARK_MAN: 'DEFEND',
+        COVER_SPACE: 'DEFEND', TRACK_RUNNER: 'DEFEND', DROP_AND_DELAY: 'DEFEND',
+        SHIFT_ACROSS: 'DEFEND', RECOVER_GOALSIDE: 'DEFEND',
+    };
+
+    // Short codes for the debug over-head intent labels.
+    static INTENT_CODE = {
+        RUN_IN_BEHIND: 'RUN', RUN_CHANNEL: 'CHN', OVERLAP: 'OVL', CRASH_BOX: 'BOX', PIN_LINE: 'PIN',
+        SUPPORT_ANGLE: 'SUP', DROP_TO_RECEIVE: 'DRP', HOLD_POSITION: 'HLD', STRETCH_WIDE: 'WID', PUSH_UP: 'PSH',
+        HOLD_BLOCK: 'BLK', PRESS_CARRIER: 'PRS', MARK_MAN: 'MRK', COVER_SPACE: 'COV',
+        TRACK_RUNNER: 'TRK', DROP_AND_DELAY: 'DLY', SHIFT_ACROSS: 'SFT', RECOVER_GOALSIDE: 'REC',
+    };
+
+    // Per-role lean toward attacking (−1 deep … +1 advanced) — tilts the
+    // ATTACK-vs-SUPPORT category split on top of the team's attackUrge.
+    static ROLE_ATTACK_LEAN = {
+        GK: -1, CB: -0.65, FB: -0.1, WB: 0.2, CDM: -0.4, CM: 0.0,
+        CAM: 0.25, WM: 0.15, W: 0.4, ST: 0.5,
+    };
+
+    static AGENT_TUNING = {
+        supportDist:    13,   // ideal distance from carrier when offering support
+        runDepth:       11,   // how far past the offside line a RUN_BEHIND aims
+        dropDepth:       8,   // how far a DROP_TO_RECEIVE pulls back
+        pressRange:     18,   // only PRESS if within this of the carrier
+        pressStandoff:   3,   // jockey this far goalside of the carrier (don't overlap)
+        coverDepth:      9,   // how far behind a presser a coverer sits
+        markRange:      16,   // only MARK an opponent within this distance
+        hysteresisBase:  4,   // utility margin a repeat intent gets (× discipline)
+        openSpaceUnit:  22,   // distance to nearest opponent that reads as "open"
+        transitionMs: 1500,   // turnover reaction window
+        scrambleGuard: 1800,  // don't re-arm the transition window faster than this
+                              // (stops a possession scramble looping counterpress)
+        stunMs:        800,   // a just-dispossessed player is "out of action"
+                              // (recovering / off-balance) and makes no off-ball
+                              // decision for this long — wall-clock, _ms-scaled.
+        leashBase: { GK: 6, CB: 7, LB: 12, RB: 12, LWB: 16, RWB: 16,
+                     CDM: 12, CM: 16, CAM: 20, LM: 18, RM: 18,
+                     LW: 22, RW: 22, ST: 20, CF: 20 },
+    };
+
+    // Precompute a per-player movement profile from attributes + role.
+    // Called from setPlayerInfo (match start + every substitution). Each
+    // field is normalised 0..1 so intent scoring is attribute-driven but
+    // bounded. This is "his own way of thinking" as a reusable vector.
+    _buildAgentDNA() {
+        this._agentDNA = {};
+        const info = this._playerInfo || {};
+        const norm = v => Math.max(0, Math.min(1, v / 100));
+        for (const key in info) {
+            const p = info[key];
+            if (!p) continue;
+            const id   = Number(key);
+            const a    = k => Number(p[k]) || 60;          // attribute, default 60
+            const role = p.position || 'CM';
+            const free = p.instructions?.freeRole === 'yes';
+            const leashBase = MatchFlow.AGENT_TUNING.leashBase[role] ?? 14;
+            const wide = ['LW','RW','LM','RM','LWB','RWB','LB','RB'].includes(role);
+            this._agentDNA[id] = {
+                role,
+                discipline:   norm((a('positioning') + (100 - a('creativity'))) / 2),
+                runTendency:  norm((a('offTheBall') + a('pace') + a('anticipation')) / 3),
+                supportAngle: norm((a('decisions') + a('vision')) / 2),
+                gamble:       norm(50 + a('creativity') - a('decisions')),
+                pressDrive:   norm((a('determination') + a('anticipation')) / 2),
+                widthLove:    wide ? 0.9 : 0.2,
+                leash:        leashBase * (free ? 1.6 : 1.0),
+            };
+        }
+    }
+
+    // The ball's ANTICIPATED position for off-ball reasoning. When the ball is
+    // travelling on its own — a pass / long ball in flight to a known receiver,
+    // or a struck/loose ball (shot, clearance) — off-ball players should read
+    // where it's GOING, not where it currently is, so the team shifts toward
+    // the destination and bodies converge to meet it / mark the receiver.
+    // Returns the CURRENT position when the ball is being dribbled/carried
+    // (it travels with the owner — no independent destination) or is idle.
+    _ballAnticipated() {
+        const cur = this._tickBall || this._ballPos();
+        if (!cur) return cur;
+        // Explicit destination set by the walker for a ball played to a SPOT
+        // rather than a single receiver — a cross into the box, a through ball
+        // into space. Highest priority while it's live.
+        if (this._ballAimOverride) {
+            return { x: this._ballAimOverride.x, y: this._ballAimOverride.y };
+        }
+        // Pass / long ball in flight — its destination is the receiver.
+        if (this._receivingId != null) {
+            const rv = this._posAt(this._receivingId) || this._vis(this._receivingId);
+            if (rv) return { x: rv.pitchX, y: rv.pitchY };
+        }
+        // Struck / loose ball — project its current velocity ~0.5 s ahead.
+        const b = this._walker?.ball;
+        if (b?.physics) {
+            return {
+                x: this._clamp(cur.x + (b.physics.vx || 0) * 0.5),
+                y: this._clamp(cur.y + (b.physics.vy || 0) * 0.5),
+            };
+        }
+        return cur;
+    }
+
+    // Lane interception. Given a player at `v` and a ball travelling `from`→
+    // `dest`, returns the point on that lane he should step to IF he can get
+    // there before the ball passes — else null. The foot of the perpendicular
+    // from the player onto the lane is the cut point; he can make it only if
+    // his sideways step is short relative to the ball's run to that point
+    // (the ball moves ~2× a sprinting player, so perp must be < ~0.5× ballRun).
+    _interceptTarget(v, from, dest) {
+        const ax = from.x, ay = from.y;
+        const dx = dest.x - ax, dy = dest.y - ay;
+        const len2 = dx * dx + dy * dy;
+        if (len2 < 9) return null;                 // lane < 3u — not a real flight
+        let t = ((v.pitchX - ax) * dx + (v.pitchY - ay) * dy) / len2;
+        if (t <= 0.04) return null;                // foot behind the ball — too late
+        t = Math.min(1, t);
+        const fx = ax + t * dx, fy = ay + t * dy;  // foot of perpendicular on lane
+        const perp = Math.hypot(v.pitchX - fx, v.pitchY - fy);
+        if (perp > 12) return null;                // too far off the lane to reach
+        const ballRun = Math.hypot(fx - ax, fy - ay);
+        if (perp > ballRun * 0.5) return null;     // ball gets there first
+        return { x: this._clamp(fx), y: this._clamp(fy) };
+    }
+
+    _agentOffBallStep() {
+        // Post-goal return phase owns all movement — don't let ball-relative
+        // off-ball logic fight the jog-back to kickoff positions.
+        // Suspended phases — off-ball players just WAIT, no decision work:
+        //   _restart  → post-goal return-to-position
+        //   _deadball → a set-piece is being set up / taken (free kick, goal
+        //               kick, etc.). The taker is scripted; everyone else holds
+        //               until play resumes, so we skip the whole agent sweep.
+        if (this._walker?._restart || this._walker?._deadball) return;
+        const ball = this._tickBall || this._ballPos();
+        if (!ball) return;
+        // Tag every move this step issues as the legitimate 'agent' writer
+        // (single-writer guard). Cleared at the end of the sweep.
+        if (this._walker) this._walker._moveSource = 'agent';
+        // Where the ball is HEADED (pass destination / struck-ball lead),
+        // used so the team and keeper anticipate rather than chase. Equals the
+        // current position for dribbles / idle balls.
+        const ballAim = this._ballAnticipated() || ball;
+
+        // Smoothed ball position for KEEPER positioning only. The raw ball
+        // jumps around mid-flight (passes, shots) and the step re-runs every
+        // beat + on every event, so a keeper tracking the raw ball darts about
+        // erratically. An exponential moving average makes him track the
+        // general thrust of play instead — he reads the game, he doesn't chase
+        // the ball. (Reactive shot-saves are handled separately in _evShot.)
+        const gkBall = this._gkBallSmooth
+            ? (this._gkBallSmooth = {
+                x: this._gkBallSmooth.x + (ballAim.x - this._gkBallSmooth.x) * 0.22,
+                y: this._gkBallSmooth.y + (ballAim.y - this._gkBallSmooth.y) * 0.22,
+              })
+            : (this._gkBallSmooth = { x: ballAim.x, y: ballAim.y });
+
+        const ownerTeam = (this._ballOwner != null)
+            ? (this._ballOwner < 100 ? 'player' : 'cpu') : null;
+
+        // Transition window — detect a change of possession. The window
+        // is only (re)armed when possession has been settled for a moment
+        // (> scrambleGuard since the last arming). Without this guard a
+        // loose scramble — possession flipping every few hundred ms — would
+        // re-arm counterpress every tick and lock two players onto the ball
+        // in a perpetual challenge loop.
+        const now = performance.now();
+        if (ownerTeam && ownerTeam !== this._agentLastOwnerTeam) {
+            if (!this._agentTurnoverMs ||
+                (now - this._agentTurnoverMs) > this._ms(MatchFlow.AGENT_TUNING.scrambleGuard)) {
+                this._agentTurnoverMs = now;
+                this._agentWonTeam    = ownerTeam;
+            }
+            this._agentLastOwnerTeam = ownerTeam;
+        }
+        const inTransition = this._agentTurnoverMs &&
+            (now - this._agentTurnoverMs) < this._ms(MatchFlow.AGENT_TUNING.transitionMs);
+
+        ['player', 'cpu'].forEach(team => {
+            const dir = team === 'player' ? 1 : -1;
+            const inPossession = ownerTeam === team;
+            // Anticipated advance — the team shifts toward where the ball is
+            // HEADED (e.g. a long ball forward pulls the block up before it
+            // even lands), not just where it is now.
+            const advance = team === 'player' ? ballAim.x : (100 - ballAim.x);
+            let phase;
+            if (inPossession)            phase = advance > 58 ? 'attack' : 'build';
+            else if (ownerTeam == null)  phase = 'build';                 // loose ball
+            else                         phase = advance < 42 ? 'defend' : 'press';
+
+            // Team tactics (set from the test-page panels): mentality shifts
+            // the whole shape forward/back via push (mentality), and feed the
+            // numeric tactic effects into the intent model.
+            const tac = this._tacticEffects(team);
+
+            // ── Team accordion: the whole block slides up/down the pitch ──
+            // This is the dominant shape force — without it the formation
+            // barely moves and you never see the lines compress. _push is the
+            // vertical shift (units) applied to every player's home via
+            // _pushMult; here we ease it toward a target set by where the ball
+            // is and who has it:
+            //   • in possession  → climb as we advance (high line in the
+            //                       final third; forwards pin the last line,
+            //                       defenders step up toward halfway).
+            //   • defending       → drop toward our own box as the opponent
+            //                       advances (compact low block).
+            // Eased (×0.12) so the block slides rather than snaps. Mentality
+            // biases the whole thing forward/back.
+            let pushTarget;
+            if (inPossession)           pushTarget = (advance - 45) * 0.55;   // adv 90 → +24.75
+            else if (ownerTeam == null) pushTarget = (advance - 50) * 0.20;   // loose ball — mild
+            else                        pushTarget = (advance - 55) * 0.50;   // opp deep → strongly −
+            pushTarget += (tac.mentality || 0) * 2.5;
+            pushTarget = Math.max(-22, Math.min(26, pushTarget));
+            this._push[team] = (this._push[team] || 0) + (pushTarget - (this._push[team] || 0)) * 0.12;
+
+            // attackUrge (0..1) — how strongly the SITUATION says "attack" vs
+            // "keep the ball". Drives the ATTACK-vs-SUPPORT category split in
+            // _agentDecide. Out of possession it's irrelevant (category=DEFEND).
+            let attackUrge = 0.5;
+            if (inPossession) {
+                attackUrge = Math.max(0, Math.min(1, (advance - 25) / 55));   // own half→final third
+                attackUrge += (tac.mentality || 0) * 0.12;                    // mentality ±0.24
+                if (inTransition && this._agentWonTeam === team) attackUrge += 0.25;  // counter
+                // Transient SUPPORT PULSE (set by _scheduleSupportRuns on an
+                // event) — a brief forward lean so nearby players support the
+                // pass / crash the box. Parameter only; the agent makes the run.
+                const pulse = this._supportPulse?.[team];
+                if (pulse && now < pulse.until) {
+                    const boost = (pulse.kind === 'shot' || pulse.kind === 'header' || pulse.kind === 'cross_prep') ? 0.28
+                                : (pulse.kind === 'throughBall' || pulse.kind === 'longBall') ? 0.22
+                                : 0.16;   // pass / carry
+                    attackUrge += boost;
+                }
+                attackUrge = Math.max(0, Math.min(1, attackUrge));
+            }
+            (this._teamAttackUrge || (this._teamAttackUrge = {}))[team] = inPossession ? attackUrge : null;
+
+            const ctx = {
+                team, dir, ball: ballAim, inPossession, ownerTeam, phase,
+                offsideLine: this.getOffsideLine(team),
+                push: (this._push[team] || 0) + (tac.pushBias || 0),
+                tac, attackUrge,
+                inTransition, wonTeam: this._agentWonTeam,
+            };
+
+            this._outfield(team).forEach(id => {
+                if (id === this._ballOwner) return;     // event source owns the carrier
+                if (id === this._receivingId) return;   // incoming pass — owned by reception
+                if (this._scriptedIds.has(id)) return;  // set-piece / scenario owns this id
+                if (this._isStunned(id)) return;        // just dispossessed — out of action
+                const v   = this._posAt(id);
+                const dna = this._agentDNA?.[id];
+                if (!v || !dna) return;
+
+                // Lane interception (defending only). While the opponent has a
+                // ball in flight to a spot/receiver, a defender close to its
+                // path steps INTO the lane to cut it out instead of holding
+                // shape. (The walker's pass resolution already scores lane
+                // pursuers from their positions; this makes the off-ball
+                // movement match what should be happening.)
+                if (!inPossession && (this._receivingId != null || this._ballAimOverride)) {
+                    const ic = this._interceptTarget(v, ball, ballAim);
+                    if (ic) { this._moveAtPaceV4(id, ic.x, ic.y, 'sprint'); return; }
+                }
+
+                const choice = this._agentDecide(id, v, dna, ctx);
+                if (!choice) return;
+
+                // Leash — clamp the target within dna.leash of the player's
+                // tactical home so independent decisions never break shape.
+                const home = this._targetPos(id) || this._home.get(id) || { x: v.pitchX, y: v.pitchY };
+                const lx = this._leashClamp(choice.x, home.x, dna.leash);
+                const ly = this._leashClamp(choice.y, home.y, dna.leash);
+                this._moveAtPaceV4(id, lx, ly, MatchFlow.AGENT_EFFORT[choice.action] || 'run');
+            });
+
+            // GK — an AGENT like everyone else (no longer a deterministic
+            // puppet). The depth curve below is the situational PARAMETER (the
+            // line he *ought* to take); his attributes turn it into a CHOICE
+            // with personality + chance:
+            //   • the ideal depth lives at the goal mouth (~4u) unless the team
+            //     camps in attack, capped near the penalty-area edge (~16u);
+            //   • a committed "posture" (re-rolled on a window) scales it by a
+            //     bravery factor — a timid keeper holds his line (<1×), a brave
+            //     sweeper edges out (>1×), and FLAIR gives an occasional gamble
+            //     to rush well out (and risk being caught);
+            //   • POSITIONING adds line error (a poor keeper sits slightly off).
+            // It still moves via _moveAtPaceV4 inside the agent step, so it's
+            // part of the single-writer model.
+            const gkId = team === 'player' ? 0 : 100;
+            if (!this._scriptedIds.has(gkId)) {
+                const gv = this._posAt(gkId);
+                if (gv) {
+                    const gkAdvance = team === 'player' ? gkBall.x : 100 - gkBall.x;
+                    // PARAMETER: the ideal line (6-yd ≈5.5u, spot ≈11u, box ≈16.5u).
+                    const idealDepth = Math.max(4, Math.min(16, 4 + Math.max(0, gkAdvance - 35) * 0.18));
+
+                    // DECISION: re-roll a depth posture on a commitment window,
+                    // weighted by his attributes — this is "follow by chance".
+                    const gkInfo = this._playerInfo?.[gkId] || {};
+                    const bravery = gkInfo.rushingOut ?? gkInfo.aggression ?? 45;   // 0..100
+                    const flair   = gkInfo.flair ?? 35;
+                    let gi = (this._gkIntent ||= {})[gkId];
+                    if (!gi || now >= gi.until || this._forceReroll) {
+                        const base = 0.6 + bravery / 100 * 0.7;        // 0.6 (timid) … 1.3 (brave)
+                        let factor = base * (0.85 + Math.random() * 0.3);  // ±15% — the chance
+                        if (Math.random() < flair / 100 * 0.22) factor *= 1.4;  // flair gamble: rush out
+                        gi = this._gkIntent[gkId] = { factor, until: now + this._ms(900 + Math.random() * 700) };
+                    }
+                    const posErr = (1 - (gkInfo.positioning ?? 55) / 100) * 2.5;   // line inaccuracy
+                    const depth = Math.max(3, Math.min(22, idealDepth * gi.factor + (Math.random() - 0.5) * posErr));
+                    const gkX = team === 'player' ? depth : 100 - depth;
+                    const ySpread = 6 + Math.max(0, gkAdvance - 35) * 0.08;
+                    const gkY = Math.max(50 - ySpread, Math.min(50 + ySpread,
+                        50 + (gkBall.y - 50) * 0.30 + (Math.random() - 0.5) * posErr));
+                    const retreat = !inPossession && gkAdvance < 40;   // scramble back vs stroll
+                    if (Math.hypot(gkX - gv.pitchX, gkY - gv.pitchY) > 3) {
+                        this._moveAtPaceV4(gkId, gkX, gkY, retreat ? 'run' : 'jog');
+                    }
+                }
+            }
+        });
+
+        this._renderVisionCones();   // inherited V3 debug overlay
+        this._forceReroll = false;   // consumed for this sweep
+        if (this._walker) this._walker._moveSource = null;
+    }
+
+    // Convert a team's clubhouse-string tactics → numeric modifiers used by
+    // the intent model. Pure function of _teamTactics[team].
+    _tacticEffects(team) {
+        const t = (this._teamTactics && this._teamTactics[team]) || {};
+        const ment  = ({ 'ultra-def': -2, defensive: -1, normal: 0, attacking: 1, 'gung-ho': 2 })[t.mentality] ?? 0;
+        const press = ({ always: 1.35, standard: 1.0, 'stand-off': 0.55, 'own-half': 0.85 })[t.closingDown] ?? 1.0;
+        return {
+            mentality:   ment,
+            pushBias:    ment * 5,
+            pressMul:    press,
+            pressOwnHalf: t.closingDown === 'own-half',
+            runBias:     t.passing === 'direct' ? 1.4 : t.passing === 'short' ? 0.8 : 1.0,
+            supportBias: t.passing === 'short'  ? 1.4 : t.passing === 'direct' ? 0.8 : 1.0,
+            manMark:     t.marking === 'man',
+            counter:     t.counterAttack === 'yes',
+        };
+    }
+
+    // ── Team intent ─────────────────────────────────────────────────────
+    // The team-level phase, derived from the SAME signals that drive each
+    // player's category (possession, ball location, attackUrge, transition,
+    // pressing tactic). It's the collective summary; the per-player intents
+    // are the individual realisation of it. Returns a short label.
+    _teamIntent(team) {
+        const ownerTeam = (this._ballOwner != null)
+            ? (this._ballOwner < 100 ? 'player' : 'cpu') : null;
+        const ball = this._ballPos();
+        if (!ball) return ownerTeam === team ? 'BUILD-UP' : 'SHAPE';
+        if (ownerTeam == null) return 'LOOSE BALL';
+
+        const advance = team === 'player' ? ball.x : 100 - ball.x;   // 0 own goal … 100 opp goal
+        const now = performance.now();
+        const transition = this._agentTurnoverMs &&
+            (now - this._agentTurnoverMs) < this._ms(MatchFlow.AGENT_TUNING.transitionMs);
+        const won = this._agentWonTeam === team;
+
+        if (ownerTeam === team) {
+            // In possession.
+            if (transition && won && advance > 45) return 'COUNTER-ATTACK';
+            const urge = (this._teamAttackUrge && this._teamAttackUrge[team]);
+            if (urge != null && urge >= 0.66) return 'ATTACKING';
+            if (urge != null && urge >= 0.40) return 'POSSESSION';
+            return 'BUILD-UP';
+        }
+        // Out of possession.
+        if (transition && !won) return 'COUNTER-PRESS';
+        const cd = (this._teamTactics && this._teamTactics[team] && this._teamTactics[team].closingDown) || 'standard';
+        if (cd === 'always' || advance > 58) return 'HIGH PRESS';
+        if (cd === 'own-half' || advance < 32) return 'LOW BLOCK';
+        return 'MID BLOCK';
+    }
+
+    // Attribute factor for an intent: avg of its driver attributes / 60,
+    // clamped. Missing attributes default to neutral (60 → 1.0).
+    _intentAttrFactor(action, info) {
+        const d = MatchFlow.INTENT_DRIVERS[action];
+        if (!d || !d.attrs || !d.attrs.length) return 1;
+        let sum = 0;
+        for (const a of d.attrs) sum += (Number(info && info[a]) || 60);
+        return Math.max(0.5, Math.min(1.8, (sum / d.attrs.length) / 60));
+    }
+
+    // Tactic factor for an intent (function of _tacticEffects).
+    _intentTacticMul(action, ctx) {
+        const T = ctx.tac || {};
+        switch (action) {
+            case 'RUN_IN_BEHIND': case 'RUN_CHANNEL': case 'CRASH_BOX':
+            case 'OVERLAP': case 'PUSH_UP': {
+                let m = (1 + (T.mentality || 0) * 0.22) * (T.runBias || 1);
+                if (ctx.inTransition && ctx.wonTeam === ctx.team && T.counter) m *= 1.6;
+                return Math.max(0.2, m);
+            }
+            case 'HOLD_POSITION': case 'DROP_AND_DELAY':
+                return Math.max(0.4, 1 - (T.mentality || 0) * 0.15);
+            case 'SUPPORT_ANGLE': case 'DROP_TO_RECEIVE':
+                return T.supportBias || 1;
+            case 'PRESS_CARRIER': {
+                let m = T.pressMul || 1;
+                if (ctx.inTransition && ctx.wonTeam !== ctx.team) m *= 1.5;   // counterpress
+                return m;
+            }
+            case 'MARK_MAN':     return T.manMark ? 1.6 : 0.7;
+            case 'COVER_SPACE': case 'HOLD_BLOCK': case 'SHIFT_ACROSS':
+                return T.manMark ? 0.75 : 1.25;
+            default: return 1;
+        }
+    }
+
+    // Instruction factor: ×1.5 when the matching per-player instruction is set.
+    _intentInstrMul(action, id) {
+        const d = MatchFlow.INTENT_DRIVERS[action];
+        if (!d || !d.instr) return 1;
+        const val = this._instruction(id, d.instr);
+        if (d.instr === 'forwardRuns') return val === 'often' ? 1.5 : val === 'rarely' ? 0.5 : 1;
+        return (val === 'yes' || val === 'often') ? 1.5 : 1;
+    }
+
+    // ── Role × intent probability decision ──────────────────────────────
+    // Picks an off-ball intent by weighted roulette over the role's base
+    // distribution, each weight scaled by the player's attributes, the team
+    // tactics, and his instructions. The choice is COMMITTED for ~2 ticks
+    // (speed-scaled, so consistent at any match speed; re-rolled on expiry or
+    // when an event forces it) so play is probabilistic over time without
+    // twitching tick-to-tick. Returns { action, x, y }.
+    // Geometric applicability of an intent (0 = impossible / nonsensical,
+    // 1 = fully on). Stops a CB rolling "press" and sprinting across the
+    // pitch, the whole team swarming the carrier, or runs from far offside.
+    _intentApplicable(action, id, v, ctx) {
+        const T = MatchFlow.AGENT_TUNING;
+        const carrier = this._ballOwner;
+        const cv = carrier != null ? this._posAt(carrier) : null;
+        switch (action) {
+            case 'PRESS_CARRIER': {
+                if (!cv) return 0;
+                const d = Math.hypot(v.pitchX - cv.pitchX, v.pitchY - cv.pitchY);
+                if (d > T.pressRange * 1.4) return 0;
+                const rank = this._closenessRank(id, cv, ctx.team);
+                return rank === 0 ? 1 : rank === 1 ? 0.35 : 0;   // only the nearest 1–2
+            }
+            case 'MARK_MAN': case 'TRACK_RUNNER':
+                return this._nearestThreat(v, ctx) != null ? 1 : 0;
+            case 'COVER_SPACE':
+                return (cv && this._teammatePressing(id, cv, ctx.team) != null) ? 1 : 0.5;
+            case 'SUPPORT_ANGLE':
+                if (!cv) return 0.3;
+                return Math.hypot(v.pitchX - cv.pitchX, v.pitchY - cv.pitchY) < 42 ? 1 : 0.3;
+            case 'RUN_IN_BEHIND': case 'RUN_CHANNEL': {
+                if (ctx.offsideLine == null) return 0.6;
+                const onside = ctx.team === 'player' ? v.pitchX <= ctx.offsideLine + 6
+                                                     : v.pitchX >= ctx.offsideLine - 6;
+                return onside ? 1 : 0.25;
+            }
+            case 'CRASH_BOX': {
+                const adv = ctx.team === 'player' ? ctx.ball.x : 100 - ctx.ball.x;
+                return adv > 55 ? 1 : 0.3;
+            }
+            case 'RECOVER_GOALSIDE': {
+                const ahead = (ctx.ball.x - v.pitchX) * ctx.dir;   // negative ⇒ upfield of ball
+                return ahead < -6 ? 1 : 0.2;
+            }
+            default: return 1;
+        }
+    }
+
+    _agentDecide(id, v, dna, ctx) {
+        const group = MatchFlow.ROLE_GROUP[dna.role] || 'CM';
+        const phase = ctx.inPossession ? 'possess' : 'defend';
+        const base  = (MatchFlow.INTENT_BASE[group] || {})[phase];
+        const fallbackAction = ctx.inPossession ? 'HOLD_POSITION' : 'HOLD_BLOCK';
+        if (!base) {
+            const t = this._agentTargetFor(fallbackAction, id, v, dna, ctx);
+            return { action: fallbackAction, x: t.x, y: t.y };
+        }
+
+        const now  = performance.now();
+        const info = this._playerInfo && this._playerInfo[id];
+        const committed = this._agentIntent && this._agentIntent[id];
+        const keep = committed && !this._forceReroll &&
+                     now < committed.until && base[committed.action] != null &&
+                     this._intentApplicable(committed.action, id, v, ctx) > 0;
+
+        let action, category;
+        if (keep) {
+            action   = committed.action;
+            category = committed.category;
+        } else {
+            // ── Level 1: the SITUATION picks the broad category ──────────
+            if (phase === 'defend') {
+                category = 'DEFEND';
+            } else {
+                const lean = MatchFlow.ROLE_ATTACK_LEAN[group] ?? 0;
+                const pAttack = Math.max(0.05, Math.min(0.95,
+                    (ctx.attackUrge ?? 0.5) + lean * 0.45));
+                category = (Math.random() < pAttack) ? 'ATTACK' : 'SUPPORT';
+            }
+
+            // ── Level 2: roulette the intent WITHIN that category ────────
+            // (role base% × attributes × tactics × applicability). If the
+            // category yields nothing applicable for this role, fall back to
+            // his whole table so he still acts.
+            const roll = (catFilter) => {
+                let total = 0; const weights = [];
+                for (const a in base) {
+                    if (catFilter && MatchFlow.INTENT_CATEGORY[a] !== catFilter) continue;
+                    const w = base[a]
+                            * this._intentAttrFactor(a, info)
+                            * this._intentTacticMul(a, ctx)
+                            * this._intentInstrMul(a, id)
+                            * this._intentApplicable(a, id, v, ctx);
+                    if (w > 0) { weights.push([a, w]); total += w; }
+                }
+                if (total <= 0) return null;
+                let r = Math.random() * total;
+                let pick = weights[weights.length - 1][0];
+                for (const [a, w] of weights) { r -= w; if (r <= 0) { pick = a; break; } }
+                return pick;
+            };
+            action = roll(category) || roll(null) || fallbackAction;
+            category = MatchFlow.INTENT_CATEGORY[action] || category;
+
+            // Commitment window scaled by _speedMult (consistent ~1.6–2.8
+            // ticks at any match speed).
+            (this._agentIntent || (this._agentIntent = {}))[id] =
+                { action, category, until: now + this._ms(800 + Math.random() * 600) };
+        }
+
+        const t = this._agentTargetFor(action, id, v, dna, ctx);
+        return { action, category, x: t.x, y: t.y };
+    }
+
+    // Target position (pitch coords) for a chosen intent. Reuses the geometry
+    // from the old menu; new intents add their own. Falls back to the home
+    // anchor when context (carrier / offside line / threat) is missing.
+    _agentTargetFor(action, id, v, dna, ctx) {
+        const T = MatchFlow.AGENT_TUNING;
+        const { dir, ball, offsideLine } = ctx;
+        const home = this._targetPos(id) || this._home.get(id) || { x: v.pitchX, y: v.pitchY };
+        const carrier = this._ballOwner;
+        const cv = carrier != null ? this._posAt(carrier) : null;
+        const lineFwd = (depth) => offsideLine != null
+            ? (ctx.team === 'player' ? offsideLine + depth : offsideLine - depth)
+            : v.pitchX + dir * depth;
+
+        switch (action) {
+            case 'HOLD_POSITION': case 'HOLD_BLOCK': case 'RECOVER_GOALSIDE':
+                return { x: home.x, y: home.y };
+            case 'SUPPORT_ANGLE': {
+                if (!cv) return { x: home.x + dir * 6, y: home.y };
+                const sideSign = (v.pitchY <= cv.pitchY) ? -1 : 1;
+                return { x: cv.pitchX + dir * T.supportDist * 0.7,
+                         y: cv.pitchY + sideSign * T.supportDist * 0.8 };
+            }
+            case 'DROP_TO_RECEIVE':
+                return { x: v.pitchX - dir * T.dropDepth, y: v.pitchY + (Math.random() - 0.5) * 6 };
+            case 'RUN_IN_BEHIND':
+                return { x: lineFwd(T.runDepth), y: v.pitchY + (Math.random() - 0.5) * 8 };
+            case 'RUN_CHANNEL': {
+                const cy = home.y < 50 ? Math.min(home.y + 14, 40) : Math.max(home.y - 14, 60);
+                return { x: lineFwd(T.runDepth * 0.8), y: cy };
+            }
+            case 'OVERLAP':
+                return { x: v.pitchX + dir * 12, y: home.y < 50 ? 8 : 92 };
+            case 'STRETCH_WIDE':
+                return { x: home.x + dir * 4, y: home.y < 50 ? 6 : 94 };
+            case 'PUSH_UP':
+                return { x: home.x + dir * 8, y: home.y };
+            case 'CRASH_BOX':
+                return { x: ctx.team === 'player' ? 86 : 14, y: 50 + (Math.random() - 0.5) * 24 };
+            case 'PIN_LINE':
+                return { x: offsideLine != null ? (ctx.team === 'player' ? offsideLine - 1.5 : offsideLine + 1.5)
+                                                : home.x + dir * 10,
+                         y: 50 + (Math.random() - 0.5) * 16 };
+            case 'PRESS_CARRIER':
+                return cv ? { x: cv.pitchX - dir * T.pressStandoff, y: cv.pitchY }
+                          : { x: home.x, y: home.y };
+            case 'MARK_MAN': case 'TRACK_RUNNER': {
+                const m = this._nearestThreat(v, ctx);
+                const mv = m != null ? this._posAt(m) : null;
+                return mv ? { x: mv.pitchX - dir * 2.5, y: mv.pitchY } : { x: home.x, y: home.y };
+            }
+            case 'COVER_SPACE': {
+                if (cv) {
+                    const p = this._teammatePressing(id, cv, ctx.team);
+                    const pv = p != null ? this._posAt(p) : null;
+                    if (pv) return { x: pv.pitchX - dir * T.coverDepth, y: (pv.pitchY + 50) / 2 };
+                }
+                return { x: home.x - dir * 4, y: home.y };
+            }
+            case 'DROP_AND_DELAY':
+                return { x: home.x - dir * 6, y: home.y };
+            case 'SHIFT_ACROSS':
+                return { x: home.x, y: home.y + (ball.y - home.y) * 0.5 };
+            default:
+                return { x: home.x, y: home.y };
+        }
+    }
+
+    // ── Agent helpers ───────────────────────────────────────────────────
+
+    // Clamp a target coord to within `leash` of the home anchor, then to pitch.
+    _leashClamp(t, anchor, leash) {
+        const bounded = Math.max(anchor - leash, Math.min(anchor + leash, t));
+        return Math.max(3, Math.min(97, bounded));
+    }
+
+    _isAttackerRole(r) { return ['ST', 'CF', 'LW', 'RW', 'CAM'].includes(r); }
+    _isMidRole(r)      { return ['CM', 'CAM', 'CDM', 'LM', 'RM'].includes(r); }
+
+    // 0..1 openness of a spot for `team` — distance to the nearest OPPONENT,
+    // normalised so AGENT_TUNING.openSpaceUnit reads as fully open.
+    _spaceAround(x, y, team) {
+        const oppTeam = team === 'player' ? 'cpu' : 'player';
+        let nearest = Infinity;
+        for (const id of this._ids(oppTeam)) {
+            const o = this._posAt(id);
+            if (!o) continue;
+            const d = Math.hypot(o.pitchX - x, o.pitchY - y);
+            if (d < nearest) nearest = d;
+        }
+        if (!isFinite(nearest)) return 1;
+        return Math.max(0, Math.min(1, nearest / MatchFlow.AGENT_TUNING.openSpaceUnit));
+    }
+
+    // Rank of `id` among its outfield team by distance to a target visual
+    // (0 = closest). Skips the carrier so pressers are ranked among helpers.
+    _closenessRank(id, tv, team) {
+        const me = this._posAt(id);
+        if (!me) return 99;
+        const myD = Math.hypot(me.pitchX - tv.pitchX, me.pitchY - tv.pitchY);
+        let rank = 0;
+        for (const oid of this._outfield(team)) {
+            if (oid === id || oid === this._ballOwner) continue;
+            const o = this._posAt(oid);
+            if (!o) continue;
+            if (Math.hypot(o.pitchX - tv.pitchX, o.pitchY - tv.pitchY) < myD) rank++;
+        }
+        return rank;
+    }
+
+    // Nearest in-possession opponent (excluding the carrier) within markRange.
+    _nearestThreat(v, ctx) {
+        const oppTeam = ctx.ownerTeam;
+        if (!oppTeam || oppTeam === ctx.team) return null;
+        let best = null, bestD = MatchFlow.AGENT_TUNING.markRange;
+        for (const oid of this._outfield(oppTeam)) {
+            if (oid === this._ballOwner) continue;        // carrier handled by PRESS
+            const o = this._posAt(oid);
+            if (!o) continue;
+            const d = Math.hypot(o.pitchX - v.pitchX, o.pitchY - v.pitchY);
+            if (d < bestD) { bestD = d; best = oid; }
+        }
+        return best;
+    }
+
+    // Is a teammate already pressing this carrier (very close to it)?
+    _teammatePressing(id, cv, team) {
+        for (const oid of this._outfield(team)) {
+            if (oid === id) continue;
+            const o = this._posAt(oid);
+            if (!o) continue;
+            if (Math.hypot(o.pitchX - cv.pitchX, o.pitchY - cv.pitchY) < 6) return oid;
+        }
+        return null;
     }
 
     // ── V1 — legacy drift (pre-CM-03/04-movement-model rewrite) ────────
@@ -1288,6 +2562,10 @@ class MatchFlow {
                 .sort(() => Math.random() - 0.5)
                 .slice(0, 4)
                 .forEach(id => {
+                    // Skip the ball-carrier — V5 walker owns their motion.
+                    // Without this, V1 drift would yank the carrier (and
+                    // their ball) mid-action.
+                    if (id === this._ballOwner) return;
                     const t  = this._targetPos(id);
                     const v  = this._vis(id);
                     if (!t || !v) return;
@@ -1298,13 +2576,13 @@ class MatchFlow {
                     const h      = this._home.get(id);
                     const isFwd  = h && (team === 'player' ? h.x >= 60 : h.x <= 40);
                     const isWide = this._isWide(id);
-                    const free   = this._instruction(id, 'freeRole') === 'yes';
+                    const free   = this._instruction(id, 'creativeFreedom') === 'high';
                     const ampMul = free ? 1.7 : 1.0;
                     const yAmp   = (isWide ? 15 : 8) * ampMul;
                     const xAmp   = 10 * ampMul;
                     let nx, ny;
 
-                    if (isFwd && this._fwdMode[team] === 'hold') {
+                    if (isFwd) {
                         const line = this.getOffsideLine(team);
                         if (line != null) {
                             const hoverX = team === 'player'
@@ -1401,7 +2679,7 @@ class MatchFlow {
                 }
                 let nx, ny;
 
-                if (isFwd && this._fwdMode[team] === 'hold') {
+                if (isFwd) {
                     const line = this.getOffsideLine(team);
                     if (line != null) {
                         const hoverX = team === 'player'
@@ -1432,483 +2710,6 @@ class MatchFlow {
     _driftTickV3() {
         this._driftTickV2();
         this._renderVisionCones();
-    }
-
-    // ── V4 — "real football" phase-aware engine ───────────────────────
-    //
-    // Discards the drift-around-home model entirely. Each tick computes a
-    // *target* per player from the team's possession phase and the ball's
-    // current position, then animates the player toward it. Movement is
-    // organised by line (back / mid / forward) and role (CB, FB, CDM,
-    // wide, ST) — so the back four moves together, the midfield sits
-    // ahead of the back four, and the forwards push from the midfield,
-    // not from a fixed home coord. The result is a shape that visibly
-    // compacts when defending and stretches when attacking.
-    //
-    // Four pillars (see also the design note in setEngineVersion):
-    //   1. Phase decides shape — in possession vs out of possession picks
-    //      different gap-between-lines and back-line aggression.
-    //   2. Back-line anchor follows the ball — every other line is
-    //      computed RELATIVE to where the back four sits.
-    //   3. Lateral tilt toward the ball — the whole team shifts toward
-    //      the ball's lane, more aggressively when defending.
-    //   4. Role-specific targets — CB stays narrow on the back line;
-    //      FB defensively narrow, offensively wide+high; mids ahead of
-    //      back four; wingers hug touchline in possession, tuck in to
-    //      defend; STs on the last defender's shoulder.
-    _driftTickV4() {
-        const ball = this._ballPos();
-        if (!ball) return;
-
-        const ownerTeam = (this._ballOwner != null)
-            ? (this._ballOwner < 100 ? 'player' : 'cpu')
-            : null;
-
-        ['player', 'cpu'].forEach(team => {
-            const dir = team === 'player' ? 1 : -1;
-            const opp = team === 'player' ? 'cpu' : 'player';
-            const inPossession = ownerTeam === team;
-
-            // ── Phase detection per team. Ball "advance" is normalised
-            // so 0 = own goal, 100 = opp goal — regardless of which side
-            // of the pitch the team plays on.
-            const advance = team === 'player' ? ball.x : (100 - ball.x);
-            let phase;
-            if (inPossession) {
-                phase = advance > 60 ? 'attack' : 'midfield';
-            } else {
-                phase = advance < 40 ? 'defend' : 'midfield';
-            }
-
-            // ── Lateral tilt toward the ball's lane. Defending teams
-            //   shift harder (compact-to-ball); attacking teams shift
-            //   more moderately (keep the pitch wide).
-            const outOfPossession = !inPossession && ownerTeam != null;
-            const lateralShift = (ball.y - 50) * (outOfPossession ? 0.45 : 0.30);
-
-            // ── Mentality push from _push[team] — gung-ho adds a few
-            //   units forward to everyone, layered on top of heatmap.
-            const mentalityPush = (this._push[team] || 0) * 0.35;
-
-            // ── Offside line — used by the forward clamp inside the
-            //   role-target lookup so strikers can't get parked offside.
-            const offsideLine = this.getOffsideLine(team);
-
-            const ctx = { dir, team, phase, inPossession, ball,
-                          lateralShift, mentalityPush, offsideLine };
-
-            this._outfield(team).forEach(id => {
-                if (id === this._ballOwner) return;   // events drive the carrier
-                if (this._scriptedIds.has(id)) return; // scenario script owns this player
-                const h = this._home.get(id);
-                if (!h) return;
-                const v = this._vis(id);
-                if (!v) return;
-
-                const target = this._heatmapTargetV4(id, h, v, ctx);
-                if (!target) return;
-
-                // Pace-based movement with target stickiness. Duration
-                // = distance / paceSpeed, so a player covers ground at
-                // a constant rate from their attribute. If the next
-                // tick picks a nearby target the run continues uninterrupted.
-                this._moveAtPaceV4(id, target.x, target.y);
-            });
-
-            // ── GK — heatmap target with extra ball-Y tilt.
-            const gkId = team === 'player' ? 0 : 100;
-            const gv   = this._vis(gkId);
-            if (gv && !this._scriptedIds.has(gkId)) {
-                const gkH = this._home.get(gkId) || { x: team === 'player' ? 8 : 92, y: 50 };
-                const gkTarget = this._heatmapTargetV4(gkId, gkH, gv, ctx);
-                if (gkTarget) {
-                    const gkY = Math.max(30, Math.min(70, gkTarget.y));
-                    this._moveAtPaceV4(gkId, gkTarget.x, gkY);
-                }
-            }
-        });
-
-        // V4 inherits V3's vision-cone overlay for the debug toggle.
-        this._renderVisionCones();
-
-        // Strictly-visual carrier idle. The autonomous `_carrierActV4`
-        // is kept dormant (it competed with the outer event loop and
-        // was removed in Save33). This narrower idle only nudges the
-        // carrier's DOT — no event emission, no stat mutation — so
-        // the ball-owner doesn't stand still between event ticks.
-        this._carrierIdleV4();
-
-        // Carrier autonomy removed — `_carrierActV4` is no longer
-        // invoked here so V4 doesn't race the outer event source
-        // (football-sim.js's generateEvent in production, the test
-        // harness's autoTickFire in the test page). The method is
-        // kept around for future AI experiments only.
-    }
-
-    // Visual-only carrier idle. Fires from `_driftTickV4` every drift
-    // beat. Throttled to ~1500 ms so the carrier doesn't twitch on
-    // every tick. Never emits events; only animates the dot and the
-    // ball glued to it.
-    //
-    // Behaviour mix (per fire):
-    //   70 %  small forward nudge in attacking direction
-    //   25 %  scan / hold beat (no movement)
-    //    5 %  lateral shimmy
-    //
-    // The forward nudge becomes a slow turn when the carrier is back-
-    // to-goal (1-2 unit lateral rather than forward).
-    _carrierIdleV4() {
-        if (this._kickoffMode) return;
-        const carrierId = this._ballOwner;
-        if (carrierId == null) return;
-        // Skip GKs — they have their own movement logic.
-        if (carrierId === 0 || carrierId === 100) return;
-        // Don't yank a player whose movement is scripted by a set
-        // piece, animation chain, or carrier-intent run.
-        if (this._scriptedIds.has(carrierId)) return;
-
-        const now = performance.now();
-        if (this._lastCarrierIdleMs && (now - this._lastCarrierIdleMs) < this._ms(1500)) return;
-        this._lastCarrierIdleMs = now;
-
-        const v = this._vis(carrierId);
-        if (!v) return;
-        const team = carrierId < 100 ? 'player' : 'cpu';
-        const dir  = team === 'player' ? 1 : -1;
-        const facingFwd = this.facingGoal ? this.facingGoal(carrierId, team) : true;
-
-        const r = Math.random();
-        if (r < 0.25) {
-            // Scan beat — no movement. Returning early intentionally
-            // leaves the dot exactly where it is.
-            return;
-        }
-        let dx, dy;
-        if (r < 0.95) {
-            // Forward nudge — or lateral if back-to-goal.
-            if (facingFwd === false) {
-                dx = 0;
-                dy = (Math.random() < 0.5 ? -1 : 1) * (1 + Math.random() * 1.5);
-            } else {
-                dx = dir * (1 + Math.random() * 2);
-                dy = (Math.random() - 0.5) * 1.5;
-            }
-        } else {
-            // Lateral shimmy (no progress, just a shift).
-            dx = (Math.random() - 0.5) * 1.2;
-            dy = (Math.random() < 0.5 ? -1 : 1) * (1.5 + Math.random() * 1.5);
-        }
-
-        const tx = this._clamp(v.pitchX + dx);
-        const ty = this._clamp(v.pitchY + dy);
-        // 850 ms nudge — slow enough to read as "holding up the ball",
-        // fast enough that the dot is animating before the next drift.
-        this._move(carrierId, tx, ty, 850);
-        // Glue the ball to the carrier as they move.
-        this._ballTo(carrierId, 850);
-    }
-
-    // Heatmap-driven target picker for V4. Each role has a per-phase
-    // anchor in MatchFlow.V4_HEATMAPS; this looks the role up, mirrors
-    // X for CPU, resolves a 'home' Y placeholder against the player's
-    // natural home position, then layers:
-    //   • lateralShift — team tilts toward the ball's lane
-    //   • mentalityPush — gung-ho/defensive bias
-    //   • ball-distance jitter — players far from the ball wander more
-    //     (random offset, amplitude grows linearly with distance to ball
-    //     up to ±4 units at 60-unit distance)
-    //   • offside clamp — forwards in possession can't drift past the
-    //     opponent's last outfielder
-    //
-    // Returns { x, y } in pitch coords or null if the role can't be
-    // resolved (e.g. _playerInfo missing for an id).
-    _heatmapTargetV4(id, h, v, ctx) {
-        const { dir, team, phase, inPossession, ball,
-                lateralShift, mentalityPush, offsideLine } = ctx;
-
-        const role = this._playerInfo?.[id]?.position;
-        const hm   = role && MatchFlow.V4_HEATMAPS[role];
-        if (!hm) return null;
-
-        const phaseTarget = hm[phase] || hm.midfield;
-
-        // Mirror X for CPU side; Y stays — touchlines are common.
-        let tx = (team === 'player') ? phaseTarget.x : (100 - phaseTarget.x);
-        // Resolve Y — 'home' = preserve the player's natural home Y
-        // (so the top CB stays top and the bottom CB stays bottom).
-        let ty = phaseTarget.y === 'home' ? h.y : phaseTarget.y;
-
-        // Lateral tilt — whole team shifts toward the ball's lane.
-        ty += lateralShift * 0.6;
-
-        // Mentality push — gung-ho/defensive bias along the attacking axis.
-        tx += mentalityPush * dir;
-
-        // Ball-distance jitter — "distance from the player to the ball
-        // increases the chance he is moving out of position". Players
-        // close to the ball are tightly anchored; players far away
-        // wander up to ±4 units. Linear ramp 0..60 distance → 0..4 jitter.
-        const distToBall = Math.hypot(v.pitchX - ball.x, v.pitchY - ball.y);
-        const jit = Math.min(4, distToBall * 0.067);
-        tx += (Math.random() - 0.5) * 2 * jit;
-        ty += (Math.random() - 0.5) * 2 * jit;
-
-        // Forward offside clamp — only when in possession, so out-of-
-        // possession pressing forwards aren't unnecessarily restricted.
-        if (inPossession && offsideLine != null && MatchFlow.V4_FORWARD_ROLES.has(role)) {
-            tx = (team === 'player')
-                ? Math.min(tx, offsideLine - 1.5)
-                : Math.max(tx, offsideLine + 1.5);
-        }
-
-        return {
-            x: Math.max(3, Math.min(97, tx)),
-            y: Math.max(4, Math.min(96, ty)),
-        };
-    }
-
-    // ─── V4 ball-carrier AI ─────────────────────────────────────────────
-    //
-    // The player who currently owns the ball assesses their surroundings
-    // each V4 drift tick and picks between shoot / through-ball / pass /
-    // dribble / carry. Inputs:
-    //   • Spatial — distance to opp goal, nearest opponent in/out of cone,
-    //     nearest teammate ahead, opponents-near-passing-target
-    //   • Profile — attributes (dribbling, passing, finishing, vision,
-    //     composure) and instructions (runWithBall, longShots, throughBalls,
-    //     crossBall, holdUpBall)
-    //   • Tactics — team push (mentality + counterAttack proxy)
-    //
-    // Each option scores a numeric weight; the highest wins after a small
-    // random jitter. Action executes via the existing MatchFlow event
-    // handlers (so V3/V4 rich animations are reused).
-    //
-    // Disable via `_carrierAutonomy = false` if an outer sim is also
-    // generating events (avoids both layers firing actions for the same
-    // carrier on the same tick).
-    _carrierActV4() {
-        if (!this._carrierAutonomy) return;
-        if (this._kickoffMode) return;
-
-        const carrierId = this._ballOwner;
-        if (carrierId == null) return;
-        const v = this._vis(carrierId);
-        if (!v) return;
-
-        // Pacing — at most one decision every ~900 ms so animations land.
-        const now = performance.now();
-        if (this._lastCarrierActMs && (now - this._lastCarrierActMs) < this._ms(900)) return;
-
-        const team    = carrierId < 100 ? 'player' : 'cpu';
-        const dir     = team === 'player' ? 1 : -1;
-        const oppTeam = team === 'player' ? 'cpu' : 'player';
-        const goalX   = team === 'player' ? 100 : 0;
-
-        // Profile (defaults catch the GK / unset cases).
-        const info = this._playerInfo?.[carrierId] || {};
-        const inst = info.instructions || {};
-        const dribbling = info.dribbling ?? 60;
-        const passing   = info.passing   ?? 60;
-        const finishing = info.finishing ?? 60;
-        const composure = info.composure ?? 60;
-        const vision    = info.vision    ?? 60;
-
-        // ── Spatial reads ───────────────────────────────────────────────
-        const distToGoal      = Math.abs(goalX - v.pitchX);
-        const inCone          = this._nearestInCone(carrierId, { skipGK: true, length: 22, halfWidth: 12 });
-        const nearestOppId    = this._nearestOpponent(carrierId);
-        const distToNearestOp = nearestOppId ? this._distBetween(carrierId, nearestOppId) : Infinity;
-        const passTarget      = this._findPassTarget(carrierId, team);
-        const tbTarget        = this._findThroughBallTarget(carrierId, team);
-
-        // Team tactics proxy from push (-10..+15 range).
-        const teamPush = this._push[team] || 0;
-
-        // Is the carrier facing the opposition goal right now?
-        // Used to demote shoot / through-ball / forward dribble when the
-        // player is back-to-goal (just received a long ball or back-pass).
-        // Carry direction also adapts: a back-to-goal carry becomes a turn
-        // rather than a forward run.
-        const facingFwd = this.facingGoal(carrierId, team);
-
-        // ── Score each option ──────────────────────────────────────────
-        const decisions = [];
-
-        // SHOOT — close enough to goal + has finishing. Long-shooters
-        // extend the range; rarely-shoot players cap it tight. Scoring
-        // is layered so any in-the-box opportunity dominates pass/dribble,
-        // edge-of-box chances still compete, and long-range looks are
-        // selective (only triggered by the longShots:often instruction).
-        const shootRange = inst.longShots === 'often' ? 38
-                         : inst.longShots === 'rarely' ? 20
-                         : 30;
-        if (distToGoal < shootRange && finishing > 45) {
-            let s = (shootRange - distToGoal) * 1.3
-                  + (finishing - 50) * 0.35
-                  + (composure - 60) * 0.18;
-            if (inst.longShots === 'often')  s += 8;
-            if (distToGoal < 22)             s += 6;      // edge of box / D
-            if (distToGoal < 14)             s += 10;     // inside box
-            if (distToGoal < 8)              s += 10;     // 6-yard box — almost forced
-            if (distToNearestOp < 3)         s -= 3;      // closed down (mild penalty)
-            if (teamPush > 4)                s += 3;      // gung-ho team shoots more
-            if (facingFwd === false)         s -= 18;     // back to goal — can't strike cleanly
-            decisions.push({ action: 'shoot', score: s });
-        }
-
-        // THROUGH BALL — teammate beyond the defensive line, in space.
-        if (tbTarget && inst.throughBalls !== 'rarely') {
-            let s = 14 + (vision - 60) * 0.25 + (passing - 60) * 0.15;
-            if (inst.throughBalls === 'often') s += 10;
-            if (facingFwd === false)           s -= 10;   // can't pick out a runner facing back
-            decisions.push({ action: 'through', score: s, target: tbTarget });
-        }
-
-        // PASS — short / safe ball to a free teammate.
-        if (passTarget) {
-            let s = 10 + (passing - 60) * 0.20;
-            if (distToNearestOp < 5) s += 14;             // under pressure → release
-            if (distToNearestOp > 12) s -= 3;             // no urgency
-            if (inst.holdUpBall === 'yes') s += 4;        // link-play forward
-            decisions.push({ action: 'pass', score: s, target: passTarget });
-        }
-
-        // DRIBBLE — defender in the cone + ability/tendency to take on.
-        if (inCone && dribbling > 50) {
-            let s = (dribbling - 50) * 0.45 + 6;
-            if (inst.runWithBall === 'often')  s += 12;
-            if (inst.runWithBall === 'rarely') s -= 12;
-            if (teamPush > 4)                  s += 4;    // gung-ho team
-            if (facingFwd === false)           s -= 8;    // hard to dribble forward facing back
-            decisions.push({ action: 'dribble', score: s });
-        }
-
-        // CARRY — default forward carry; chosen when nothing else scores
-        // strongly. A counter-attacking / direct team prefers carrying
-        // into space over recycling possession. When facing back to goal,
-        // carry doubles as a "turn" — boost its score so the carrier
-        // doesn't try to shoot/pass forward from a bad orientation.
-        {
-            let s = 8;
-            if (teamPush > 4)                 s += 5;     // gung-ho
-            if (!inCone && distToNearestOp > 9) s += 4;   // open lane
-            if (inst.runWithBall === 'often') s += 3;
-            if (facingFwd === false)          s += 10;    // turn is the natural first option
-            decisions.push({ action: 'carry', score: s });
-        }
-
-        // Pick highest score after a small random jitter so close ties
-        // resolve differently each tick.
-        decisions.sort((a, b) => (b.score + Math.random() * 2.5) - (a.score + Math.random() * 2.5));
-        const chosen = decisions[0];
-        this._lastCarrierActMs = now;
-
-        switch (chosen.action) {
-            case 'shoot':   this._carrierShootV4(carrierId, team, finishing, composure); break;
-            case 'through': this._carrierThroughBallV4(carrierId, chosen.target, team); break;
-            case 'pass':    this._carrierPassV4(carrierId, chosen.target, team); break;
-            case 'dribble': this._evDribble({ dribbler: carrierId, team, success: Math.random() < (dribbling / 100) * 0.75 + 0.15 }); break;
-            case 'carry':   this._carrierCarryV4(carrierId, team, dir, facingFwd); break;
-        }
-    }
-
-    // ── V4 helpers ──────────────────────────────────────────────────────
-
-    _distBetween(idA, idB) {
-        const a = this._vis(idA), b = this._vis(idB);
-        if (!a || !b) return Infinity;
-        return Math.hypot(a.pitchX - b.pitchX, a.pitchY - b.pitchY);
-    }
-
-    _nearestOpponent(carrierId) {
-        const team    = carrierId < 100 ? 'player' : 'cpu';
-        const oppTeam = team === 'player' ? 'cpu' : 'player';
-        const v       = this._vis(carrierId);
-        if (!v) return null;
-        let best = null, bestD = Infinity;
-        for (const id of this._ids(oppTeam)) {
-            const o = this._vis(id);
-            if (!o) continue;
-            const d = Math.hypot(o.pitchX - v.pitchX, o.pitchY - v.pitchY);
-            if (d < bestD) { bestD = d; best = id; }
-        }
-        return best;
-    }
-
-    // Best free teammate to receive a short/medium pass. Scoring favours
-    // forward progression, free space (nearest opp distance), and short-
-    // to-medium range.
-    _findPassTarget(carrierId, team) {
-        const v = this._vis(carrierId);
-        if (!v) return null;
-        const dir     = team === 'player' ? 1 : -1;
-        const oppTeam = team === 'player' ? 'cpu' : 'player';
-        const oppIds  = this._ids(oppTeam);
-
-        let best = null, bestScore = -Infinity;
-        for (const id of this._outfield(team)) {
-            if (id === carrierId) continue;
-            const t = this._vis(id);
-            if (!t) continue;
-            // Skip offside teammates — carrier won't casually pass into
-            // an offside position. Reuses the existing checkPassOffside
-            // which already handles the "only in opp half" rule.
-            if (this.checkPassOffside(team, id)) continue;
-            const dx   = (t.pitchX - v.pitchX) * dir;
-            const dist = Math.hypot(t.pitchX - v.pitchX, t.pitchY - v.pitchY);
-            if (dx < -10) continue;                          // no deep back-passes
-            if (dist < 6 || dist > 38) continue;             // passing range
-
-            // Distance to nearest opponent of THIS teammate — "are they free?"
-            let oppGap = Infinity;
-            for (const oid of oppIds) {
-                const o = this._vis(oid);
-                if (!o) continue;
-                const od = Math.hypot(o.pitchX - t.pitchX, o.pitchY - t.pitchY);
-                if (od < oppGap) oppGap = od;
-            }
-
-            const score = dx * 0.45 + oppGap * 1.4 - dist * 0.18;
-            if (score > bestScore) { bestScore = score; best = id; }
-        }
-        return best;
-    }
-
-    // A teammate poised just BEHIND the offside line — they're onside
-    // right now but ready to sprint into the space beyond as the ball
-    // is played. Returns null if no defensive line is established yet
-    // or no candidate sits in the through-ball ribbon.
-    //
-    // Concept: the receiver must be (a) within ~8 units behind the last
-    // defender (the "shoulder") and (b) ahead of the carrier within
-    // passing range. The carrier executes via a sprint-then-pass so
-    // the ball arrives in the space the receiver is running into,
-    // mirroring a real through-ball without ever choosing an offside
-    // target at the moment of release.
-    _findThroughBallTarget(carrierId, team) {
-        const v = this._vis(carrierId);
-        if (!v) return null;
-        const dir  = team === 'player' ? 1 : -1;
-        const line = this.getOffsideLine(team);
-        if (line == null) return null;
-
-        // Ribbon: 8 units behind line, half-unit margin on the onside side
-        // so we never pick a receiver who'd already be flagged offside.
-        const ribbonNear = team === 'player' ? line - 8   : line + 0.5;
-        const ribbonFar  = team === 'player' ? line - 0.5 : line + 8;
-
-        let best = null, bestDx = -Infinity;
-        for (const id of this._outfield(team)) {
-            if (id === carrierId) continue;
-            const t = this._vis(id);
-            if (!t) continue;
-            const inRibbon = (t.pitchX >= ribbonNear && t.pitchX <= ribbonFar);
-            if (!inRibbon) continue;
-            const dx = (t.pitchX - v.pitchX) * dir;
-            if (dx < 4 || dx > 45) continue;                  // sensible passing range
-            if (dx > bestDx) { bestDx = dx; best = id; }
-        }
-        return best;
     }
 
     // Carry the ball — usually a forward advance with the ball juggling
@@ -1942,181 +2743,22 @@ class MatchFlow {
         // Pace-based duration so the carry-speed scales with the player's
         // pace attribute, and the ball juggles in lockstep.
         const dist = Math.hypot(tx - v.pitchX, ty - v.pitchY);
-        const pace = this._playerInfo?.[carrierId]?.pace ?? 70;
-        const ms = Math.max(280, dist / this._paceSpeed(pace));
+        // Carry = running with the ball → unified model with the has-ball penalty.
+        const info = this._playerInfo?.[carrierId];
+        const ms = Math.max(280, this._runMsFor(info, dist, { effort: 'run', hasBall: true }));
         this._move(carrierId, tx, ty, ms);
         this._animBallJuggle(tx, ty, ms);
-    }
-
-    // Fire a pass via the existing _evPass animation. Bumps _ballOwner
-    // through _evPass's internal logic.
-    _carrierPassV4(carrierId, targetId, team) {
-        if (targetId == null) return;
-        this._evPass({ passer: carrierId, receiver: targetId, team });
-    }
-
-    // Through ball: sprint the receiver forward past the defensive line
-    // first, then play the ball ~180 ms later so it meets them in the
-    // space they ran into. Receiver was ONSIDE at the moment the carrier
-    // decided (see _findThroughBallTarget), so this never flags offside.
-    _carrierThroughBallV4(carrierId, targetId, team) {
-        if (targetId == null) return;
-        const tv = this._vis(targetId);
-        if (!tv) {
-            this._evPass({ passer: carrierId, receiver: targetId, team });
-            return;
-        }
-        const dir = team === 'player' ? 1 : -1;
-        const sprintX = Math.max(3, Math.min(97, tv.pitchX + dir * 9));
-        const sprintY = Math.max(4, Math.min(96, tv.pitchY + (Math.random() - 0.5) * 4));
-        // Sprint the runner.
-        this._move(targetId, sprintX, sprintY, 600);
-        // Pass arrives once they're in space — _evPass will refresh the
-        // receiver's pitch position internally so the ball lands at their
-        // new spot (it reads `this._vis(receiver).pitchX/Y` at fire time).
-        setTimeout(() => {
-            this._evPass({ passer: carrierId, receiver: targetId, team });
-        }, this._ms(180));
-    }
-
-    // Shoot: visual goes via _evGoal or _evSave depending on a probability
-    // built from finishing × composure vs a baseline GK rating. Conversion
-    // capped at ~20 % so the wider shoot envelope (V4 carrier AI now shoots
-    // more often) doesn't translate into a goal flood — matching real-football
-    // shot-to-goal ratios of ~10-18 %.
-    _carrierShootV4(carrierId, team, finishing, composure) {
-        const oppTeam = team === 'player' ? 'cpu' : 'player';
-        const goalProb = Math.max(0.05, Math.min(0.20,
-            0.08 + (finishing - 60) * 0.008 + (composure - 60) * 0.005
-        ));
-        if (Math.random() < goalProb) {
-            this._evGoal({ scorer: carrierId, team });
-        } else {
-            this._evSave({ team: oppTeam });
-        }
-    }
-
-    // Dedicated fast tick for wide players (wingers, full-backs) — runs 2× faster than driftTick.
-    // Wingers get a markedly larger movement zone, modulated by attack/defence phase:
-    //   • Attacking  → big lateral runs, push high, cut inside (drift toward Y=50), wider X spread.
-    //   • Defending  → tuck back narrower toward home X/Y.
-    //   • Off-ball far-side runs → when their team has the ball on the opposite flank, drift
-    //     toward the near/far post (a winger arriving at the back stick).
-    _wingerTick() {
-        if (this._kickoffMode) return;
-        ['player', 'cpu'].forEach(team => {
-            const wideIds = this._outfield(team)
-                .filter(id => this._isWide(id))
-                .filter(id => !this._scriptedIds.has(id));   // scenario script owns these
-            if (!wideIds.length) return;
-
-            // Per-team attacking pressure (-10..+15). Positive = pushing forward.
-            const push       = this._push[team];
-            const attacking  = push > 2;
-            const retreating = push < -2;
-
-            // Where's the ball, in pitch coords? Used for "winger on the far side" runs.
-            let ballX = null, ballY = null;
-            const ballEl = this.pitch?.ballElement;
-            if (ballEl && this.pitch.getPitchCoords) {
-                const c = this.pitch.getPitchCoords(parseFloat(ballEl.getAttribute('cx')),
-                                                   parseFloat(ballEl.getAttribute('cy')));
-                ballX = c.pitchX; ballY = c.pitchY;
-            }
-
-            // Move 1–2 wide players per tick to keep movement staggered, not synchronised
-            const pick = wideIds.sort(() => Math.random() - 0.5).slice(0, Math.random() < 0.6 ? 1 : 2);
-            pick.forEach(id => {
-                const t = this._targetPos(id);
-                const v = this._vis(id);
-                if (!t || !v) return;
-
-                const h        = this._home.get(id);
-                const isFwd    = h && (team === 'player' ? h.x >= 60 : h.x <= 40);
-                const isWinger = this._isWinger(id);
-                const free     = this._instruction(id, 'freeRole') === 'yes';
-                // Attacking wingers — or any free-role wide player — earn a wider X clamp.
-                const wingerAtkClamp = (isWinger && push > 2) || free;
-                const lo = wingerAtkClamp ? (team === 'player' ? 20 :  4) : (team === 'player' ?  4 : 30);
-                const hi = wingerAtkClamp ? (team === 'player' ? 96 : 80) : (team === 'player' ? 70 : 96);
-
-                // Decide movement amplitudes by role + phase. Free-role players get a ×1.4 boost.
-                const freeMul = free ? 1.4 : 1.0;
-                let yRun, xRun, msBase, msJit;
-                if (isWinger && attacking) {
-                    // Wingers in attack: big runs, push high, big lateral coverage
-                    yRun   = (Math.random() - 0.5) * 38;             // ±19 lateral units
-                    xRun   = team === 'player'
-                                ? 4 + Math.random() * 9              // sprint forward
-                                : -(4 + Math.random() * 9);
-                    msBase = 380; msJit = 320;                       // faster animations
-                } else if (isWinger && retreating) {
-                    // Tucking back to help defend
-                    yRun   = (Math.random() - 0.5) * 12;
-                    xRun   = team === 'player' ? -(2 + Math.random() * 6) : (2 + Math.random() * 6);
-                    msBase = 600; msJit = 400;
-                } else if (isWinger) {
-                    // Neutral phase: still wider than baseline
-                    yRun   = (Math.random() - 0.5) * 26;
-                    xRun   = (Math.random() - 0.5) * 11;
-                    msBase = 480; msJit = 420;
-                } else {
-                    // Non-winger wide players (full-backs, wide mids): original behaviour
-                    yRun   = (Math.random() - 0.5) * 22;
-                    xRun   = (Math.random() - 0.5) * 8;
-                    msBase = 500; msJit = 450;
-                }
-
-                // Apply free-role amplitude boost on top of role/phase amplitudes
-                yRun *= freeMul;
-                xRun *= freeMul;
-
-                // Compute targets
-                let nx, ny;
-
-                if (isFwd && this._fwdMode[team] === 'hold') {
-                    const line = this.getOffsideLine(team);
-                    nx = this._clamp(line != null
-                        ? (team === 'player' ? line - 0.5 - Math.random() * 5 : line + 0.5 + Math.random() * 5)
-                        : this._onside(id, t.x + xRun), lo, hi);
-                    ny = this._clamp(t.y + yRun);
-                } else {
-                    nx = this._clamp(t.x + xRun, lo, hi);
-                    ny = this._clamp(t.y + yRun);
-                }
-
-                // Winger flair: cut inside on attacks, or arrive at far post when ball is wide on the other flank
-                if (isWinger && attacking) {
-                    const homeTopHalf = h.y < 50;
-                    const ballOnOppFlank = ballX != null
-                        && (team === 'player' ? ballX >= 50 : ballX <= 50)   // ball in attacking half
-                        && ballY != null
-                        && (homeTopHalf ? ballY > 60 : ballY < 40);
-
-                    if (ballOnOppFlank && Math.random() < 0.55) {
-                        // Far-post run: aim for the back stick zone in the box
-                        const boxX = team === 'player' ? 86 + Math.random() * 8 : 14 - Math.random() * 8;
-                        const postY = homeTopHalf ? 38 + Math.random() * 8 : 54 + Math.random() * 8;
-                        nx = this._clamp(boxX, lo, hi);
-                        ny = this._clamp(postY);
-                    } else if (Math.random() < 0.40) {
-                        // Cut inside: bias Y back toward the centre half-space (~30–40 / 60–70)
-                        const target = homeTopHalf ? 32 + Math.random() * 10 : 58 + Math.random() * 10;
-                        ny = this._clamp(t.y + (target - t.y) * (0.5 + Math.random() * 0.3));
-                    }
-                }
-
-                const ms = msBase + Math.random() * msJit;
-                this.anim.animateMove(id, v.pitchX, v.pitchY, nx, ny, ms);
-                if (id === this._ballOwner) this._animBall(nx, ny, ms * 0.85);
-            });
-        });
     }
 
     // ─── GK homing ────────────────────────────────────────────────────────────────
 
     _gkTick() {
-        if (this._kickoffMode) return;
+        // The V5 walker is the single movement engine — it sweeps both GKs
+        // itself in _agentOffBallStep. This legacy homing timer must stand
+        // down whenever the walker is mounted, even if its interval somehow
+        // survived _suspendAutoMovers; otherwise it fights the sweeper and
+        // yanks the keeper back to his line with random jitter.
+        if (this._walker) return;
         [[0, 8, 50], [100, 92, 50]].forEach(([id, hx, hy]) => {
             if (this._scriptedIds.has(id)) return;   // scenario script owns this GK
             const v = this._vis(id);
@@ -2129,9 +2771,60 @@ class MatchFlow {
         });
     }
 
+    // Where a receiver takes his FIRST TOUCH. Reads the local pressure and
+    // space around the receiver and returns a target a few units away — into
+    // open space, away from the nearest defender, biased in his attacking
+    // direction. Good dribblers attack a defender who has space behind him.
+    // This is reception-on-the-move, not a dribble (that's the next decision).
+    _firstTouchTarget(recvId, rv, team) {
+        const fwd = team === 'player' ? 1 : -1;
+        const oppTeam = team === 'player' ? 'cpu' : 'player';
+        const info = this._playerInfo?.[recvId] || {};
+        const drib = info.dribbling ?? info.technique ?? info.agility ?? 60;
+
+        // Nearest defender to the receiver.
+        let nv = null, nd = Infinity;
+        for (const oid of this._ids(oppTeam)) {
+            const ov = this._vis(oid);
+            if (!ov) continue;
+            const d = Math.hypot(ov.pitchX - rv.pitchX, ov.pitchY - rv.pitchY);
+            if (d < nd) { nd = d; nv = ov; }
+        }
+
+        let dx, dy, reach;
+        if (nv && nd < 15) {
+            // Under pressure. Direction away from the defender.
+            let ax = rv.pitchX - nv.pitchX, ay = rv.pitchY - nv.pitchY;
+            const al = Math.hypot(ax, ay) || 1; ax /= al; ay /= al;
+            const defAhead = (nv.pitchX - rv.pitchX) * fwd > 0;
+            if (drib >= 72 && defAhead && nd > 5) {
+                // Confident dribbler with a defender ahead and room to work —
+                // carry AT him to set up the take-on next beat.
+                dx = fwd * 0.95;
+                dy = (rv.pitchY - nv.pitchY) * 0.06;   // slight shift off his line
+                reach = 4 + Math.min(4, (nd - 5) * 0.4);
+            } else {
+                // Shield / turn away from pressure, leaning forward.
+                dx = ax * 0.65 + fwd * 0.55;
+                dy = ay * 0.85;
+                reach = 2.5 + Math.min(4, nd * 0.25);
+            }
+        } else {
+            // No immediate pressure — open first touch forward into space.
+            dx = fwd;
+            dy = (Math.random() - 0.5) * 0.5;
+            reach = 4 + Math.random() * 3;
+        }
+        const dl = Math.hypot(dx, dy) || 1;
+        return {
+            x: this._clamp(rv.pitchX + (dx / dl) * reach),
+            y: this._clamp(rv.pitchY + (dy / dl) * reach),
+        };
+    }
+
     // ─── Event handlers ───────────────────────────────────────────────────────────
 
-    _evPass({ passer, receiver, team, x, y }) {
+    _evPass({ passer, receiver, team, x, y, lofted = false }) {
         if (!team) return;
 
         // Prefer players near the event zone (x,y) when picking a passer/receiver if the
@@ -2157,10 +2850,14 @@ class MatchFlow {
         const rv = this._vis(recvId);
         if (!pv || !rv) return;
 
-        // If the receiver is in the forward row, trigger a timed run past the line.
-        const rh = this._home.get(recvId);
-        const recvIsFwd = rh && (team === 'player' ? rh.x >= 60 : rh.x <= 40);
-        if (recvIsFwd) this._triggerRun(team, 1800);
+        // The pass is on its way to recvId — he ABANDONS whatever off-ball plan
+        // he had and switches to receiving. While _receivingId is set, the
+        // off-ball step skips him (it won't drag him back onto his old run);
+        // his movement is owned by the first-touch below until he becomes the
+        // carrier and runs the decision tree next tick. The walker clears
+        // _receivingId once the pass resolves.
+        this._receivingId = recvId;
+        if (this._agentIntent) delete this._agentIntent[recvId];
 
         // The ball might be ANYWHERE when this fires (wherever the
         // last event left it). Snap it to the passer's feet first so
@@ -2207,16 +2904,86 @@ class MatchFlow {
         }
 
         // ── PHASE 2: Strike the pass ──────────────────────────
-        // Ball travel duration computed from distance × real-world
-        // pass speed (~13 m/s). A 25-unit pass lands in ~225 ms.
-        // Fires once the touch (and optional turn) have landed so
-        // the strike starts from the passer's feet, not mid-flight.
-        const passMs = this._ballDurationMs(passDist, MatchFlow.BALL_AVG_MPS);
+        // Fires once the touch (and optional turn) have landed so the strike
+        // starts from the passer's feet, not mid-flight. Ball flight + receiver
+        // run are computed below against the shared control point.
         const fireDelay = this._ms(turnEndBase) + 30;
+        // Directed FIRST TOUCH (not a dribble event — that's decided next
+        // beat). The receiver takes the ball on the move into the least-
+        // pressured space rather than a random control wiggle:
+        //   • under pressure → turn away from the nearest defender, blended
+        //     with his attacking direction;
+        //   • a good dribbler facing a defender with room behind → push the
+        //     touch AT him to take him on;
+        //   • free → an open touch forward into space.
+        // The reach scales with available room, and the move spans the ball
+        // flight so he's genuinely receiving on the move.
+        // CONVERGENCE: the ball and the receiver are sent to the SAME control
+        // point (the first-touch spot), so they meet — the ball is NOT played
+        // to where the receiver was standing while he steps off elsewhere.
+        const touch = this._firstTouchTarget(recvId, rv, team);
+        const ballDist  = Math.hypot(touch.x - pv.pitchX, touch.y - pv.pitchY);
+        // Loft ONLY a genuine long ball (a longPass decision) that is also far.
+        // A short/medium pass — or any through ball — stays a DRIVEN GROUND ball
+        // regardless of distance, so short passes are never chipped into the air.
+        const isLongBall = lofted && ballDist > 30;
+        // Receiver's run onto the control point at receiving pace.
+        const recvDist  = Math.hypot(touch.x - rv.pitchX, touch.y - rv.pitchY);
+        const recvRunMs = this._runMsFor(this._playerInfo?.[recvId], recvDist, { effort: 'run' });
+        const walker = this._walker || (window.sim && window.sim.walker);
+
+        // Pick how the ball travels and compute its wall-time to the control
+        // point. A LONG ball flies under REAL GRAVITY PHYSICS (solved to land
+        // on the spot); a SHORT ball is a driven ground tween.
+        let ballWallMs, launchBall;
+        if (isLongBall && walker?.startBallPhysics) {
+            // Projectile solve. The integrator divides dt by _speedMult, so the
+            // flight occupies Tp PHYSICS-seconds and Tp·_speedMult WALL-seconds
+            // — i.e. it scales with the speed buttons exactly like the tweens
+            // (wall = _ms(baseMs)). Solve launch velocities to land ON the
+            // control point at Tp:
+            //   horizontal (air drag f):  D = v0·Tp − ½·f·Tp²
+            //   vertical   (gravity g):    z = 0 at t = 2·vz0/g = Tp
+            //   apex:                       g·Tp²/8
+            const baseMs = this._ballDurationMs(ballDist, MatchFlow.BALL_LONG_MPS);
+            const Tp   = baseMs / 1000;                          // physics-seconds
+            const f    = 3;                                      // low air drag (units/s²)
+            const v0   = (ballDist + 0.5 * f * Tp * Tp) / Tp;
+            const apex = Math.max(3, Math.min(15, ballDist * 0.17));  // pitch-units
+            const g    = 8 * apex / (Tp * Tp);
+            const vz0  = g * Tp / 2;
+            const ux   = (touch.x - pv.pitchX) / (ballDist || 1);
+            const uy   = (touch.y - pv.pitchY) / (ballDist || 1);
+            ballWallMs = this._ms(baseMs);
+            launchBall = () => walker.startBallPhysics(v0 * ux, v0 * uy, {
+                vz: vz0, z: 0, gravity: g, friction: f,
+                bounceZ: 0.4, bounce: 0.4, minSpeed: 0.3,
+                maxMs: ballWallMs + 1000, stopAtPitchExit: false,
+            });
+        } else {
+            const ballFlyMs = this._ballDurationMs(
+                ballDist, isLongBall ? MatchFlow.BALL_LONG_MPS : MatchFlow.BALL_AVG_MPS);
+            ballWallMs = this._ms(ballFlyMs);
+            launchBall = () => this._animBall(touch.x, touch.y, ballFlyMs, isLongBall);
+        }
+
+        // CONTROL is established when the LATER of the two arrives. The next
+        // event is gated on this (see the returned duration).
+        const controlMs = Math.max(ballWallMs, this._ms(recvRunMs));
         setTimeout(() => {
-            this._ballTo(recvId, passMs);
-            this._move(recvId, rv.pitchX + (Math.random()-0.5)*5, rv.pitchY + (Math.random()-0.5)*4, 370);
+            launchBall();
+            this._move(recvId, touch.x, touch.y, recvRunMs);
         }, fireDelay);
+        // Glue the ball to the receiver only once he has CONTROLLED it. Kill
+        // any in-flight physics first so the frame loop switches to the glued
+        // branch. Guarded by the receiving lock so a turnover cancels it.
+        setTimeout(() => {
+            if (this._receivingId === recvId) {
+                this._ballOwner = recvId;
+                if (walker?.ball) walker.ball.physics = null;
+                walker?.attachBall?.(recvId);
+            }
+        }, fireDelay + controlMs);
 
         // Off-ball support runs — without these, every pass moves only
         // two players and the other nine look frozen. Pick 2 teammates
@@ -2228,201 +2995,76 @@ class MatchFlow {
 
         this._applyPush(team, 2.5);
 
-        // Total real-ms duration: turn-and-plant (this._ms(turnMs))
-        // + tiny gap + ball travel + receiver move.
-        return fireDelay + Math.max(this._ms(passMs), this._ms(370)) + 60;
+        // Gate the next event on CONTROL: the duration spans the wind-up, the
+        // ball flight, AND the receiver reaching the control point — so the
+        // walker doesn't fire the receiver's decision until he has actually
+        // gathered the ball. (+settle for the touch to register.)
+        return fireDelay + controlMs + this._ms(120);
     }
 
-    // Schedule 2-3 short off-ball runs for non-ball-carrying teammates
-    // when a major event fires. Keeps the broader team shape moving in
-    // sync with the action instead of standing still during animations.
-    // ctx.kind selects the run flavour: 'pass' (supporting attackers),
-    // 'shot' (box-crashers + defenders dropping), 'header' (similar to
-    // shot), 'carry' (overlap forward), 'turnover' (transition press).
+    // Raise a transient SUPPORT PULSE parameter when a major event fires.
+    // This used to directly _move 2-3 players (a second writer that fought the
+    // agent step); now it only sets a flag. _agentOffBallStep reads the pulse
+    // and biases nearby players' decisions forward (support / crash the box),
+    // so the AGENTS move themselves — single-writer gamestate.
+    //   ctx.kind: 'pass'|'carry'|'longBall'|'throughBall'|'cross_prep' (support),
+    //             'shot'|'header' (box-crash), 'turnover' (handled by transition).
     _scheduleSupportRuns(team, ctx) {
         if (!ctx) return;
-        const dir = ctx.dir != null ? ctx.dir : (team === 'player' ? 1 : -1);
         const anchor = ctx.anchor || this._ballPos();
         if (!anchor) return;
-        const allIds = this._outfield(team);
-        const carrierId = this._ballOwner;
-        // Exclude carrier + locked / scripted players (corners, etc.).
-        const candidates = allIds.filter(id =>
-            id !== carrierId && !this._scriptedIds.has(id)
-        );
-        if (!candidates.length) return;
-
-        // Pick 2-3 by closeness to anchor — players near the action
-        // are the natural support; back four stays put.
-        const ranked = candidates
-            .map(id => {
-                const v = this._vis(id);
-                if (!v) return null;
-                return { id, dist: Math.hypot(v.pitchX - anchor.pitchX, v.pitchY - anchor.pitchY), v };
-            })
-            .filter(Boolean)
-            .sort((a, b) => a.dist - b.dist);
-        const picks = ranked.slice(0, 2 + (Math.random() < 0.4 ? 1 : 0));
-
-        picks.forEach((p, idx) => {
-            const role = this._playerInfo?.[p.id]?.position || 'CM';
-            let dx = 0, dy = 0, ms = 600 + idx * 80;
-            switch (ctx.kind) {
-                case 'pass': {
-                    // Supporting / overlap run — forward 6-10 units,
-                    // small lateral spread.
-                    dx = dir * (6 + Math.random() * 4);
-                    dy = (Math.random() - 0.5) * 8;
-                    break;
-                }
-                case 'shot':
-                case 'header': {
-                    // Crash the box if attacker, retreat if defender.
-                    const isAttacker = ['ST', 'CF', 'CAM', 'LW', 'RW', 'LM', 'RM'].includes(role);
-                    if (isAttacker) {
-                        dx = dir * (8 + Math.random() * 6);
-                        dy = (Math.random() - 0.5) * 12;
-                    } else {
-                        dx = -dir * (4 + Math.random() * 4);
-                        dy = (Math.random() - 0.5) * 6;
-                    }
-                    break;
-                }
-                case 'carry': {
-                    // Overlap on the same vertical as the carrier.
-                    dx = dir * (5 + Math.random() * 5);
-                    dy = (Math.random() - 0.5) * 6;
-                    break;
-                }
-                case 'turnover': {
-                    // Quick transition — attackers retreat, defenders push.
-                    const isAttacker = ['ST', 'CF', 'CAM', 'LW', 'RW', 'LM', 'RM'].includes(role);
-                    if (isAttacker) dx = -dir * (6 + Math.random() * 4);
-                    else            dx =  dir * (3 + Math.random() * 3);
-                    dy = (Math.random() - 0.5) * 6;
-                    break;
-                }
-                case 'throughBall': {
-                    // Forward sprints deep — only the most attacking
-                    // roles peel into the gap behind the defensive
-                    // line. Others hold for the layoff option.
-                    const isFwd = ['ST', 'CF', 'LW', 'RW', 'CAM'].includes(role);
-                    if (isFwd) {
-                        dx = dir * (12 + Math.random() * 6);
-                        dy = (Math.random() - 0.5) * 4;
-                        // Faster sprint, scaled by pace below.
-                        ms = 480 + idx * 60;
-                    } else {
-                        // Holding mid pushes 4-6 units to give a
-                        // recycle option if the ball gets cut out.
-                        dx = dir * (4 + Math.random() * 2);
-                        dy = (Math.random() - 0.5) * 4;
-                    }
-                    break;
-                }
-                case 'longBall': {
-                    // Long ball forward — strikers peel wide / stretch
-                    // the line; midfielders make ground.
-                    const isFwd = ['ST', 'CF', 'LW', 'RW'].includes(role);
-                    if (isFwd) {
-                        dx = dir * (10 + Math.random() * 5);
-                        dy = (Math.random() - 0.5) * 12;
-                    } else {
-                        dx = dir * (5 + Math.random() * 4);
-                        dy = (Math.random() - 0.5) * 6;
-                    }
-                    break;
-                }
-                case 'cross_prep': {
-                    // Carrier is about to cross — attackers crash the
-                    // box now (earlier than the existing 'shot' kind,
-                    // which fires AFTER the shot). Defenders drop.
-                    const isAttacker = ['ST', 'CF', 'CAM', 'LW', 'RW'].includes(role);
-                    if (isAttacker) {
-                        dx = dir * (10 + Math.random() * 6);
-                        dy = (Math.random() - 0.5) * 14;
-                        ms = 520 + idx * 60;
-                    } else {
-                        // Other mid drops to cover the lay-off /
-                        // recycled ball.
-                        dx = -dir * (2 + Math.random() * 3);
-                        dy = (Math.random() - 0.5) * 6;
-                    }
-                    break;
-                }
-            }
-            const tx = this._clamp(p.v.pitchX + dx);
-            const ty = this._clamp(p.v.pitchY + dy);
-            this._move(p.id, tx, ty, ms + Math.random() * 200);
-        });
+        const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
+        (this._supportPulse || (this._supportPulse = {}))[team] = {
+            kind: ctx.kind || 'pass',
+            anchor: { x: anchor.pitchX ?? anchor.x, y: anchor.pitchY ?? anchor.y },
+            until: now + this._ms(900),
+        };
     }
 
     _evGoal({ scorer, team }) {
         if (!team) return;
-        const goalX = team === 'player' ? 97 : 3;
-        const goalY = 50 + (Math.random() - 0.5) * 16;
+        // CELEBRATION ONLY. The ball is already in the net — _evShot flew it
+        // there. This event must NOT re-animate the strike (the old version
+        // snapped the ball back to the scorer's feet and fired it in a second
+        // time, which read as the ball teleporting after the goal). Leave the
+        // ball where it landed; just choreograph the celebration.
+        this._ballOwner = null;
 
+        const dir = team === 'player' ? 1 : -1;
+        // The scorer wheels away toward an attacking-end corner (random side).
+        const cornerX = team === 'player' ? 90 : 10;
+        const cornerY = Math.random() < 0.5 ? 14 : 86;
+
+        let scorerRunMs = 0;
         if (scorer != null && this._vis(scorer)) {
             const sv = this._vis(scorer);
-            this._ballOwner = scorer;
-            this._animBall(sv.pitchX, sv.pitchY, 80);
-            // Shot wind-up — scorer plants their foot (small step back)
-            // before the strike. 180 ms of visible "loading" so the shot
-            // doesn't snap from a still posture to a goal.
-            const sign = team === 'player' ? 1 : -1;
-            this._move(scorer, sv.pitchX - sign * 1.4, sv.pitchY, 180);
-            // Shot travel duration computed from distance × shot speed
-            // (~18 m/s). The arced ball flies fast off the boot, decelerates
-            // into the net — matching the ~3-4× player-speed ratio.
-            const shotDist = Math.hypot(goalX - sv.pitchX, goalY - sv.pitchY);
-            const shotMs   = this._ballDurationMs(shotDist, MatchFlow.BALL_SHOT_MPS);
-            setTimeout(() => {
-                this._ballOwner = null;
-                this._animBall(goalX, goalY, shotMs, true);
-                this.anim.animateMove(scorer, sv.pitchX, sv.pitchY,
-                    this._clamp(goalX + (team === 'player' ? -7 : 7)), this._clamp(goalY), 680);
-            }, 220);   // delay synced with wind-up
-        } else {
-            this._ballOwner = null;
-            const shotMs = this._ballDurationMs(30, MatchFlow.BALL_SHOT_MPS);
-            this._animBall(goalX, goalY, shotMs, true);
+            const dist = Math.hypot(cornerX - sv.pitchX, cornerY - sv.pitchY);
+            scorerRunMs = Math.max(700, Math.min(1150, dist * 22));
+            this._move(scorer, cornerX, cornerY, scorerRunMs);
         }
 
+        // Teammates peel off to mob the scorer near the corner.
         setTimeout(() => {
             this._outfield(team).filter(id => id !== scorer)
                 .sort(() => Math.random() - 0.5).slice(0, 3)
                 .forEach(id => this._move(id,
-                    goalX + (team === 'player' ? -14 : 14) + (Math.random()-0.5)*18,
-                    goalY + (Math.random()-0.5)*24,
-                    800 + Math.random()*500));
-        }, 580);
+                    cornerX + (Math.random() - 0.5) * 20,
+                    cornerY + (Math.random() - 0.5) * 16,
+                    800 + Math.random() * 500));
+        }, 240);
 
+        // Conceding side slumps / resets shape; scoring side pushed up. _push
+        // is a parameter the restart jog-back + agent step read (no direct
+        // _reshape write).
         const opp = team === 'player' ? 'cpu' : 'player';
         this._push[opp]  = -8;
         this._push[team] =  4;
-        this._reshape(opp, 1100);
 
-        // Off-ball runs — defenders pull back (despair), non-scoring
-        // attackers join the celebration. Adds movement on both sides
-        // so the scene doesn't freeze around the scorer.
-        this._scheduleSupportRuns(opp, { kind: 'shot', anchor: { pitchX: goalX, pitchY: goalY }, dir: team === 'player' ? -1 : 1 });
-
-        // Conceding team kicks off
-        setTimeout(() => this._doKickoff(team === 'player' ? 'cpu' : 'player'), 5200);
-
-        // Total real-ms: 220 raw setTimeout + ball travel + scorer
-        // follow-through + 580 ms delayed teammate runs. Cover the
-        // longest chain so the next event ticks fires after the
-        // celebration runs land.
-        if (scorer != null && this._vis(scorer)) {
-            const sv = this._vis(scorer);
-            const shotDist = Math.hypot(goalX - sv.pitchX, goalY - sv.pitchY);
-            const shotMs   = this._ballDurationMs(shotDist, MatchFlow.BALL_SHOT_MPS);
-            return 220 + Math.max(this._ms(shotMs), this._ms(680))
-                  + 580 + this._ms(1300) + 60;
-        }
-        return 220 + this._ms(this._ballDurationMs(30, MatchFlow.BALL_SHOT_MPS))
-             + 580 + this._ms(1300) + 60;
+        // Kickoff is the V5 walker's job — it fires walker.kickoff(oppTeam)
+        // the instant this promise resolves. Cover the longest celebration
+        // chain (scorer run, or the delayed mobbing) so the restart starts
+        // after the celebration lands rather than cutting through it.
+        return Math.max(this._ms(scorerRunMs), 240 + this._ms(1300)) + 60;
     }
 
     // CM 03/04-style take-on. The carrier looks into their vision cone, picks
@@ -2435,7 +3077,13 @@ class MatchFlow {
     // so the visual stays minimal — matching the pre-feature MatchFlow that
     // had no dribble handler at all.
     _evDribble({ dribbler, team, success = true }) {
-        const rich = this.engineVersion === 'V3' || this.engineVersion === 'V4';
+        // Rich event animations (dribble advances past the defender, header
+        // jump, GK 1-on-1). Always on when the V5 walker is driving — it's
+        // the single engine now, so this must NOT depend on a stale legacy
+        // drift-version flag (a leftover 'V1'/'V2' in localStorage was making
+        // dribbles take the no-advance fallback → the carrier never got past
+        // his man and re-took-on the same defender forever).
+        const rich = (this.engineVersion === 'V3') || (this._walker != null);
         if (!rich) {
             // Simple V1/V2 path: resolve a dribbler id (sim or nearest-to-ball
             // fallback) and just bring the ball to them.
@@ -2579,7 +3227,13 @@ class MatchFlow {
     // jump choreography. V3/V4 only — earlier engines have no header
     // visual at all (previous behavior).
     _evHeader({ crosser, headerer, team, attacking = true, x, y }) {
-        const rich = this.engineVersion === 'V3' || this.engineVersion === 'V4';
+        // Rich event animations (dribble advances past the defender, header
+        // jump, GK 1-on-1). Always on when the V5 walker is driving — it's
+        // the single engine now, so this must NOT depend on a stale legacy
+        // drift-version flag (a leftover 'V1'/'V2' in localStorage was making
+        // dribbles take the no-advance fallback → the carrier never got past
+        // his man and re-took-on the same defender forever).
+        const rich = (this.engineVersion === 'V3') || (this._walker != null);
         if (!rich) return;
 
         // Resolve crosser — wide player; fall back to nearest to ball.
@@ -2634,7 +3288,7 @@ class MatchFlow {
         // Header strike — small upward "jump" jiggle + ball departs
         // toward goal mouth. Outcome is owned by the sim (goal/save/miss).
         const headDist = Math.hypot(goalX - meetX, goalY - meetY);
-        const headMs   = this._ballDurationMs(headDist, MatchFlow.BALL_SHOT_MPS);
+        const headMs   = this._ballDurationMs(headDist, MatchFlow.BALL_HEADER_MPS);
         setTimeout(() => {
             this._move(hdId, meetX, meetY - 1.5, 110);   // jump up
             setTimeout(() => this._move(hdId, meetX, meetY, 120), 130); // land
@@ -2679,7 +3333,13 @@ class MatchFlow {
     // play the choreography. V3-only — V1/V2 leave the resolution to the
     // subsequent goal/save event (no GK rush animation).
     _evOneOnOne({ striker, team }) {
-        const rich = this.engineVersion === 'V3' || this.engineVersion === 'V4';
+        // Rich event animations (dribble advances past the defender, header
+        // jump, GK 1-on-1). Always on when the V5 walker is driving — it's
+        // the single engine now, so this must NOT depend on a stale legacy
+        // drift-version flag (a leftover 'V1'/'V2' in localStorage was making
+        // dribbles take the no-advance fallback → the carrier never got past
+        // his man and re-took-on the same defender forever).
+        const rich = (this.engineVersion === 'V3') || (this._walker != null);
         if (!rich) return;
         if (striker == null || !this._vis(striker)) {
             const fwds = this._outfield(team);
@@ -2727,25 +3387,31 @@ class MatchFlow {
     // visually together. The vertical sine "bob" stays — it's the gait,
     // not the trajectory.
     _animBallJuggle(toPX, toPY, ms = 360) {
+        // Phase 1: route through walker.ball so the frame loop is the
+        // sole painter. The legacy rAF tween here wrote to SVG cx/cy
+        // directly each frame — but the frame loop's _ballFrameTick
+        // ALSO writes cx/cy from walker.ball state every frame, so the
+        // two competing writers produced the visible "jogging" jitter.
+        // Walker.moveBall does a clean tween in the integrated path.
+        // The vertical bob (a ~3 px "carrier steps" jiggle) is dropped
+        // — the simpler smooth roll reads better in the unified layer.
+        ms = this._ms(ms);
+        const walker = this._walker || (window.sim && window.sim.walker);
+        if (walker?.moveBall) {
+            walker.moveBall(toPX, toPY, ms);   // arc:false — carry stays grounded
+            return;
+        }
+        // Fallback: legacy SVG-direct tween for callers without walker.
         if (this._ballCancel) this._ballCancel();
         const ball = this.pitch.ballElement;
         if (!ball) return;
-        ms = this._ms(ms);
-
+        this.pitch?.setBallLift?.(0);
         const fromX = parseFloat(ball.getAttribute('cx'));
         const fromY = parseFloat(ball.getAttribute('cy'));
         const to    = this.pitch.getPixelCoords(toPX, toPY);
-
         let dead = false, raf = null;
-        this._ballCancel = () => {
-            dead = true;
-            if (raf) cancelAnimationFrame(raf);
-            this._ballCancel = null;
-        };
-
+        this._ballCancel = () => { dead = true; if (raf) cancelAnimationFrame(raf); this._ballCancel = null; };
         const t0 = performance.now();
-        // Two full juggle bumps over the duration, ~3px each. Linear t
-        // so the ball travels in lockstep with the carrier's linear run.
         const tick = now => {
             if (dead) return;
             const t   = Math.min((now - t0) / ms, 1);
@@ -2808,6 +3474,7 @@ class MatchFlow {
             const arcH = 10 * Math.sin(Math.PI * tRaw);
             ball.setAttribute('cx', x);
             ball.setAttribute('cy', y - arcH);
+            this.pitch?.setBallLift?.(arcH, x, y);
             if (tRaw < 1) raf = requestAnimationFrame(tick);
             else          this._ballCancel = null;
         };
@@ -2838,8 +3505,6 @@ class MatchFlow {
         // arrives at the keeper / post then bounces back into play).
         const goalX  = team === 'player' ? 95 : 5;
         const goalY  = 50 + (Math.random() - 0.5) * 14;
-
-        this._triggerRun(team, 1600);
 
         this._ballTo(attId, 240);
         setTimeout(() => {
@@ -2893,7 +3558,6 @@ class MatchFlow {
         this._scheduleSupportRuns(team, { kind: 'shot', anchor });
         this._scheduleSupportRuns(opp,  { kind: 'turnover', anchor });
 
-        this._snapFwdsOnside(team);
         this._applyPush(team, -3);
 
         // 230 raw setTimeout + 410 ball-wide travel (scaled).
@@ -2964,7 +3628,6 @@ class MatchFlow {
         this._scheduleSupportRuns(team,   { kind: 'shot', anchor: { pitchX: shotX, pitchY: shotY } });
         this._scheduleSupportRuns(oppBar, { kind: 'turnover', anchor: { pitchX: shotX, pitchY: shotY } });
 
-        this._snapFwdsOnside(team);
         this._applyPush(team, -2);
 
         // Post chain ends earlier (580 + 360) than crossbar
@@ -2987,7 +3650,375 @@ class MatchFlow {
         return best;
     }
 
-    _evSave({ team, x, y }) {
+    // ─── Shot visual ────────────────────────────────────────────
+    // Plays the full shot animation chain — wind-up, ball flight,
+    // outcome-specific tail. The simulator's `shotEvent` resolves
+    // EVERYTHING up-front (trajectory, blocker, save) and passes
+    // the pre-rolled outcome here; we just animate it.
+    //
+    // Inputs:
+    //   shooter     — slot id of the player taking the shot
+    //   shotOrigin  — { x, y } where they strike the ball
+    //   endPoint    — { x, y } where the ball ENDS UP (goal mouth /
+    //                 wide point / over the bar / blocker foot)
+    //   outcome     — 'goal' | 'saved' | 'parried' | 'blocked' |
+    //                 'wide' | 'over'
+    //   blockedAt   — { x, y } where the defender intercepts (only
+    //                 set when outcome='blocked')
+    //   blockerId   — slot id of the blocking defender
+    _evShot({ team, shooter, shotOrigin, endPoint, outcome, blockedAt, blockerId, parryDest, mps }) {
+        if (!team) return;
+        const attTeam = team;
+        const defTeam = team === 'player' ? 'cpu' : 'player';
+        const sign = team === 'player' ? 1 : -1;
+        const shooterV = shooter != null ? this._vis(shooter) : null;
+        const ox = shotOrigin?.x ?? shooterV?.pitchX;
+        const oy = shotOrigin?.y ?? shooterV?.pitchY;
+        if (ox == null || oy == null) return;
+
+        // Plant the ball at the shooter and freeze them on the ID
+        // so the drift tick doesn't yank them mid-animation.
+        if (shooter != null) {
+            this._ballOwner = shooter;
+            this._animBall(ox, oy, 80);
+            // Wind-up — short step back toward own goal.
+            this._move(shooter, ox - sign * 1.4, oy, 180);
+        } else {
+            this._ballOwner = null;
+            this._animBall(ox, oy, 80);
+        }
+
+        // The actual "where the ball flies first" — to the blocker's
+        // foot if blocked, otherwise straight to the resolved endPoint.
+        const flightTo = (outcome === 'blocked' && blockedAt)
+            ? blockedAt
+            : endPoint;
+        if (!flightTo) return;
+
+        const shotDist = Math.hypot(flightTo.x - ox, flightTo.y - oy);
+        const shotMps  = mps || MatchFlow.BALL_SHOT_MPS;   // per-shooter power
+        const shotMs   = this._ballDurationMs(shotDist, shotMps);
+
+        setTimeout(() => {
+            this._ballOwner = null;
+            const isOverOrWide = outcome === 'over' || outcome === 'wide';
+            // GK dive — fires at the instant of strike (parallel with
+            // ball flight) so the keeper visibly anticipates the shot.
+            // On-target dives go to the ball's y-arrival; off-target
+            // get a half-committed step that doesn't reach.
+            const gkId = defTeam === 'player' ? 0 : 100;
+            const gkV0 = this._vis(gkId);
+            if (gkV0) {
+                const gkLineX = defTeam === 'player' ? 6 : 94;
+                let diveX, diveY, diveMs;
+                if (outcome === 'goal' || outcome === 'saved' || outcome === 'parried') {
+                    // Full commit to the ball's path — reaches by the
+                    // time the ball does.
+                    diveX = this._clamp(gkLineX + (team === 'player' ? 1 : -1));
+                    diveY = this._clamp(flightTo.y);
+                    diveMs = Math.min(shotMs, 360);
+                } else {
+                    // Half-step — GK starts the dive but the ball is
+                    // already going past them.
+                    diveX = this._clamp(gkLineX);
+                    diveY = this._clamp(gkV0.pitchY + (flightTo.y - gkV0.pitchY) * 0.4);
+                    diveMs = 220;
+                }
+                this.anim.animateMove(gkId, gkV0.pitchX, gkV0.pitchY, diveX, diveY, diveMs);
+            }
+            // Ball flight: physics for wide/over (ball continues past
+            // the byline naturally + arcs over the bar). Linear arc
+            // for on-target outcomes — GK timing depends on the ball
+            // arriving at flightTo at a known moment.
+            const walker = this._walker || (window.sim && window.sim.walker);
+            if (isOverOrWide && walker?.shootPhysical) {
+                // Aim slightly PAST the endpoint so friction lets the
+                // ball naturally pass through the byline and slow.
+                const overshoot = 8;
+                const dx = flightTo.x - ox, dy = flightTo.y - oy;
+                const dist = Math.hypot(dx, dy) || 1;
+                const ux = dx / dist, uy = dy / dist;
+                const aimX = flightTo.x + ux * overshoot;
+                const aimY = flightTo.y + uy * overshoot;
+                walker.placeBall(ox, oy);   // ensure starting point is the strike spot
+                walker.shootPhysical(aimX, aimY, {
+                    // Struck-shot speed scales with the shooter's power: the
+                    // physics power (u/s) ≈ shotMps × ~4.7 to match the strike.
+                    power: Math.max(55, shotMps * 4.7),
+                    height: outcome === 'over' ? 2.0 : 0.7,
+                    friction: 22,
+                    stopAtPitchExit: true,
+                });
+            } else {
+                // Driven low for on-target, slightly more for "wide"
+                // that stays low. arcH tuning preserved.
+                const shotArcH = outcome === 'goal'   ? 0.5
+                              : outcome === 'saved'  ? 0.45
+                              : outcome === 'parried'? 0.45
+                              : outcome === 'blocked'? 0.30
+                              :                        0.6;
+                this._animBall(flightTo.x, flightTo.y, shotMs, true, shotArcH);
+            }
+            // Shooter follow-through — small drift in the shot
+            // direction so the dot doesn't snap to a halt.
+            // Use _move (reads CURRENT pos) instead of anim.animateMove
+            // with a static fromX/fromY — otherwise the shooter
+            // teleports back from their wind-up step to (ox, oy) before
+            // animating forward (visible snap).
+            if (shooter != null) {
+                this._move(
+                    shooter,
+                    this._clamp(ox + sign * 2.5),
+                    this._clamp(oy),
+                    520,
+                );
+            }
+
+            // ── Per-outcome tail animations ─────────────────────
+            const tailDelay = shotMs + 40;
+
+            if (outcome === 'goal') {
+                // Existing goal celebration: support runs, push.
+                setTimeout(() => {
+                    const goalX = team === 'player' ? 97 : 3;
+                    this._outfield(team).filter(id => id !== shooter)
+                        .sort(() => Math.random() - 0.5).slice(0, 3)
+                        .forEach(id => this._move(id,
+                            goalX + (team === 'player' ? -14 : 14) + (Math.random() - 0.5) * 18,
+                            flightTo.y + (Math.random() - 0.5) * 24,
+                            800 + Math.random() * 500));
+                    const opp = team === 'player' ? 'cpu' : 'player';
+                    this._push[opp]  = -8;   // parameter — agent/restart realise the shape
+                    this._push[team] =  4;
+                }, tailDelay);
+            } else if (outcome === 'saved' || outcome === 'parried') {
+                // GK reaches and gathers (catch) or deflects (parry).
+                const gkId = defTeam === 'player' ? 0 : 100;
+                const gkV = this._vis(gkId);
+                if (gkV) {
+                    this.anim.animateMove(
+                        gkId, gkV.pitchX, gkV.pitchY,
+                        flightTo.x + (team === 'player' ? -2 : 2),
+                        flightTo.y,
+                        Math.min(shotMs, 380),
+                    );
+                }
+                if (outcome === 'parried') {
+                    // PHYSICS-DRIVEN parry. Compute the rebound vector
+                    // off the GK's circle, apply energy loss, then hand
+                    // off to _animBallPhysics for the rest. Pitch walls
+                    // and goal mouth are real obstacles.
+                    setTimeout(() => {
+                        const pd = parryDest || {
+                            x: flightTo.x + (team === 'player' ? -4 : 4),
+                            y: flightTo.y + (Math.random() - 0.5) * 8,
+                            kind: 'spill',
+                        };
+
+                        // GK position is where the parry happened. The
+                        // ball's contact point is on the surface of
+                        // the GK's circle, offset toward the parry
+                        // destination (this is the GK's "intent" —
+                        // where they pushed the ball).
+                        const gkV2 = this._vis(gkId) || { pitchX: flightTo.x, pitchY: flightTo.y };
+                        const gkRadius = 1.2;
+                        let normX = pd.x - gkV2.pitchX;
+                        let normY = pd.y - gkV2.pitchY;
+                        const normMag = Math.hypot(normX, normY) || 1;
+                        normX /= normMag; normY /= normMag;
+                        // Ball departs from the surface of the GK
+                        // circle along the normal (their hand position).
+                        const startX = gkV2.pitchX + normX * (gkRadius + 0.2);
+                        const startY = gkV2.pitchY + normY * (gkRadius + 0.2);
+
+                        // Rebound velocity = incoming speed × elasticity,
+                        // direction = the surface normal (the GK's hand
+                        // direction). 0.40 = 60 % energy lost in contact.
+                        const elasticity = 0.40;
+                        // For a "corner" intent, give a small extra
+                        // outward kick (GK actively shoves it past the
+                        // post) so the ball clears the byline cleanly.
+                        const intentBoost = pd.kind === 'corner' ? 1.25 : 1.0;
+                        const reboundSpeed = MatchFlow.BALL_SHOT_MPS * elasticity * intentBoost;
+                        const vX = normX * reboundSpeed;
+                        const vY = normY * reboundSpeed;
+
+                        // Unified physics — go through walker.ball so
+                        // the rebound, wall bounces, and goal-mouth
+                        // absorber all live in one place (the frame
+                        // loop's physics integrator).
+                        const walker = this._walker || (window.sim && window.sim.walker);
+                        if (walker?.startBallPhysics) {
+                            walker.placeBall(startX, startY);
+                            // Scale rebound velocity to u/s. BALL_SHOT_MPS
+                            // is 18 m/s ≈ 18 u/s, but the integrator now
+                            // uses physical units (displacement = v×dt)
+                            // so we bump the parry rebound to a visually
+                            // appropriate ~30 u/s.
+                            const SPEED_SCALE = 4.5;
+                            walker.startBallPhysics(vX * SPEED_SCALE, vY * SPEED_SCALE, {
+                                vz: 18,          // upward kick from contact (u/s)
+                                z: 1.5,          // ball at GK's hand height
+                                friction: 22,
+                                gravity: 40,     // softer gravity — ball travels
+                                bounce: 0.45,
+                                bounceZ: 0.35,
+                                maxMs: 3500,
+                                stopAtPitchExit: false,
+                                goalMouth: {
+                                    side: team === 'player' ? 'left' : 'right',
+                                    yMin: 46, yMax: 54,
+                                },
+                            });
+                        } else {
+                            // Fallback for scenarios that lack a walker.
+                            this._animBallPhysics(
+                                { x: startX, y: startY },
+                                { x: vX, y: vY },
+                                {
+                                    friction: 22,
+                                    maxMs: 3500,
+                                    bounce: 0.45,
+                                    goalMouth: {
+                                        side: team === 'player' ? 'away' : 'home',
+                                        yMin: 46, yMax: 54,
+                                    },
+                                },
+                            );
+                        }
+                    }, tailDelay);
+                }
+            } else if (outcome === 'blocked' && blockerId != null) {
+                // Defender plants a foot, ball deflects out 4-8 units.
+                const bv = this._vis(blockerId);
+                if (bv) {
+                    // Brief plant — defender holds position with a tiny shimmy.
+                    this._move(blockerId, bv.pitchX, bv.pitchY, 220);
+                }
+                setTimeout(() => {
+                    const deflectX = flightTo.x - sign * (4 + Math.random() * 4);
+                    const deflectY = flightTo.y + (Math.random() - 0.5) * 10;
+                    this._animBall(this._clamp(deflectX), this._clamp(deflectY), 320);
+                }, tailDelay);
+            } else if (outcome === 'wide') {
+                // Ball continues past the goal line wide.
+                setTimeout(() => {
+                    const wideX = team === 'player' ? 100 : 0;
+                    const wideY = flightTo.y + (flightTo.y < 50 ? -3 : 3);
+                    this._animBall(wideX, this._clamp(wideY, 0, 100), 220);
+                }, tailDelay);
+            } else if (outcome === 'over') {
+                // No additional travel — endPoint y is already off the
+                // goal frame. Just leave the ball there briefly.
+            }
+
+            // Off-ball reactions for all on-target outcomes.
+            if (outcome === 'goal' || outcome === 'saved' || outcome === 'parried' || outcome === 'blocked') {
+                this._scheduleSupportRuns(attTeam, { kind: 'shot', anchor: { pitchX: flightTo.x, pitchY: flightTo.y } });
+                if (outcome !== 'goal') {
+                    this._scheduleSupportRuns(defTeam, { kind: 'turnover', anchor: { pitchX: flightTo.x, pitchY: flightTo.y } });
+                }
+            }
+        }, 220);
+
+        // Return the full visual duration so the outer event tick
+        // gaps correctly. Wind-up (220) + flight + tail (~600 ms).
+        return 220 + shotMs + 600 + 60;
+    }
+
+    // ─── Goal kick ──────────────────────────────────────────────
+    // GK walks to a spot just inside their own 6-yard box, plants
+    // the ball, takes a 200 ms wind-up, then sends a long ball to
+    // around the halfway line. The simulator's pursuit pipeline
+    // (via the ball-loose race fired here) picks who recovers.
+    _evGoalKick({ team, landX, landY }) {
+        if (!team) return;
+        const gkId = team === 'player' ? 0 : 100;
+        const gkV = this._vis(gkId);
+        if (!gkV) return;
+
+        // Kick spot — a few units in front of own goal, central y.
+        const kickX = (typeof Pitch !== 'undefined')
+            ? Pitch.fromOwnGoal(team, 6)
+            : (team === 'player' ? 6 : 94);
+        const kickY = 50;
+
+        // Caller (V5 walker) usually passes the landing zone so it
+        // can race for the recoverer at the same spot. Fall back to
+        // a randomised halfway zone if not supplied.
+        if (landX == null) landX = 50 + (team === 'player' ? 1 : -1) * (Math.random() * 6 - 3);
+        if (landY == null) landY = 30 + Math.random() * 40;
+
+        // Direction unit-vector from kick spot to landing zone — used
+        // to place the ball IN FRONT of the GK and to set up the
+        // backstep + run-up.
+        const dx = landX - kickX, dy = landY - kickY;
+        const len = Math.hypot(dx, dy) || 1;
+        const ux = dx / len, uy = dy / len;
+        const BALL_OFFSET = 1.4;            // ball sits 1.4 units in front of GK
+        const BACKSTEP   = 2.2;             // GK backsteps 2.2 units away from ball
+        const ballSpotX = kickX + ux * BALL_OFFSET;
+        const ballSpotY = kickY + uy * BALL_OFFSET;
+        const standSpotX = kickX;           // GK stands right behind ball
+        const standSpotY = kickY;
+        const backstepX  = kickX - ux * BACKSTEP;
+        const backstepY  = kickY - uy * BACKSTEP;
+
+        // Kicker decides height + power based on distance.
+        // Short kicks (<25u) → driven low. Long (>40) → high lob.
+        // Skilled keepers (high crossing/kicking) lean toward higher
+        // arcs that drop into the receiver's chest.
+        const kicker = this._walker?._playerFromSlot?.(gkId);
+        const longSkill = ((kicker?.crossing || 60) + (kicker?.kicking || kicker?.passing || 60)) / 200;
+        const dist = len;
+        let arcHeight =
+            dist < 25 ? 0.45 :
+            dist < 40 ? 1.0  :
+                        1.6;
+        // Skill bias: ±15% based on how good the keeper is at long balls.
+        arcHeight *= 0.85 + longSkill * 0.30;
+
+        // ── Phase 1 (0 ms) — place ball in front of GK + GK walks
+        //     to the kick spot at GK speed (~480 ms).
+        this._ballOwner = null;
+        this._placeBall(ballSpotX, ballSpotY);
+        this.anim.animateMove(gkId, gkV.pitchX, gkV.pitchY, standSpotX, standSpotY, 480);
+
+        // ── Phase 2 (520 ms) — backstep away from the ball (~200 ms).
+        setTimeout(() => {
+            this._move(gkId, backstepX, backstepY, 220);
+        }, 520);
+
+        // ── Phase 3 (770 ms) — run forward and strike. The kick is
+        //     the moment the GK reaches the stand spot. Player run is
+        //     fast (260 ms), then ball goes immediately.
+        setTimeout(() => {
+            this._move(gkId, standSpotX, standSpotY, 260);
+        }, 770);
+
+        // ── Phase 4 (~1030 ms) — ball flight begins as GK strikes.
+        setTimeout(() => {
+            const ballMs = this._ballDurationMs(dist, MatchFlow.BALL_SHOT_MPS);
+            // Use walker.shootBall to set arc height precisely (walker
+            // is the owner of ball state — see Phase 1 architecture).
+            const w = this._walker;
+            if (w?.shootBall) {
+                w.shootBall(landX, landY, this._ms(ballMs), arcHeight);
+            } else {
+                this._animBall(landX, landY, ballMs, true);
+            }
+            // Push the kicking team's shape forward + drop opp deeper.
+            this._applyPush(team, 4);
+            const opp = team === 'player' ? 'cpu' : 'player';
+            this._applyPush(opp, -2);
+        }, 1030);
+
+        // Return total animation duration so the walker can await
+        // completion before firing the loose-ball race.
+        return 1030 + this._ms(700) + 60;
+    }
+
+    _evSave({ team, x, y, shooter }) {
         if (!team) return;
         const gkId  = team === 'player' ? 0 : 100;
         const homeX = team === 'player' ? 8  : 92;
@@ -2999,12 +4030,43 @@ class MatchFlow {
         const gkCatchX = homeX + (team === 'player' ? 2 : -2);
         const gkCatchY = homeY + (Math.random() - 0.5) * 6;
 
-        this._ballOwner = null;
-        // 1) Ball travels from the shot origin → GK
-        if (x != null && y != null) {
-            this._animBall(x, y, 80);
+        // ── Shooter wind-up + shot ──────────────────────────────
+        // When the simulator passes a shooter slot, plant the ball at
+        // their feet, take a 180 ms wind-up step, then strike the ball
+        // toward the keeper. Without this branch the ball just
+        // teleports to the GK with no visible "shot" — what the user
+        // was seeing before this fix.
+        const shooterV = (shooter != null) ? this._vis(shooter) : null;
+        const sx = (x != null) ? x : (shooterV ? shooterV.pitchX : null);
+        const sy = (y != null) ? y : (shooterV ? shooterV.pitchY : null);
+
+        if (shooterV && sx != null && sy != null) {
+            this._ballOwner = shooter;
+            this._animBall(shooterV.pitchX, shooterV.pitchY, 80);
+            // Wind-up — small step back toward own goal.
+            const sign = attTeam === 'player' ? 1 : -1;
+            this._move(shooter, shooterV.pitchX - sign * 1.4, shooterV.pitchY, 180);
+            setTimeout(() => {
+                this._ballOwner = null;
+                const shotDist = Math.hypot(gkCatchX - sx, gkCatchY - sy);
+                const shotMs   = this._ballDurationMs(shotDist, MatchFlow.BALL_SHOT_MPS);
+                this._animBall(gkCatchX, gkCatchY, shotMs, true);
+                // Follow-through — shooter drifts a couple of units in
+                // the shot direction so the dot doesn't snap to a halt.
+                this.anim.animateMove(
+                    shooter,
+                    shooterV.pitchX, shooterV.pitchY,
+                    this._clamp(shooterV.pitchX + sign * 2.5),
+                    this._clamp(shooterV.pitchY),
+                    520,
+                );
+            }, 220);
+        } else if (sx != null && sy != null) {
+            this._ballOwner = null;
+            this._animBall(sx, sy, 80);
             setTimeout(() => this._animBall(gkCatchX, gkCatchY, 340, true), 90);
         } else {
+            this._ballOwner = null;
             this._animBall(gkCatchX, gkCatchY, 360, true);
         }
 
@@ -3013,9 +4075,6 @@ class MatchFlow {
             this.anim.animateMove(gkId, gkV.pitchX, gkV.pitchY,
                 gkCatchX, gkCatchY, 330);
         }
-
-        // Attack repelled — attacking FWDs drop back onside immediately
-        this._snapFwdsOnside(attTeam);
 
         // Off-ball motion — attackers contest the loose-ball area in
         // case it parries; defenders look to clear / push out.
@@ -3088,8 +4147,6 @@ class MatchFlow {
             if (outId) setTimeout(() => this._ballTo(outId, 270), 360);
         }, 350);
 
-        // Tackled team lost possession — their FWDs check run and drop back onside
-        this._snapFwdsOnside(opp);
         this._applyPush(team, 4);
 
         // 350 + 360 raw setTimeouts + 270 ball-to-receiver (scaled).
@@ -3259,8 +4316,20 @@ class MatchFlow {
             );
         };
 
-        // Taker walks to the flag.
-        moveTo(takerId, cornerX + sign * 2.5, cornerY, 620);
+        // Taker walks to the flag. The corner taker's run-up is then
+        // choreographed before the cross fires at t=1700 ms.
+        const standX = cornerX + sign * 2.5;
+        const standY = cornerY;
+        moveTo(takerId, standX, standY, 620);
+        // Backstep diagonally inward at t≈800 ms (200 ms move), then
+        // run forward to the ball at t≈1450 ms (240 ms move) so the
+        // strike happens right as _deliverCornerCross fires (1700 ms).
+        if (takerId != null) {
+            const backX = standX + sign * 1.6;          // step inside, away from flag
+            const backY = standY + (isTopFlag ? +1.0 : -1.0); // small lateral step
+            setTimeout(() => this._move(takerId, backX, backY, 200), 800);
+            setTimeout(() => this._move(takerId, standX, standY, 240), 1450);
+        }
 
         // Resolve target points from the formation shape; per-variation
         // modulation tweaks the emphasis (short-corner pulls the spot
@@ -3494,30 +4563,50 @@ class MatchFlow {
             };
         }
 
-        // ── Ball flight by variation type.
-        //   in_near  — curves TOWARD goal (in-swinger, harder for GK)
-        //   out_far  — curves AWAY from goal (out-swinger, gives header room)
-        //   pull_back — driven low, no arc
-        if (variation === 'pull_back') {
-            this._animBall(target.x, target.y, 380, false);
+        // ── Ball flight by variation type. Driven through walker
+        //    physics so the ball has true Z + curl (Magnus-like spin
+        //    bends the trajectory toward / away from goal).
+        //   in_near  — in-swinger, curls toward the goal mouth
+        //   out_far  — out-swinger, curls away from the GK
+        //   pull_back — driven low to the edge, no curl
+        const walker = this._walker || (window.sim && window.sim.walker);
+        if (walker?.shootPhysical) {
+            walker.placeBall(cornerX, cornerY);
+            if (variation === 'pull_back') {
+                walker.shootPhysical(target.x, target.y, {
+                    power: 65, height: 0.25, friction: 20,
+                    stopAtPitchExit: false,
+                });
+            } else {
+                const taker = this._playerInfo?.[takerId];
+                const crossSkill = (taker?.crossing || 60);
+                // Curl sign: positive curls one way, negative the
+                // other. Renderer applies it perpendicular to velocity
+                // (u/s² acceleration).
+                const baseCurl = variation === 'in_near' ? 90 : -90;
+                const curl = baseCurl * (0.6 + (crossSkill - 50) * 0.012) * sign;
+                walker.shootPhysical(target.x, target.y, {
+                    power: 60,
+                    height: 1.3,
+                    curl,
+                    friction: 18,
+                    stopAtPitchExit: false,
+                });
+            }
         } else {
-            // Curve magnitude depends on taker's crossing ability.
-            const taker = this._playerInfo?.[takerId];
-            const crossSkill = (taker?.crossing || 60);
-            const baseCurve = variation === 'in_near' ? -6 : 6;
-            const curveAmount = baseCurve * (0.6 + (crossSkill - 50) * 0.012) * sign;
-            this._animBallCurvedShot(cornerX, cornerY, target.x, target.y,
-                curveAmount, 540);
+            // Fallback for callers without a walker (test scenarios).
+            if (variation === 'pull_back') {
+                this._animBall(target.x, target.y, 380, false);
+            } else {
+                const taker = this._playerInfo?.[takerId];
+                const crossSkill = (taker?.crossing || 60);
+                const baseCurve = variation === 'in_near' ? -6 : 6;
+                const curveAmount = baseCurve * (0.6 + (crossSkill - 50) * 0.012) * sign;
+                this._animBallCurvedShot(cornerX, cornerY, target.x, target.y,
+                    curveAmount, 540);
+            }
         }
 
-        // FWDs burst — offside doesn't apply at corners.
-        this._fwdMode[team] = 'run';
-        if (this._fwdRunTimer[team]) clearTimeout(this._fwdRunTimer[team]);
-        this._fwdRunTimer[team] = setTimeout(() => {
-            this._fwdMode[team] = 'hold';
-            this._fwdRunTimer[team] = null;
-            this._snapFwdsOnside(team);
-        }, 2400);
         this._applyPush(team, 8);
 
         // ── Resolve the aerial contest at impact (~560 ms after the cross).
@@ -3885,12 +4974,14 @@ class MatchFlow {
         // 30 ms/unit + a 200 ms minimum for short shuffles, capped at
         // 1400 ms so a wild outlier doesn't stall the match.
         const walkMs   = Math.min(1400, 200 + Math.round(walkDist * 30));
-        // Sec-aware prep beat after the walk lands: attacking-third
-        // takers compose themselves over the ball; deep restarts are
-        // played quickly.
-        const prepBeat = sec === 'attacking_third' ? 700
-                       : sec === 'middle_third'    ? 420
-                       :                              260;
+        // Sec-aware prep beat after the walk lands. Free kicks need
+        // visible composure time — wall lineup, ref signal, taker
+        // settling over the ball. Attacking-third gets the most
+        // tension; deep restarts are quicker but still deliberate.
+        // (Goal kicks have their own choreography in _evGoalKick.)
+        const prepBeat = sec === 'attacking_third' ? 1600
+                       : sec === 'middle_third'    ? 1000
+                       :                              650;
         const kickDelay = walkMs + prepBeat;
 
         // Only the attacking-third FK gets the wall + GK setup. Other
@@ -3930,8 +5021,32 @@ class MatchFlow {
             : atkIds.slice();
 
         // Taker walks to the ball — duration scaled by distance.
+        // Then backstep + run-up just before delivery so the kick has
+        // visible momentum. Backstep direction is opposite the kick
+        // direction; run-up returns to the stand spot at impact time.
         if (takerSlotId != null) {
             this._move(takerSlotId, standX, standY, walkMs);
+            // Place ball ~1.2 units in front of the taker in the kick
+            // direction (sec-dependent: attacking-third arcs toward the
+            // box, mid/own-third pass forward).
+            const kickDirX = sec === 'attacking_third'
+                ? (team === 'player' ? 1 : -1)
+                : (team === 'player' ? 1 : -1);
+            const ballSpotX = bx + kickDirX * 0;     // ball stays at foul spot
+            const ballSpotY = by;
+            // Backstep ~1.6 units AWAY from kick direction.
+            const backStepX = standX - kickDirX * 1.6;
+            const backStepY = standY;
+            // Run-up — back to stand spot, ending right at strike time.
+            const RUN_MS = 240;
+            const BACK_MS = 200;
+            // Timing: walkMs → arrived. Then backstep starts a beat after.
+            const backStart  = walkMs + 120;
+            const backFinish = backStart + BACK_MS;
+            const runStart   = kickDelay - RUN_MS;
+            setTimeout(() => this._move(takerSlotId, backStepX, backStepY, BACK_MS), backStart);
+            setTimeout(() => this._move(takerSlotId, standX, standY, RUN_MS),
+                Math.max(backFinish + 60, runStart));
         }
         // Decoy / dummy run alongside the taker — short delivery
         // option in mid / own third.
@@ -3969,13 +5084,6 @@ class MatchFlow {
                 targetY = 33 + Math.random() * 34;
                 ballMs  = 540;
                 ballArc = true;
-                this._fwdMode[team] = 'run';
-                if (this._fwdRunTimer[team]) clearTimeout(this._fwdRunTimer[team]);
-                this._fwdRunTimer[team] = setTimeout(() => {
-                    this._fwdMode[team]     = 'hold';
-                    this._fwdRunTimer[team] = null;
-                    this._snapFwdsOnside(team);
-                }, 2600);
                 this._applyPush(team, 5);
                 postKick = 580;
             } else if (sec === 'middle_third') {
@@ -4003,7 +5111,13 @@ class MatchFlow {
                 postKick = 320;
             }
 
-            this._animBall(targetX, targetY, ballMs, ballArc);
+            // Z-attribute: dead-ball deliveries lift higher than open-
+            // play passes. Attacking-third FK = high lob into the box;
+            // mid-third = standard arc; short pass stays flat.
+            const fkArcH = sec === 'attacking_third' ? 1.5
+                         : sec === 'middle_third'    ? 1.0
+                         :                              null;
+            this._animBall(targetX, targetY, ballMs, ballArc, fkArcH);
 
             setTimeout(() => {
                 // Receiver — for attacking-third, anyone in the box.
@@ -4150,69 +5264,4 @@ class MatchFlow {
         return this._ms(380) + 60;
     }
 
-    // ─── Kickoff reset ────────────────────────────────────────────────────────────
-    // Players line up on their own halves, ball sits on the centre spot, all movement
-    // is suspended until the kick is actually taken (~1500 ms later).
-
-    _doKickoff(kickoffTeam = 'player') {
-        // Freeze state
-        this._kickoffMode = true;
-        ['player', 'cpu'].forEach(t => {
-            if (this._fwdRunTimer[t]) { clearTimeout(this._fwdRunTimer[t]); this._fwdRunTimer[t] = null; }
-            this._fwdMode[t] = 'hold';
-        });
-        this._push.player = 0;
-        this._push.cpu    = 0;
-        this._ballOwner   = null;
-
-        // Position each team in its own half. Two attackers from the kicking team stand
-        // in the centre circle on their own side (the spot + a support).
-        this._positionForKickoff(kickoffTeam);
-
-        // Ball on the centre spot.
-        this._animBall(50, 50, 580);
-
-        // After the setup delay, the kick is taken: short pass between the two takers,
-        // and normal movement resumes.
-        setTimeout(() => this._releaseKickoff(kickoffTeam), 1500);
-    }
-
-    _positionForKickoff(kickoffTeam) {
-        // Pick two forwards from the kicking team as the kick-off takers.
-        const takerIds = this._fwdIds(kickoffTeam).slice(0, 2);
-
-        ['player', 'cpu'].forEach(team => {
-            const isPlayer = team === 'player';
-            this._ids(team).forEach(id => {
-                const home = this._home.get(id);
-                const v = this._vis(id);
-                if (!home || !v) return;
-
-                let targetX, targetY;
-                if (takerIds.includes(id)) {
-                    // Centre-circle position for the takers (on their own side of halfway).
-                    const slot = takerIds.indexOf(id);
-                    targetX = isPlayer ? 48 : 52;
-                    targetY = slot === 0 ? 48 : 52;
-                } else {
-                    // Everyone else is clamped to their own half. Preserves their lateral lane.
-                    targetX = isPlayer ? Math.min(48, home.x) : Math.max(52, home.x);
-                    targetY = home.y;
-                }
-                this.anim.animateMove(id, v.pitchX, v.pitchY, targetX, targetY, 700 + Math.random() * 250);
-            });
-        });
-    }
-
-    _releaseKickoff(kickoffTeam) {
-        this._kickoffMode = false;
-        // Two takers play a short pass to start the match
-        const takerIds = this._fwdIds(kickoffTeam).slice(0, 2);
-        if (takerIds.length >= 2) {
-            this._ballTo(takerIds[0], 200);
-            setTimeout(() => this._ballTo(takerIds[1], 320), 250);
-        } else if (takerIds[0] != null) {
-            this._ballTo(takerIds[0], 200);
-        }
-    }
 }

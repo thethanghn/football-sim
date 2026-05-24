@@ -1,3 +1,3617 @@
+/**
+ * Carrier-pursuit system.
+ *
+ * On ball reception, the carrier gets a tempo-derived `timeOnBall`
+ * window. We pre-roll the next event, compute where the carrier
+ * needs to be when it fires, then geometrically project opposing
+ * players onto that path to find committed pursuers. Each pursuer
+ * gets an interception roll. The result is a single committed
+ * outcome — no reactive polling, no mid-window event-loop races.
+ *
+ * Live engine: schedules animations and timers.
+ * NonLive engine: runs the same decision pipeline synchronously
+ * (no setTimeout, no animation) and applies the outcome directly.
+ *
+ * See `carrier-pursuit-design.md` for the full model.
+ */
+
+const PURSUIT_TUNING = {
+    sphere: {
+        base: 6.0,
+        scale: 0.10,
+        min: 3.0,
+        max: 12.0,
+        pressMul: { high: 1.20, normal: 1.00, low: 0.85 },
+    },
+    tempo: {
+        base: 1200,
+        tempoMul: { high: 0.60, normal: 1.00, low: 1.40 },
+        passingScale: 0.005,
+        composureScale: 0.008,
+        min: 400,
+        max: 2800,
+    },
+    speed: { scale: 0.20 },
+    intercept: {
+        hold: 0.08,
+        shortPass: 0.10,
+        longPass: 0.20,
+        throughBall: 0.25,
+        dribble: 0.30,
+        carry: 0.18,
+        cross: 0.15,
+        shot: 0,
+        laneBonus: 0.05,
+        stackBonus: 0.02,
+    },
+    challenge: {
+        foulRate: 0.15,
+        looseRate: 0.25,
+        cleanRate: 0.60,
+        carrierStunMs: 200,
+    },
+};
+
+// Coarse formation-aware position table for the NonLive fallback —
+// used when matchFlow isn't mounted, so we can still compute sphere
+// overlaps and line projections without live coords. Player team
+// attacks RIGHT (high x); cpu team is mirrored at call time.
+const ROLE_POS = {
+    GK:  { x: 6,  y: 50 },
+    SW:  { x: 15, y: 50 },
+    CB:  { x: 22, y: 50 },
+    LB:  { x: 28, y: 18 },
+    RB:  { x: 28, y: 82 },
+    LWB: { x: 36, y: 12 },
+    RWB: { x: 36, y: 88 },
+    CDM: { x: 38, y: 50 },
+    CM:  { x: 50, y: 50 },
+    LM:  { x: 52, y: 22 },
+    RM:  { x: 52, y: 78 },
+    CAM: { x: 64, y: 50 },
+    LW:  { x: 74, y: 18 },
+    RW:  { x: 74, y: 82 },
+    ST:  { x: 80, y: 45 },
+    CF:  { x: 80, y: 55 },
+};
+
+// ─── V5: expected threat (xT) ──────────────────────────────────
+// Position-only scoring potential. Returns expected probability of
+// scoring (within the next ~5 actions) if `side` has the ball at
+// (x, y). Function form rather than a hand-tuned 12×8 grid so we
+// can inspect / tune it inline; replace with empirically-calibrated
+// grid once NonLive sweeps give us transition data.
+//
+// Shape:
+//   base curve: cubic ramp from own-goal (0.005) to opp-goal (0.40)
+//   y bonus: central positions worth more, weighted by attacking depth
+//             (peripherally wide at halfway ≈ same; wide at edge of opp
+//              box ≈ half the value of central)
+//
+// Reference: roughly matches Karun Singh's published 12×8 grid from
+// StatsBomb Premier League data, smoothed into a closed-form function.
+function xtValue(x, y, side) {
+    const xc = Math.max(0, Math.min(100, x));
+    const yc = Math.max(0, Math.min(100, y));
+    const fwdX = side === 'player' ? xc : 100 - xc;
+    const xN = fwdX / 100;                 // 0 own goal, 1 opp goal
+    const yOffset = Math.abs(yc - 50) / 50; // 0 center, 1 touchline
+    const base = 0.005 + 0.395 * Math.pow(xN, 3.0);
+    const centerMult = 1.0 - yOffset * 0.55 * xN;
+    return base * centerMult;
+}
+
+// xG approximation — expected goal probability for a SHOT taken
+// from (x, y). Differs from xT in that this measures "this exact
+// strike, right now" not "expected score within 5 events".
+function xgShot(carrierPos, side, finishing, blockerCount, gkInReach) {
+    const goalX = side === 'player' ? 100 : 0;
+    const goalY = 50;
+    const dist = Math.hypot(goalX - carrierPos.x, goalY - carrierPos.y);
+    // Base falls off exponentially with distance — ~0.5 at 0 units,
+    // 0.18 at 12, 0.07 at 25, 0.01 at 50.
+    let xg = 0.5 * Math.exp(-dist / 12);
+    // Finishing scales the result (0.7× for a 40 finisher, 1.5× for 100).
+    xg *= 0.5 + (finishing / 100);
+    // Each blocker between shooter and goal halves the chance (roughly).
+    if (blockerCount > 0) xg *= Math.pow(0.55, blockerCount);
+    // GK within reach further dampens.
+    if (gkInReach) xg *= 0.6;
+    return Math.max(0.005, Math.min(0.85, xg));
+}
+
+class V5Walker {
+    constructor(simulator) {
+        this.sim = simulator;
+
+        // Walker-owned state. Initialised in `run()`; defaults here so
+        // tests / debug-tools can instantiate without crashing.
+        this.matchTime = 0;
+        this.currentCarrier = null;
+        this.possessions = [];
+        this.currentPossession = null;
+        this.possessionId = 0;
+        this.decisionLog = [];
+        this.holdStreak = 0;
+        this.halfTimeFired = false;
+        this.lastSubCheck = 0;
+        this.recoveryGraceUntil = {};
+        // Single-writer guard: the current legitimate move source ('agent' |
+        // 'deadball' | null) plus an 'event'-animation depth counter.
+        // _debugWrites=true logs any un-declared (puppet) move. See movePlayer.
+        this._moveSource = null;
+        this._eventWriteDepth = 0;   // >0 while an event animation owns motion
+        this._debugWrites = false;
+        // Dead-ball phase (set-piece setup/taking). While true the off-ball
+        // agent sweep is suspended — players just wait for play to resume.
+        this._deadball = false;
+
+        // ─── Canonical player state (Phase 2: V5 owns positions) ───
+        // Map from slot id → PlayerState. Renderer reads this every
+        // frame and paints. Only walker mutators write to it.
+        //   x, y       current pitch position (0..100)
+        //   from / to  animation endpoints + wall-time stamps
+        //   state      'idle'|'walking'|'running'|'sprinting'|'celebrating'
+        //   seq        bumped per mutation
+        this.players = {};
+
+        // ─── Canonical ball state (Phase 1: V5 owns ball position) ──
+        // Walker is the single source of truth for where the ball is
+        // and where it's going. The renderer reads this every frame
+        // and paints accordingly — it never mutates these fields.
+        //   x, y           current pitch position (0..100)
+        //   from / to      animation endpoints + wall-time stamps
+        //   arc            shot/cross arc on top of the tween
+        //   ownerId        slot ID if the ball is glued to a carrier
+        //   physics        non-null while the parry/loose-ball physics
+        //                  sim is running; renderer integrates it
+        //   seq            bumped on every mutation; cancels in-flight
+        //                  tweens / physics sims
+        this.ball = {
+            x: 50, y: 50,
+            from: null, to: null,
+            arc: false,
+            arcHeight: 0,        // 0 = ground, 1 = standard, 1.6 = high lob
+            ownerId: null,
+            physics: null,
+            seq: 0,
+        };
+    }
+
+    // ─── Ball mutators (Phase 1) ────────────────────────────────────
+    // The ONLY way to move the ball. Renderer reads walker.ball every
+    // frame; no other code may write ball position.
+
+    // Teleport — no animation. Used for dead-ball restarts (kickoff,
+    // goal-kick land spot, parry physics start).
+    placeBall(x, y) {
+        const b = this.ball;
+        b.seq++;
+        b.x = x; b.y = y;
+        b.from = null; b.to = null;
+        b.physics = null;
+        b.ownerId = null;
+    }
+
+    // Animated ball move (pass / roll / dead-ball-to-spot snap).
+    // `ms` is wall-time duration; renderer interpolates from current
+    // position to (toX, toY) over that span with cubic ease-out.
+    //
+    // `opts.arc` — true for a lofted trajectory.
+    // `opts.arcHeight` — height multiplier (1.0 = standard parabola,
+    //                     ~0.3 = driven low, ~1.7 = lobbed high).
+    //                     Default 1.0 when `arc` is true.
+    moveBall(toX, toY, ms, opts = {}) {
+        const b = this.ball;
+        b.seq++;
+        const t0 = (typeof performance !== "undefined" ? performance.now() : Date.now());
+        b.from = { x: b.x, y: b.y, t: t0 };
+        b.to   = { x: toX, y: toY, t: t0 + Math.max(1, ms) };
+        b.arc  = !!opts.arc;
+        b.arcHeight = opts.arcHeight != null
+            ? opts.arcHeight
+            : (opts.arc ? 1.0 : 0);
+        b.physics = null;
+        b.ownerId = null;
+    }
+
+    // Shorthand for a struck-ball animation. `height` is the arc
+    // multiplier:
+    //   'low'    = 0.35  driven shot, skimming
+    //   'normal' = 1.0   standard parabola
+    //   'high'   = 1.6   high lob (long-range goal kick, lofted pass)
+    //   number   = pass through directly
+    shootBall(toX, toY, ms, height = 'normal') {
+        const arcHeight =
+            typeof height === 'number' ? height :
+            height === 'low'  ? 0.35 :
+            height === 'high' ? 1.6 :
+                                1.0;
+        this.moveBall(toX, toY, ms, { arc: true, arcHeight });
+    }
+
+    // Attach the ball to a player. While attached, the renderer reads
+    // the player's position each frame and sets the ball there. Use
+    // when the carrier dribbles / receives / settles a pass.
+    attachBall(id) {
+        const b = this.ball;
+        b.seq++;
+        b.ownerId = id;
+        b.from = null; b.to = null;
+        b.physics = null;
+    }
+
+    // Hand off the parry/deflection physics sim to the renderer. The
+    // renderer integrates velocity + friction + wall bounces every
+    // frame, writing back to walker.ball.{x,y} each step. When the
+    // ball settles, it clears walker.ball.physics.
+    startBallPhysics(vx, vy, opts = {}) {
+        const b = this.ball;
+        b.seq++;
+        b.ownerId = null;
+        b.from = null; b.to = null;
+        b.physics = {
+            vx, vy,
+            vz: opts.vz ?? 0,
+            z:  opts.z  ?? 0,
+            friction: opts.friction ?? 22,
+            gravity:  opts.gravity  ?? 60,   // pitch-units/sec² downward
+            bounce:   opts.bounce   ?? 0.5,
+            bounceZ:  opts.bounceZ  ?? 0.45, // vertical collision damping
+            curl:     opts.curl     ?? 0,    // sideways accel (Magnus-like
+                                             //   spin, used for crosses)
+            minSpeed: opts.minSpeed ?? 0.4,
+            maxMs:    opts.maxMs    ?? 4000,
+            goalMouth: opts.goalMouth || null,
+            stopAtPitchExit: !!opts.stopAtPitchExit,
+            startT:   (typeof performance !== "undefined" ? performance.now() : Date.now()),
+            lastT:    null,
+        };
+    }
+
+    // Fire a struck-shot physics sim — like startBallPhysics but takes
+    // a TARGET point and computes the initial velocity vector +
+    // vertical lift from `power` and `height`. The ball then ballistics
+    // toward that point, continues past it under friction, bounces if
+    // it hits the ground, and stops when speed drops below minSpeed
+    // or when it crosses a goal-mouth absorber.
+    //   targetX, targetY  — pitch coords the ball's aimed at
+    //   opts.power        — initial speed in pitch-units/sec (~22 = struck)
+    //   opts.height       — z-arc multiplier (0.3 = driven low, 1.0 = std,
+    //                       1.8 = lobbed). Auto-computed initial vz.
+    //   opts.goalMouth    — { side: 'left'|'right', yMin, yMax } absorber
+    //   opts.stopAtPitchExit — true: stop when ball exits pitch (for
+    //                       wide/over so it doesn't bounce back). false:
+    //                       wall-bounce (for parry / loose-ball spills).
+    shootPhysical(targetX, targetY, opts = {}) {
+        const b = this.ball;
+        const fromX = b.x, fromY = b.y;
+        const dx = targetX - fromX, dy = targetY - fromY;
+        const dist = Math.hypot(dx, dy) || 1;
+        const ux = dx / dist, uy = dy / dist;
+        // Pitch-units PER SECOND. A struck shot covers ~100 u in
+        // ~1.4 s → power ≈ 70. (Before the unit-fix this was 22 with
+        // a hidden × 60 multiplier in the integrator — same effective
+        // speed; clearer code now.)
+        const power = opts.power ?? 70;
+        const height = opts.height ?? 1.0;
+        const peakZ = Math.min(35, dist * 0.25 * height);
+        const gravity = opts.gravity ?? 35;
+        const initialVz = Math.sqrt(2 * gravity * Math.max(0.5, peakZ));
+        this.startBallPhysics(ux * power, uy * power, {
+            vz: initialVz,
+            z: 0,
+            friction: opts.friction ?? 18,
+            gravity,
+            bounceZ: opts.bounceZ ?? 0.35,
+            bounce: opts.bounce ?? 0.4,
+            minSpeed: opts.minSpeed ?? 4,
+            maxMs: opts.maxMs ?? 5000,
+            goalMouth: opts.goalMouth || null,
+            stopAtPitchExit: opts.stopAtPitchExit !== false,  // default true
+            curl: opts.curl || 0,
+        });
+    }
+
+    // ─── Player mutators (Phase 2) ──────────────────────────────────
+    // Walker is the sole authority for player positions. Renderer
+    // reads walker.players[id] every frame and paints.
+
+    _ensurePlayer(id) {
+        if (this.players[id]) return this.players[id];
+        // Seed from current renderer position if available; otherwise
+        // role-based default. Same lookup used by _getPos.
+        const flow = this.sim.matchFlow;
+        let x = 50, y = 50;
+        const v = flow?._visRaw?.(id);
+        if (v) { x = v.pitchX; y = v.pitchY; }
+        else {
+            const p = this._playerFromSlot(id);
+            if (p) {
+                const teamSide = id < 100 ? 'player' : 'cpu';
+                const base = ROLE_POS[p.position] || { x: 50, y: 50 };
+                const idx = id < 100 ? id : id - 100;
+                const yJitter = ((idx % 4) - 1.5) * 5;
+                x = teamSide === 'player' ? base.x : (100 - base.x);
+                y = clamp(base.y + yJitter, 5, 95);
+            }
+        }
+        this.players[id] = {
+            id,
+            x, y,
+            from: null, to: null,
+            state: 'idle',
+            seq: 0,
+        };
+        return this.players[id];
+    }
+
+    placePlayer(id, x, y) {
+        const p = this._ensurePlayer(id);
+        p.seq++;
+        p.x = x; p.y = y;
+        p.from = null; p.to = null;
+        p.state = 'idle';
+    }
+
+    // Animated linear move (matches AnimationEngine.animateMove
+    // characteristic: linear interpolation at constant speed).
+    // Returns a Promise resolving when the tween completes (or is
+    // cancelled by another mutation).
+    movePlayer(id, toX, toY, ms, opts = {}) {
+        // ── Single-writer guard (DPR invariant enforcement) ──────────
+        // Every player move funnels here. Legitimate motion declares one of the
+        // THREE model writer sources: 'agent' (the agent step), 'deadball' (a
+        // restart), or 'event' (an event animation — tracked by a depth counter
+        // since those moves fire async via setTimeout). An UN-declared move is a
+        // special-case puppet bypassing the model; with _debugWrites on it
+        // announces itself (+ call site) so puppets can't accumulate silently.
+        const declared = opts.source || this._moveSource || (this._eventWriteDepth > 0);
+        if (this._debugWrites && !declared && !this.sim?.isPaused) {
+            const where = ((new Error().stack || '').split('\n')[2] || '?').trim();
+            console.warn(`[single-writer] un-sourced player move id=${id} ← ${where}`);
+        }
+        const p = this._ensurePlayer(id);
+        p.seq++;
+        const t0 = (typeof performance !== "undefined" ? performance.now() : Date.now());
+        const dur = Math.max(1, ms);
+        p.from = { x: p.x, y: p.y, t: t0 };
+        p.to   = { x: toX, y: toY, t: t0 + dur };
+        p.state = opts.state || 'walking';
+        const seq = p.seq;
+        return new Promise((resolve) => {
+            // Resolve when our seq is still the current one and time has elapsed.
+            setTimeout(() => {
+                if (this.players[id]?.seq === seq) {
+                    this.players[id].from = null;
+                    this.players[id].to   = null;
+                    this.players[id].state = 'idle';
+                }
+                resolve();
+            }, dur);
+        });
+    }
+
+    runPlayer(id, toX, toY, ms) {
+        return this.movePlayer(id, toX, toY, ms, { state: 'running' });
+    }
+
+    // ─── Serialization (Phase 5) ────────────────────────────────────
+    // serialize() returns a JSON-able snapshot of every piece of state
+    // the walker owns plus the small set of sim fields needed for a
+    // coherent restore. Animation tween timestamps (from/to) are wall-
+    // time bound, so they're dropped — the renderer paints the locked
+    // x/y after deserialize.
+    serialize() {
+        const ballSnap = { ...this.ball, from: null, to: null, seq: undefined };
+        delete ballSnap.seq;
+        const playersSnap = {};
+        for (const id in this.players) {
+            const p = this.players[id];
+            playersSnap[id] = { id: p.id, x: p.x, y: p.y, state: p.state || 'idle' };
+        }
+        return {
+            version: 1,
+            walker: {
+                matchTime: this.matchTime,
+                currentCarrier: this.currentCarrier,
+                possessions: JSON.parse(JSON.stringify(this.possessions || [])),
+                currentPossession: this.currentPossession
+                    ? JSON.parse(JSON.stringify(this.currentPossession))
+                    : null,
+                possessionId: this.possessionId,
+                decisionLog: JSON.parse(JSON.stringify(this.decisionLog || [])),
+                holdStreak: this.holdStreak,
+                halfTimeFired: this.halfTimeFired,
+                lastSubCheck: this.lastSubCheck,
+                recoveryGraceUntil: { ...this.recoveryGraceUntil },
+                ball: ballSnap,
+                players: playersSnap,
+            },
+            sim: {
+                playerScore: this.sim.playerScore || 0,
+                cpuScore:    this.sim.cpuScore    || 0,
+                timeRemaining: this.sim.timeRemaining,
+                momentum:    this.sim.momentum || 50,
+                attackTeam:  this.sim._attackTeam,
+                stats:       JSON.parse(JSON.stringify(this.sim.stats || {})),
+                goals:       JSON.parse(JSON.stringify(this.sim.goals || [])),
+                substitutions: JSON.parse(JSON.stringify(this.sim.substitutions || [])),
+                cardData:    JSON.parse(JSON.stringify(this.sim.cardData || { player: [], cpu: [] })),
+                playerFormation: this.sim.playerFormation,
+                cpuFormation:    this.sim.cpuFormation,
+            },
+        };
+    }
+
+    // Restore from a snapshot produced by serialize(). Caller must have
+    // rosters already loaded (player attributes aren't serialized — they
+    // live on Team objects). Returns true on success, false on schema
+    // mismatch.
+    deserialize(snap) {
+        if (!snap || snap.version !== 1) return false;
+        const w = snap.walker || {};
+        const s = snap.sim || {};
+
+        this.matchTime = w.matchTime ?? 0;
+        this.currentCarrier = w.currentCarrier ?? null;
+        this.possessions = w.possessions ?? [];
+        this.currentPossession = w.currentPossession ?? null;
+        this.possessionId = w.possessionId ?? 0;
+        this.decisionLog = w.decisionLog ?? [];
+        this.holdStreak = w.holdStreak ?? 0;
+        this.halfTimeFired = w.halfTimeFired ?? false;
+        this.lastSubCheck = w.lastSubCheck ?? 0;
+        this.recoveryGraceUntil = w.recoveryGraceUntil ?? {};
+
+        this.ball = {
+            x: w.ball?.x ?? 50, y: w.ball?.y ?? 50,
+            from: null, to: null,
+            arc: false,
+            ownerId: w.ball?.ownerId ?? null,
+            physics: null,
+            seq: (this.ball?.seq || 0) + 1,
+        };
+
+        this.players = {};
+        for (const id in (w.players || {})) {
+            const p = w.players[id];
+            this.players[id] = {
+                id: p.id, x: p.x, y: p.y,
+                from: null, to: null,
+                state: p.state || 'idle',
+                seq: 0,
+            };
+        }
+
+        if (this.sim) {
+            this.sim.playerScore  = s.playerScore  ?? 0;
+            this.sim.cpuScore     = s.cpuScore     ?? 0;
+            this.sim.timeRemaining = s.timeRemaining ?? 60;
+            this.sim.momentum     = s.momentum     ?? 50;
+            this.sim._attackTeam  = s.attackTeam   ?? null;
+            if (s.stats) Object.assign(this.sim.stats ?? (this.sim.stats = {}), s.stats);
+            this.sim.goals         = s.goals         ?? [];
+            this.sim.substitutions = s.substitutions ?? [];
+            this.sim.cardData      = s.cardData      ?? { player: [], cpu: [] };
+            if (s.playerFormation) this.sim.playerFormation = s.playerFormation;
+            if (s.cpuFormation)    this.sim.cpuFormation    = s.cpuFormation;
+        }
+        return true;
+    }
+
+    // Compact human-readable summary — useful for save-list UIs, debug
+    // overlays, and console logging.
+    getSummary() {
+        const sec = Math.round((this.matchTime || 0) / 1000);
+        const mm = String(Math.floor(sec / 60)).padStart(2, '0');
+        const ss = String(sec % 60).padStart(2, '0');
+        const carrier = this.currentCarrier;
+        const carrierName = carrier != null
+            ? (this._playerFromSlot(carrier)?.name || `#${carrier}`)
+            : '—';
+        const score = `${this.sim?.playerScore ?? 0}-${this.sim?.cpuScore ?? 0}`;
+        const poss = (this.possessions?.length || 0)
+                   + (this.currentPossession ? 1 : 0);
+        return `[${mm}:${ss}] ${score} · carrier=${carrierName} (${carrier}) `
+             + `· possessions=${poss} · decisions=${this.decisionLog?.length || 0}`;
+    }
+
+    // ─── Animation dispatch (Phase 3) ───────────────────────────────
+    // Direct call to matchFlow's `_evX` handler. Bypasses the
+    // `_emitMatchEvent` indirection and the `onEvent` dispatch table —
+    // walker addresses each handler by its method name and normalizes
+    // the return value (number/Promise/undefined) into a Promise.
+    _animate(handlerName, payload = {}) {
+        const flow = this.sim.matchFlow;
+        if (!flow || typeof flow[handlerName] !== "function") return Promise.resolve();
+        // Declare every move this event animation issues — including the ones
+        // it defers via setTimeout — as the 'event' writer source. A DEPTH
+        // counter (not a flag) is used so it survives the agent step firing
+        // mid-event and overlapping/sequential events.
+        this._eventWriteDepth++;
+        const release = () => { if (this._eventWriteDepth > 0) this._eventWriteDepth--; };
+        const result = flow[handlerName](payload);
+        if (result && typeof result.then === "function") {
+            return Promise.resolve(result).finally(release);
+        }
+        if (typeof result === "number" && result > 0) {
+            setTimeout(release, result + 60);          // cover the deferred choreography
+            return new Promise(res => setTimeout(res, result));
+        }
+        release();
+        return Promise.resolve();
+    }
+
+    // Position resolver — live coords when matchFlow is mounted, a
+    // formation-aware role table otherwise. Lets the pursuit math
+    // run identically in Live and NonLive engines.
+    _getPos(slotId) {
+        // Phase 2: walker.players is the source of truth.
+        if (this.players[slotId]) {
+            return { x: this.players[slotId].x, y: this.players[slotId].y };
+        }
+        // Fallback path — when state hasn't been seeded yet, fall
+        // through to renderer or role-based default.
+        const flow = this.sim.matchFlow;
+        if (flow && flow._visRaw) {
+            const v = flow._visRaw(slotId);
+            if (v) return { x: v.pitchX, y: v.pitchY };
+        }
+        const p = this._playerFromSlot(slotId);
+        if (!p) return null;
+        const teamSide = slotId < 100 ? 'player' : 'cpu';
+        const base = ROLE_POS[p.position] || { x: 50, y: 50 };
+        const idx = slotId < 100 ? slotId : slotId - 100;
+        // Disambiguate same-role players (two CBs, two STs, etc.) by
+        // spreading them vertically by their onField index.
+        const yJitter = ((idx % 4) - 1.5) * 5;
+        const x = teamSide === 'player' ? base.x : (100 - base.x);
+        const y = clamp(base.y + yJitter, 5, 95);
+        return { x, y };
+    }
+
+    playerSpeed(p) {
+        return ((p.pace || 60) + (p.acceleration || 60)) / 2 * PURSUIT_TUNING.speed.scale;
+    }
+
+    // ─── Live local zone strength ───────────────────────────────────────
+    // Sum of `side`'s nearby outfielders' overall × condition/morale/position
+    // multiplier, with linear falloff inside `radius`, evaluated at LIVE
+    // positions. Higher = that team controls this patch of grass (more /
+    // better / fresher players near it). Recomputed on demand at each duel.
+    _localStrength(x, y, side, radius = 20) {
+        const teamObj = side === 'player' ? this.sim.playerTeam : this.sim.cpuTeam;
+        const onField = teamObj?.onField || [];
+        const slotBase = side === 'player' ? 0 : 100;
+        let sum = 0;
+        for (let i = 1; i < onField.length; i++) {              // skip GK
+            const pos = this._getPos(slotBase + i);
+            if (!pos) continue;
+            const d = Math.hypot(pos.x - x, pos.y - y);
+            if (d >= radius) continue;
+            const p = onField[i];
+            const overall = p.overall || 65;
+            const mult = (typeof ZoneStrength !== 'undefined') ? ZoneStrength.perPlayerMult(p) : 1;
+            sum += overall * mult * (1 - d / radius);
+        }
+        return sum;
+    }
+
+    // `side`'s share of local control at (x,y): 0..1 (0.5 = even). Lets a
+    // surrounded player lose a duel his raw attributes would win.
+    _localShare(x, y, side, oppSide) {
+        const a = this._localStrength(x, y, side);
+        const b = this._localStrength(x, y, oppSide);
+        return (a + b) > 0 ? a / (a + b) : 0.5;
+    }
+
+    // ─── Per-tick zone-strength field (game state) ──────────────────────
+    // Computed once per tick into this._zoneGrid and stored, so decisions
+    // (esp. high-vision passing) can read where the OPPONENT is thin and
+    // exploit it, without recomputing the grid per candidate.
+    _computeZoneGrid(bands = 6, lanes = 4) {
+        if (typeof ZoneStrength === 'undefined' || !this.sim._computeGridZoneStrengths) return null;
+        try { return { cells: this.sim._computeGridZoneStrengths(bands, lanes), bands, lanes }; }
+        catch (e) { return null; }
+    }
+    // Opponent control strength at a pitch point, read from the stored grid.
+    _zoneOppStrengthAt(x, y, side) {
+        const g = this._zoneGrid; if (!g) return 0;
+        const opp = side === 'player' ? 'cpu' : 'player';
+        const b = Math.max(0, Math.min(g.bands - 1, Math.floor(x / (100 / g.bands))));
+        const l = Math.max(0, Math.min(g.lanes - 1, Math.floor(y / (100 / g.lanes))));
+        const cell = g.cells[l * g.bands + b];
+        return cell ? (cell[opp] || 0) : 0;
+    }
+    // 0..1 how under-defended a point is for `side` (1 = the weakest opponent
+    // zone on the pitch right now — the prime spot to exploit).
+    _zoneWeaknessAt(x, y, side) {
+        const g = this._zoneGrid; if (!g) return 0.5;
+        const opp = side === 'player' ? 'cpu' : 'player';
+        let mx = 1; for (const c of g.cells) if (c && c[opp] > mx) mx = c[opp];
+        return 1 - Math.min(1, this._zoneOppStrengthAt(x, y, side) / mx);
+    }
+    // EV bonus for playing into a weak opponent zone, scaled by VISION — a
+    // high-vision player spots and exploits the gap; a low-vision one doesn't.
+    _zoneExploitBonus(carrier, pos, ctx) {
+        if (!this._zoneGrid || !pos) return 0;
+        const visF = Math.max(0, Math.min(1, ((carrier?.vision ?? 60) - 55) / 45));
+        if (visF <= 0) return 0;
+        return visF * this._zoneWeaknessAt(pos.x, pos.y, ctx.side) * 0.12;
+    }
+
+    // Guaranteed action when the carrier has no normal candidate (marked,
+    // isolated) so he never holds forever: release to the nearest team-mate,
+    // else dribble/carry out of trouble.
+    _forcedOutlet(carrierId) {
+        const side = carrierId < 100 ? 'player' : 'cpu';
+        const dir  = side === 'player' ? 1 : -1;
+        const pos  = this._getPos(carrierId) || { x: 50, y: 50 };
+        const teamObj  = side === 'player' ? this.sim.playerTeam : this.sim.cpuTeam;
+        const onField  = teamObj?.onField || [];
+        const slotBase = side === 'player' ? 0 : 100;
+        let bestId = null, bestPos = null, bestD = Infinity;
+        for (let i = 1; i < onField.length; i++) {           // skip own GK
+            const id = slotBase + i;
+            if (id === carrierId) continue;
+            const tp = this._getPos(id);
+            if (!tp) continue;
+            const d = Math.hypot(tp.x - pos.x, tp.y - pos.y);
+            if (d < bestD) { bestD = d; bestPos = tp; bestId = id; }
+        }
+        if (bestPos && bestD < 45) {
+            return {
+                event: bestD > 18 ? 'longPass' : 'shortPass',
+                receiverId: bestId, target: { x: bestPos.x, y: bestPos.y },
+                successProb: 0.72, EV: 0, reason: 'forced outlet — release under pressure',
+            };
+        }
+        // No mate in range — carry/clear forward out of trouble.
+        return {
+            event: 'carry',
+            target: { x: clamp(pos.x + dir * 12, 5, 95), y: clamp(pos.y, 8, 92) },
+            successProb: 0.6, EV: 0, reason: 'forced outlet — dribble out',
+        };
+    }
+
+    // ─── Loose-ball race ────────────────────────────────────────
+    // Find the nearest outfielder on each side to (ballX, ballY),
+    // compute their arrival time, and resolve. Inside the tie
+    // window (default 150 ms) the result is a strength/determination
+    // duel — players sliding into the same ball don't always come
+    // out the same way.
+    //
+    // Returns { winner: { id, player, dist, t_arrive },
+    //          loser:  { ... } | null,
+    //          winnerSide: 'player' | 'cpu',
+    //          contested: bool,
+    //          tDiff }
+    // Returns null if neither side has a candidate (shouldn't happen
+    // in a normal match, but the guard avoids a crash).
+    looseBallRace(ballX, ballY, opts = {}) {
+        const tieWindow = opts.tieWindow != null ? opts.tieWindow : 0.15;
+        const graceMap = this.recoveryGraceUntil;
+        const now = this.matchTime || 0;
+        const sides = ['player', 'cpu'];
+        const cand = { player: null, cpu: null };
+        for (const side of sides) {
+            const teamObj = side === 'player' ? this.sim.playerTeam : this.sim.cpuTeam;
+            const onField = teamObj?.onField || [];
+            const slotBase = side === 'player' ? 0 : 100;
+            let best = null, bestD = Infinity;
+            for (let i = 1; i < onField.length; i++) {
+                const id = slotBase + i;
+                if (id === slotBase) continue;            // skip GK
+                // Recovery grace: skip players who just lost the ball
+                // — they can't lunge for the rebound while off-balance.
+                if (graceMap && graceMap[id] && graceMap[id] > now) continue;
+                const pos = this._getPos(id);
+                if (!pos) continue;
+                const d = Math.hypot(pos.x - ballX, pos.y - ballY);
+                if (d < bestD) {
+                    bestD = d;
+                    best = { id, dist: d, player: onField[i] };
+                }
+            }
+            if (best) {
+                best.t_arrive = best.dist / this.playerSpeed(best.player);
+                cand[side] = best;
+            }
+        }
+
+        if (!cand.player && !cand.cpu) return null;
+        if (!cand.player) return { winner: cand.cpu, loser: null, winnerSide: 'cpu', contested: false, tDiff: 0 };
+        if (!cand.cpu)    return { winner: cand.player, loser: null, winnerSide: 'player', contested: false, tDiff: 0 };
+
+        const tDiff = Math.abs(cand.player.t_arrive - cand.cpu.t_arrive);
+
+        if (tDiff > tieWindow) {
+            const winnerSide = cand.player.t_arrive < cand.cpu.t_arrive ? 'player' : 'cpu';
+            const loserSide  = winnerSide === 'player' ? 'cpu' : 'player';
+            return { winner: cand[winnerSide], loser: cand[loserSide],
+                     winnerSide, contested: false, tDiff };
+        }
+
+        // Tie window — strength + determination + jumping duel, with
+        // a small randomness band so two identical players still get
+        // varied outcomes.
+        const duelScore = (p) => {
+            const base = (p.strength || 60) + (p.determination || 60) + (p.jumping || 60);
+            return base * (0.85 + Math.random() * 0.3);
+        };
+        // Local zone strength at the loose ball weights the duel on top of
+        // attributes — the side with more bodies/quality around the spot is
+        // likelier to win the 50/50.
+        const shareP = this._localShare(ballX, ballY, 'player', 'cpu');
+        const aScore = duelScore(cand.player.player) * (0.6 + 0.8 * shareP);
+        const bScore = duelScore(cand.cpu.player)    * (0.6 + 0.8 * (1 - shareP));
+        const winnerSide = aScore >= bScore ? 'player' : 'cpu';
+        const loserSide  = winnerSide === 'player' ? 'cpu' : 'player';
+        return { winner: cand[winnerSide], loser: cand[loserSide],
+                 winnerSide, contested: true, tDiff };
+    }
+
+    // ─── V5: perception ─────────────────────────────────────────
+    // Vision cone — apex at carrier position, opens in the carrier's
+    // attacking direction. Length + half-width scale with the
+    // `vision` attribute, so high-vision players literally see more
+    // candidates to evaluate; low-vision players have tunnel-vision
+    // and miss the wide / behind options.
+    _visionConeFor(carrier, pos, side, scanMode = false) {
+        const dir = side === 'player' ? +1 : -1;
+        // Scan-mode: own-half + unpressed. Wide-open survey of the
+        // attacking direction — gives access to long-ball options
+        // (CM / forward / opposite flank) regardless of vision attr.
+        if (scanMode) {
+            return { apex: pos, dir, length: 100, halfWidth: 45 };
+        }
+        const vision = carrier?.vision ?? 60;
+        return {
+            apex: pos,
+            dir,
+            length: 25 + (vision - 60) * 0.30,    // 12..37 units
+            halfWidth: 12 + (vision - 60) * 0.15, // 6..18 units
+        };
+    }
+
+    // True if `targetPos` lies inside `cone` (forward-attacking
+    // triangle from apex). Cone half-width grows linearly from 0 at
+    // the apex to `halfWidth` at `length`.
+    _inCone(targetPos, cone) {
+        if (!targetPos || !cone) return false;
+        const dx = targetPos.x - cone.apex.x;
+        const dy = targetPos.y - cone.apex.y;
+        const fwd = dx * cone.dir;
+        if (fwd <= 0 || fwd > cone.length) return false;
+        const halfHere = (fwd / cone.length) * cone.halfWidth;
+        return Math.abs(dy) <= halfHere;
+    }
+
+    // Perception radius — players have 360° awareness within a
+    // range that scales with `vision`. The cone is used separately
+    // for direction-sensitive checks (dribble path, shot blockers,
+    // forward-bonus for through-ball candidates).
+    _perceptionRadius(carrier, scanMode = false) {
+        // Scan-mode: own-half + unpressed. Full pitch awareness so
+        // build-up players see CMs / forwards / opposite-flank
+        // options for safety-first or long-ball-forward decisions.
+        if (scanMode) return 100;
+        const vision = carrier?.vision ?? 60;
+        return 25 + (vision - 60) * 0.35;  // 11 (vision 20) .. 39 (vision 100)
+    }
+
+    // Returns perceived teammates as
+    //   [{ id, player, pos, dist, inCone }].
+    // GK excluded from passing options (different concern from xT).
+    // `inCone` is set when the teammate lies in the forward vision
+    // cone — used by candidate generators that want to bonus
+    // forward-directed options.
+    _perceiveTeammates(carrierId, cone, scanMode = false) {
+        const side = carrierId < 100 ? 'player' : 'cpu';
+        const teamObj = side === 'player' ? this.sim.playerTeam : this.sim.cpuTeam;
+        const onField = teamObj?.onField || [];
+        const slotBase = side === 'player' ? 0 : 100;
+        const carrier = this._playerFromSlot(carrierId);
+        const radius = this._perceptionRadius(carrier, scanMode);
+        const out = [];
+        for (let i = 1; i < onField.length; i++) {  // skip GK
+            const id = slotBase + i;
+            if (id === carrierId) continue;
+            const pos = this._getPos(id);
+            if (!pos) continue;
+            const dist = Math.hypot(pos.x - cone.apex.x, pos.y - cone.apex.y);
+            if (dist > radius) continue;
+            out.push({
+                id, player: onField[i], pos, dist,
+                inCone: this._inCone(pos, cone),
+            });
+        }
+        return out;
+    }
+
+    // Same circular-radius perception, applied to opponents.
+    _perceiveOpponents(carrierId, cone, scanMode = false) {
+        const side = carrierId < 100 ? 'player' : 'cpu';
+        const oppSide = side === 'player' ? 'cpu' : 'player';
+        const oppObj = oppSide === 'player' ? this.sim.playerTeam : this.sim.cpuTeam;
+        const onField = oppObj?.onField || [];
+        const slotBase = oppSide === 'player' ? 0 : 100;
+        const carrier = this._playerFromSlot(carrierId);
+        const radius = this._perceptionRadius(carrier, scanMode);
+        const out = [];
+        for (let i = 0; i < onField.length; i++) {
+            const id = slotBase + i;
+            const pos = this._getPos(id);
+            if (!pos) continue;
+            const dist = Math.hypot(pos.x - cone.apex.x, pos.y - cone.apex.y);
+            if (dist > radius) continue;
+            out.push({
+                id, player: onField[i], pos, dist,
+                isGK: i === 0,
+                inCone: this._inCone(pos, cone),
+            });
+        }
+        return out;
+    }
+
+    // Nearest opponent overall (regardless of cone) — used to
+    // compute pressure on the carrier, which factors into success
+    // probability of many actions.
+    _nearestOpponentDistance(carrierId, carrierPos) {
+        const side = carrierId < 100 ? 'player' : 'cpu';
+        const oppSide = side === 'player' ? 'cpu' : 'player';
+        const oppObj = oppSide === 'player' ? this.sim.playerTeam : this.sim.cpuTeam;
+        const onField = oppObj?.onField || [];
+        const slotBase = oppSide === 'player' ? 0 : 100;
+        let bestD = Infinity;
+        for (let i = 1; i < onField.length; i++) {  // skip opp GK
+            const id = slotBase + i;
+            const pos = this._getPos(id);
+            if (!pos) continue;
+            const d = Math.hypot(pos.x - carrierPos.x, pos.y - carrierPos.y);
+            if (d < bestD) bestD = d;
+        }
+        return bestD;
+    }
+
+    // ─── V5: top-level decide ───────────────────────────────────
+    // Spatial-aware, attribute-driven, personality-modulated.
+    // Returns the chosen action plus the full candidate list so a
+    // debug overlay can render the "thinking" of the player.
+    //
+    // Pipeline:
+    //   1. Resolve carrier + position.
+    //   2. Build vision cone (size scales with `vision`).
+    //   3. Perceive teammates + opponents inside the cone.
+    //   4. Generate per-action candidates (shortPass × N, longPass × N,
+    //      throughBall × N, dribble, carry, cross, shot, hold).
+    //   5. Personality-modulated softmax over EV → pick one.
+    //
+    // The returned shape is fully self-contained — the caller just
+    // dispatches `chosen.event` with `chosen.target` + payload.
+    decideV5(carrierId) {
+        const carrier = this._playerFromSlot(carrierId);
+        const pos = this._getPos(carrierId);
+        if (!carrier || !pos) return null;
+        const side = carrierId < 100 ? 'player' : 'cpu';
+        const oppSide = side === 'player' ? 'cpu' : 'player';
+        const dir = side === 'player' ? +1 : -1;
+        const ctx = { side, oppSide, dir };
+
+        // Pressure first — perception scaling depends on it.
+        const pressure = this._nearestOpponentDistance(carrierId, pos);
+
+        // Scan-mode: own half AND not pressed. A player with time
+        // and space surveys the whole pitch and CAN choose a long
+        // ball forward, regardless of vision attribute. This frees
+        // CBs / FBs / dropping CMs / GKs from the outfield-traffic
+        // perception cone. Hits any time the carrier is on their
+        // defensive half with no opponent inside 12 units.
+        const ownHalf = side === 'player' ? pos.x < 50 : pos.x > 50;
+        const scanMode = ownHalf && pressure > 12;
+
+        const cone = this._visionConeFor(carrier, pos, side, scanMode);
+        const teammates = this._perceiveTeammates(carrierId, cone, scanMode);
+        const opponents = this._perceiveOpponents(carrierId, cone, scanMode);
+
+        const candidates = [
+            ...this._candidatesShortPass(carrier, pos, ctx, teammates, pressure, carrierId),
+            ...this._candidatesLongPass(carrier, pos, ctx, teammates, carrierId),
+            ...this._candidatesThroughBall(carrier, pos, ctx, teammates, carrierId),
+            ...this._candidatesDribble(carrier, pos, ctx, opponents, carrierId),
+            ...this._candidatesCarry(carrier, pos, ctx, opponents, carrierId),
+            ...this._candidatesCross(carrier, pos, ctx, teammates, carrierId),
+            ...this._candidatesShot(carrier, pos, ctx, opponents, carrierId),
+            ...this._candidateBackPassGK(carrier, pos, ctx, pressure, carrierId),
+            this._candidateHold(carrier, pos, ctx),
+        ];
+
+        const chosen = this._softmaxPickV5(candidates, carrier);
+
+        return {
+            ...chosen,
+            candidates,
+            perception: {
+                teammates: teammates.length,
+                opponents: opponents.length,
+                pressure: Number(pressure.toFixed(1)),
+                cone: { length: cone.length.toFixed(1), halfWidth: cone.halfWidth.toFixed(1) },
+            },
+        };
+    }
+
+    // Personality-modulated softmax. Temperature scales inversely
+    // with ambition: brave players (high ambition) sharpen toward
+    // the best EV, cautious players spread. composure adds noise
+    // under pressure (low composure → erratic).
+    _softmaxPickV5(candidates, carrier) {
+        if (!candidates.length) return { event: 'hold' };
+        const ambition = carrier.ambition ?? carrier.workRate ?? 60;
+        const composure = carrier.composure ?? 60;
+        const decision = carrier.decisionMaking ?? carrier.vision ?? 60;
+        // Temperature MUST be on the same scale as the EVs. EVs here are
+        // xT-based and small (≈ ±0.4), so the old 0.3–2.5 temperature made
+        // exp(EV/temp) almost flat — the carrier picked nearly at random,
+        // ignoring the EV entirely. Calibrated to ~0.06–0.35 so the best
+        // option is clearly favoured (a good decision-maker commits ~4–6×
+        // harder to it) while weaker options stay possible for variety.
+        const temp = clamp(
+            0.22 - (ambition - 50) * 0.0015 - (decision - 60) * 0.0010,
+            0.06, 0.35
+        );
+        // EV noise (under-pressure jitter), scaled to the EV magnitude so it
+        // perturbs rather than dominates the choice.
+        const noiseScale = clamp((100 - composure) / 100 * 0.03, 0, 0.04);
+
+        const scored = candidates.map(c => {
+            const evNoise = (Math.random() - 0.5) * noiseScale;
+            const evEff = c.EV + evNoise;
+            return { c, w: Math.exp(evEff / temp), evNoise, evEff };
+        });
+        const total = scored.reduce((s, x) => s + x.w, 0);
+        const markPicked = (c) => { c.picked = true; };
+        if (total <= 0 || !isFinite(total)) {
+            scored.sort((a, b) => b.c.EV - a.c.EV);
+            markPicked(scored[0].c);
+            return { ...scored[0].c };
+        }
+        let r = Math.random() * total;
+        for (const x of scored) {
+            r -= x.w;
+            if (r <= 0) {
+                markPicked(x.c);
+                return { ...x.c, _noise: x.evNoise.toFixed(3), _temp: temp.toFixed(2) };
+            }
+        }
+        markPicked(scored[scored.length - 1].c);
+        return { ...scored[scored.length - 1].c };
+    }
+
+    // ─── V5: per-action candidate generators ────────────────────
+    // Each generator returns an array of fully-specified candidate
+    // ACTIONS: { event, target, receiverId?, successProb, EV, ... }.
+    // EV uses the carrier's perspective: positive = good for our team.
+
+    _ctx(carrierId) {
+        const side = carrierId < 100 ? 'player' : 'cpu';
+        const oppSide = side === 'player' ? 'cpu' : 'player';
+        const dir = side === 'player' ? 1 : -1;
+        return { side, oppSide, dir };
+    }
+
+    // Net EV for an action whose ball-result lands at `resultPos`.
+    // Success: our team has ball at resultPos.
+    // Failure: opp gets ball at resultPos (same x, y).
+    _evFromPositions(resultPos, side, oppSide, successProb) {
+        const valueSuccess = xtValue(resultPos.x, resultPos.y, side);
+        const valueFailure = xtValue(resultPos.x, resultPos.y, oppSide);
+        return successProb * valueSuccess - (1 - successProb) * valueFailure;
+    }
+
+    // ─── Geometric lane analysis (V5) ────────────────────────────
+    // Returns opponents positioned to intercept a ball travelling
+    // from `fromPos` to `toPos`. The relevant geometry is the
+    // BALL'S LANE (not the carrier's sphere) — an opponent next to
+    // the receiver is an interceptor even if they're far from the
+    // carrier. Time-to-foot compares OPPONENT speed vs BALL speed.
+    _lanePursuers(fromPos, toPos, carrierId, opts = {}) {
+        const ballSpeed = opts.ballSpeed ?? 16;
+        const laneWidth = opts.laneWidth ?? 3.5;
+        const side = carrierId < 100 ? 'player' : 'cpu';
+        const oppSide = side === 'player' ? 'cpu' : 'player';
+        const oppObj = oppSide === 'player' ? this.sim.playerTeam : this.sim.cpuTeam;
+        const onField = oppObj?.onField || [];
+        const slotBase = oppSide === 'player' ? 0 : 100;
+        const path = { ax: fromPos.x, ay: fromPos.y, bx: toPos.x, by: toPos.y };
+
+        const graceMap = this.recoveryGraceUntil;
+        const now = this.matchTime || 0;
+
+        const out = [];
+        for (let i = 1; i < onField.length; i++) {
+            const id = slotBase + i;
+            // Skip players still recovering from a turnover (off-balance,
+            // wrong-footed) — they can't realistically lunge for the ball
+            // for the first ~1.5 s after they lost it.
+            if (graceMap && graceMap[id] && graceMap[id] > now) continue;
+            const p = onField[i];
+            const pos = this._getPos(id);
+            if (!pos) continue;
+            const foot = segmentFoot(pos.x, pos.y, path);
+            const perpD = Math.hypot(pos.x - foot.x, pos.y - foot.y);
+            if (perpD > laneWidth) continue;
+            const ballDist = Math.hypot(foot.x - path.ax, foot.y - path.ay);
+            const t_ball = ballDist / ballSpeed;
+            const t_opp = perpD / this.playerSpeed(p);
+            const tolerance = ((p.anticipation || 60) + (p.tackling || 60) - 120) / 80;
+            if (t_opp > t_ball + Math.max(0, tolerance)) continue;
+            out.push({ id, player: p, pos, foot, perpD, t_opp, t_ball });
+        }
+        return out;
+    }
+
+    // Aggregate interception probability across lane-pursuers.
+    // Independent rolls per pursuer; total = 1 − Π(1 − p_i).
+    // Calibrated against real football: short pass through 3 nearby
+    // defenders should intercept ~15-25%, not the 50%+ the prior
+    // constants produced.
+    _aggInterceptProb(lanePursuers) {
+        if (!lanePursuers.length) return 0;
+        let cum = 0;
+        for (const pu of lanePursuers) {
+            // Each pursuer is here ONLY because _lanePursuers already proved he
+            // can reach the lane in time (t_opp ≤ t_ball + tolerance) — the real
+            // geometry your example describes. So if he's there, he should cut
+            // it, not get a flat 2–20%. The timing MARGIN says how comfortably:
+            //   margin ≥ ~0.3 s (standing in the lane) → ~0.97 reach
+            //   margin ≈ 0      (arrives as the ball does) → ~0.5
+            //   margin < 0      (lunging, within tolerance) → low
+            const margin = (pu.t_ball ?? 0) - (pu.t_opp ?? 0);
+            const reach = clamp(0.5 + margin * 1.6, 0.05, 0.97);
+            // Reading/technique converts the reach into a clean pick; a poorer
+            // defender is likelier to only graze it (deflection → loose ball is
+            // handled at resolution). Being IN the lane stays the dominant term.
+            const qual = ((pu.player.tackling || 60) + (pu.player.anticipation || 60)) / 200;
+            const p_i = clamp(reach * (0.6 + qual * 0.4), 0, 0.97);
+            cum = 1 - (1 - cum) * (1 - p_i);
+        }
+        return cum;
+    }
+
+    // ── Short pass ──────────────────────────────────────────────
+    _candidatesShortPass(carrier, pos, ctx, teammates, pressure, carrierId) {
+        const out = [];
+        for (const t of teammates) {
+            if (t.dist > 18) continue;            // short = 0..18 units
+            const passing = carrier.passing || 60;
+            const vision = carrier.vision || 60;
+            // Pass failure has three independent sources, not one
+            // monolithic dice roll:
+            //   1. Skill execution error — small for a competent
+            //      player (~1 %), larger for poor (~9 %).
+            //   2. Distance error — only beyond 8 units.
+            //   3. Lane interception — the geometric pursuit math.
+            // An OPEN pass between two competent players hits ~99 %;
+            // failure must come from a real cause, not noise.
+            const skillErr = Math.max(0.005, 0.15 - (passing + vision) / 100 * 0.10);
+            const distErr = Math.max(0, t.dist - 8) * 0.005;
+            const lp = this._lanePursuers(pos, t.pos, carrierId, { ballSpeed: 17, laneWidth: 2.2 });
+            const interceptP = this._aggInterceptProb(lp);
+            const successProb = clamp(1 - skillErr - distErr - interceptP, 0.25, 0.99);
+            const EV = this._evFromPositions(t.pos, ctx.side, ctx.oppSide, successProb)
+                     + this._zoneExploitBonus(carrier, t.pos, ctx);   // high-vision: exploit thin zones
+            out.push({
+                event: 'shortPass', target: t.pos, receiverId: t.id,
+                successProb, EV, pursuers: lp.length,
+                reason: `short pass to ${t.player?.name || 'teammate'}${lp.length ? ` (${lp.length} in lane)` : ''}`,
+            });
+        }
+        return out;
+    }
+
+    // ── Long pass ───────────────────────────────────────────────
+    _candidatesLongPass(carrier, pos, ctx, teammates, carrierId) {
+        const out = [];
+        for (const t of teammates) {
+            if (t.dist <= 18 || t.dist > 40) continue;
+            const passing = carrier.passing || 60;
+            const vision = carrier.vision || 60;
+            // Long-ball skill error is higher than short — lofted
+            // balls are harder to weight. ~3 % for a great passer,
+            // ~12 % for a poor one. Distance error stacks on top.
+            const skillErr = Math.max(0.015, 0.22 - (passing + vision) / 100 * 0.12);
+            const distErr = Math.max(0, t.dist - 18) * 0.008;
+            const lp = this._lanePursuers(pos, t.pos, carrierId, { ballSpeed: 18, laneWidth: 2.0 });
+            const interceptP = this._aggInterceptProb(lp);
+            const successProb = clamp(1 - skillErr - distErr - interceptP, 0.20, 0.92);
+            const EV = this._evFromPositions(t.pos, ctx.side, ctx.oppSide, successProb)
+                     + this._zoneExploitBonus(carrier, t.pos, ctx);   // high-vision: exploit thin zones
+            out.push({
+                event: 'longPass', target: t.pos, receiverId: t.id,
+                successProb, EV, pursuers: lp.length,
+                reason: `long pass to ${t.player?.name || 'teammate'}${lp.length ? ` (${lp.length} in lane)` : ''}`,
+            });
+        }
+        // Always-available outlet: in your own half you can always hit a
+        // long ball forward. If no perceived long-pass target produced a
+        // candidate, find the most-advanced teammate ahead (bypassing the
+        // vision cone — you can look up and launch it) and offer a lofted
+        // ball into their area. Success is modest (it's a hopeful ball,
+        // not a measured pass) so it's the carrier's escape, not a habit.
+        const advance = ctx.side === 'player' ? pos.x : 100 - pos.x;
+        if (!out.length && advance < 55) {
+            const dir = ctx.dir;
+            const teamObj = ctx.side === 'player' ? this.sim.playerTeam : this.sim.cpuTeam;
+            const onField = teamObj?.onField || [];
+            const slotBase = ctx.side === 'player' ? 0 : 100;
+            let best = null, bestId = null, bestFwd = 8;   // must be ≥8u ahead
+            for (let i = 1; i < onField.length; i++) {
+                const id = slotBase + i;
+                if (id === carrierId) continue;
+                const tp = this._getPos ? this._getPos(id) : null;
+                if (!tp) continue;
+                const fwd = (tp.x - pos.x) * dir;
+                if (fwd > bestFwd) { bestFwd = fwd; best = tp; bestId = id; }
+            }
+            if (best) {
+                const passing = carrier.passing || 60;
+                const vision = carrier.vision || 60;
+                const dist = Math.hypot(best.x - pos.x, best.y - pos.y);
+                const skillErr = Math.max(0.05, 0.34 - (passing + vision) / 100 * 0.14);
+                const lp = this._lanePursuers(pos, best, carrierId, { ballSpeed: 18, laneWidth: 2.4 });
+                const successProb = clamp(
+                    1 - skillErr - Math.max(0, dist - 25) * 0.006 - this._aggInterceptProb(lp),
+                    0.15, 0.72,
+                );
+                const EV = this._evFromPositions(best, ctx.side, ctx.oppSide, successProb);
+                out.push({
+                    event: 'longPass', target: { x: best.x, y: best.y }, receiverId: bestId,
+                    successProb, EV, pursuers: lp.length,
+                    reason: 'long ball forward',
+                });
+            }
+        }
+        return out;
+    }
+
+    // ── Through ball ────────────────────────────────────────────
+    // The carrier sees a forward AND projects a gap behind the
+    // defensive line. Lane interception is the dominant cost.
+    _candidatesThroughBall(carrier, pos, ctx, teammates, carrierId) {
+        const out = [];
+        const fwdRoles = new Set(['ST', 'CF', 'LW', 'RW', 'CAM']);
+        for (const t of teammates) {
+            if (!fwdRoles.has(t.player?.position)) continue;
+            const gap = {
+                x: clamp(t.pos.x + ctx.dir * 5, 5, 95),
+                y: clamp(t.pos.y, 8, 92),
+            };
+            const vision = carrier.vision || 60;
+            const creativity = carrier.creativity || 60;
+            const passing = carrier.passing || 60;
+            // Through-ball skill error is meaningful — the weighting
+            // is delicate even without defenders. ~5 % for a great
+            // creative passer, ~18 % for a poor one.
+            const skillErr = Math.max(0.04, 0.30 - (vision + creativity + passing) / 100 * 0.12);
+            const lp = this._lanePursuers(pos, gap, carrierId, { ballSpeed: 18, laneWidth: 3 });
+            const interceptP = this._aggInterceptProb(lp);
+            const successProb = clamp(1 - skillErr - interceptP, 0.15, 0.85);
+            const EV = this._evFromPositions(gap, ctx.side, ctx.oppSide, successProb);
+            out.push({
+                event: 'throughBall', target: gap, receiverId: t.id,
+                successProb, EV, pursuers: lp.length,
+                reason: `through-ball for ${t.player?.name || 'runner'}${lp.length ? ` (${lp.length} read it)` : ''}`,
+            });
+        }
+        return out;
+    }
+
+    // ── Dribble ─────────────────────────────────────────────────
+    // Carrier attempts to beat the NEAREST defender. Their tackling
+    // is the headline factor; OTHER defenders close to the carrier's
+    // post-dribble path add a converging-press penalty.
+    _candidatesDribble(carrier, pos, ctx, opponents, carrierId) {
+        const out = [];
+        // Only opponents actually AHEAD of the carrier in the attack
+        // direction. Without this, a defender we just beat (now behind
+        // the carrier but still within 12 units) keeps being re-picked,
+        // and the carrier "takes on" the same defender turn after turn.
+        const aheadOpps = opponents.filter(o =>
+            !o.isGK && o.dist < 12 && (o.pos.x - pos.x) * ctx.dir > 0
+        );
+        if (!aheadOpps.length) return out;
+        aheadOpps.sort((a, b) => a.dist - b.dist);
+        const opp = aheadOpps[0];
+        const dribbling = carrier.dribbling || 60;
+        const accel = carrier.acceleration || 60;
+        const balance = carrier.balance || 60;
+        const oppTackling = opp.player?.tackling || 60;
+        const resultPos = {
+            x: clamp(opp.pos.x + ctx.dir * 4, 5, 95),
+            y: clamp(opp.pos.y + (Math.random() - 0.5) * 3, 8, 92),
+        };
+        // Converging pressure: ANY other opp close to the post-dribble
+        // path (excluding the beaten defender itself).
+        const lp = this._lanePursuers(pos, resultPos, carrierId, { ballSpeed: 10, laneWidth: 2.5 })
+            .filter(pu => pu.id !== opp.id);
+        const convergeP = this._aggInterceptProb(lp);
+        const skill = (dribbling * 0.55 + accel * 0.25 + balance * 0.20) / 100;
+        // Local zone strength: the carrier's share of control around him,
+        // ON TOP of the attribute duel. Surrounded (share < 0.5) → harder to
+        // beat his man; well-supported (share > 0.5) → easier. So a strong
+        // dribbler hemmed in by numbers can still be dispossessed by a weaker
+        // player who has team-mates around him.
+        const share = this._localShare(pos.x, pos.y, ctx.side, ctx.oppSide);
+        const successProb = clamp(
+            skill - (oppTackling / 100) * 0.45 + 0.10 - convergeP + (share - 0.5) * 0.5,
+            0.05, 0.85
+        );
+        const EV = this._evFromPositions(resultPos, ctx.side, ctx.oppSide, successProb);
+        out.push({
+            event: 'dribble', target: resultPos,
+            successProb, EV, beatenDefenderId: opp.id, pursuers: lp.length,
+            reason: `dribble past ${opp.player?.name || 'defender'}${lp.length ? ` (${lp.length} converging)` : ''}`,
+        });
+        return out;
+    }
+
+    // ── Carry ───────────────────────────────────────────────────
+    // Drive forward into open space — no specific defender to beat.
+    _candidatesCarry(carrier, pos, ctx, opponents, carrierId) {
+        const out = [];
+        const blocking = opponents.some(o => !o.isGK && o.dist < 6);
+        if (blocking) return out;
+        const pace = carrier.pace || 60;
+        const stamina = carrier.stamina || 60;
+        const distance = 10 + Math.random() * 4;
+        const resultPos = {
+            x: clamp(pos.x + ctx.dir * distance, 5, 95),
+            y: clamp(pos.y, 8, 92),
+        };
+        // Opponents who can step into the carry path before the
+        // carrier arrives are real pressure.
+        const lp = this._lanePursuers(pos, resultPos, carrierId, { ballSpeed: 11, laneWidth: 2.5 });
+        const pressP = this._aggInterceptProb(lp);
+        const skill = (pace * 0.5 + stamina * 0.3 + (carrier.dribbling || 60) * 0.2) / 100;
+        const successProb = clamp(skill + 0.10 - pressP, 0.35, 0.92);
+        const EV = this._evFromPositions(resultPos, ctx.side, ctx.oppSide, successProb);
+        out.push({
+            event: 'carry', target: resultPos,
+            successProb, EV, pursuers: lp.length,
+            reason: `carry forward ${distance.toFixed(0)} units${lp.length ? ` (${lp.length} closing)` : ''}`,
+        });
+        return out;
+    }
+
+    // ── Cross ───────────────────────────────────────────────────
+    // Only valid when the carrier is on a flank in the attacking
+    // third. Defenders in the cross arc reduce success.
+    _candidatesCross(carrier, pos, ctx, teammates, carrierId) {
+        const out = [];
+        const onFlank = pos.y < 25 || pos.y > 75;
+        const inAttThird = ctx.side === 'player' ? pos.x > 67 : pos.x < 33;
+        if (!onFlank || !inAttThird) return out;
+        const crossing = carrier.crossing || 60;
+        const targetX = ctx.side === 'player' ? 90 : 10;
+        const targetY = 50 + (Math.random() - 0.5) * 8;
+        const target = { x: targetX, y: targetY };
+        const boxRunners = teammates.filter(t => {
+            const tx = t.pos.x;
+            const inBox = ctx.side === 'player' ? tx > 80 : tx < 20;
+            return inBox && t.pos.y > 30 && t.pos.y < 70;
+        }).length;
+        // Crosses arc through the box — wider lane (3.5) because
+        // defenders can rise to head it.
+        const lp = this._lanePursuers(pos, target, carrierId, { ballSpeed: 18, laneWidth: 3.5 });
+        const interceptP = this._aggInterceptProb(lp);
+        const skill = (crossing / 100) * 0.7 + Math.min(0.20, boxRunners * 0.05);
+        const successProb = clamp(skill - interceptP, 0.10, 0.80);
+        const EV = this._evFromPositions(target, ctx.side, ctx.oppSide, successProb);
+        out.push({
+            event: 'cross', target,
+            successProb, EV, pursuers: lp.length,
+            reason: `cross to box (${boxRunners} runners${lp.length ? `, ${lp.length} defenders` : ''})`,
+        });
+        return out;
+    }
+
+    // ── Shot ────────────────────────────────────────────────────
+    // Now uses the same _lanePursuers helper for blockers — the
+    // hand-rolled projection logic is replaced by the shared one.
+    _candidatesShot(carrier, pos, ctx, opponents, carrierId) {
+        const out = [];
+        // A shot is available anywhere in the opponent's half. Distance is
+        // not gated here — xgShot drives the success right down for a
+        // 30-yard effort, so a long shot is always an *option* but almost
+        // never the best EV unless the player is a long-shot specialist or
+        // nothing better is on. This guarantees a carrier in the opp half
+        // is never option-less.
+        const inOppHalf = ctx.side === 'player' ? pos.x > 50 : pos.x < 50;
+        if (!inOppHalf) return out;
+        const goalX = ctx.side === 'player' ? 100 : 0;
+        const goalY = 50;
+        // Blockers in the shot lane — tight (1.8 units) because a
+        // shot is a hard strike along a precise line.
+        const lp = this._lanePursuers(
+            pos, { x: goalX, y: goalY }, carrierId,
+            { ballSpeed: 22, laneWidth: 1.8 },
+        );
+        const blockers = lp.length;
+        // GK in reach — separate check, the GK isn't in lanePursuers
+        // because we skip i=0 (GK). Find them directly.
+        let gkInReach = false;
+        for (const o of opponents) {
+            if (!o.isGK) continue;
+            const distToGoal = Math.hypot(goalX - o.pos.x, goalY - o.pos.y);
+            if (distToGoal < 10) gkInReach = true;
+            break;
+        }
+        const finishing = carrier.finishing || 60;
+        const successProb = xgShot(pos, ctx.side, finishing, blockers, gkInReach);
+        const valueSuccess = 1.0;                 // a goal
+        const valueFailure = xtValue(pos.x, pos.y, ctx.oppSide);  // opp restarts
+        const EV = successProb * valueSuccess - (1 - successProb) * valueFailure;
+        out.push({
+            event: 'shot', target: { x: goalX, y: goalY },
+            successProb, EV, blockers, gkInReach,
+            reason: `shot (xG ${(successProb * 100).toFixed(0)}%)`,
+        });
+        return out;
+    }
+
+    // ── Back-pass to the keeper ─────────────────────────────────
+    // The recycle valve. When pressed and facing your own goal, the GK
+    // is the safest outlet — high completion, but you give up territory.
+    // Backward xT is low (often negative), so on raw EV this almost never
+    // wins; we add a pressure-scaled *retention* value so a heavily-pressed
+    // carrier with a clean lane to the keeper will recycle rather than be
+    // dispossessed. Only offered when the GK is genuinely behind and within
+    // a realistic back-pass range — from the attacking half the long
+    // backward xT loss suppresses it naturally anyway.
+    _candidateBackPassGK(carrier, pos, ctx, pressure, carrierId) {
+        const slotBase = ctx.side === 'player' ? 0 : 100;
+        const gkPos = this._getPos ? this._getPos(slotBase) : null;
+        if (!gkPos) return [];
+        const back = (pos.x - gkPos.x) * ctx.dir;     // >0 → GK is behind us
+        if (back <= 4) return [];                      // GK not meaningfully behind
+        const dist = Math.hypot(gkPos.x - pos.x, gkPos.y - pos.y);
+        if (dist > 45) return [];                      // beyond a real back-pass
+        const passing = carrier.passing || 60;
+        const skillErr = Math.max(0.005, 0.12 - passing / 100 * 0.10);
+        const lp = this._lanePursuers(pos, gkPos, carrierId, { ballSpeed: 16, laneWidth: 2.2 });
+        const interceptP = this._aggInterceptProb(lp);
+        const successProb = clamp(
+            1 - skillErr - interceptP - Math.max(0, dist - 30) * 0.004,
+            0.30, 0.985,
+        );
+        const baseEV = this._evFromPositions(gkPos, ctx.side, ctx.oppSide, successProb);
+        // Retention worth of a safe recycle — ONLY when genuinely pressed.
+        // `pressure` is the nearest-opponent DISTANCE (small = pressed), so the
+        // bonus must rise as it SHRINKS: full within ~1u, gone by ~6u. (It was
+        // inverted before — rewarding a back-pass when the carrier was free,
+        // which made them recycle to the keeper far too often.)
+        const pressedness = clamp((6 - pressure) / 6, 0, 1);
+        const retention = pressedness * 0.06 * successProb;
+        const EV = baseEV + retention;
+        return [{
+            event: dist > 18 ? 'longPass' : 'shortPass',
+            target: { x: gkPos.x, y: gkPos.y }, receiverId: slotBase,
+            successProb, EV, pursuers: lp.length,
+            reason: `pass back to keeper${lp.length ? ` (${lp.length} in lane)` : ''}`,
+        }];
+    }
+
+    // ── Hold ────────────────────────────────────────────────────
+    // Always available. Value = xT at current position minus a small
+    // time-decay penalty (holding wastes seconds without progress).
+    _candidateHold(carrier, pos, ctx) {
+        const composure = carrier.composure || 60;
+        // Success = "carrier keeps the ball for a moment". High under
+        // low pressure; drops with composure under pressure.
+        const successProb = 0.80 + (composure - 60) * 0.002;
+        const value = xtValue(pos.x, pos.y, ctx.side) * 0.92; // small decay
+        const EV = successProb * value - (1 - successProb) * xtValue(pos.x, pos.y, ctx.oppSide);
+        return {
+            event: 'hold', target: pos,
+            successProb: clamp(successProb, 0.50, 0.95), EV,
+            reason: 'hold up the ball',
+        };
+    }
+
+    // ─── Helpers ────────────────────────────────────────────────
+    _playerFromSlot(slotId) {
+        const teamObj = slotId < 100 ? this.sim.playerTeam : this.sim.cpuTeam;
+        const idx = slotId < 100 ? slotId : slotId - 100;
+        return teamObj?.onField?.[idx] || null;
+    }
+
+    // ════════════════════════════════════════════════════════════
+    //   V5 WALKER LOOP + EXECUTION
+    //   Moved here from FootballSimulator (was _v5* methods).
+    //   `this.sim.X` accesses sim-owned state (rosters, score,
+    //   stats, event log, matchFlow, shared event handlers like
+    //   shotEvent/_evShot).
+    // ════════════════════════════════════════════════════════════
+
+    async run() {
+      this.sim.isRunning = true;
+      this.sim.isPaused = false;
+      this.matchTime = 0;
+      this.decisionLog = [];   // last N decisions for debug
+      this.holdStreak = 0;     // consecutive holds — decays EV
+      this.halfTimeFired = false;
+      this.lastSubCheck = 0;
+      // Phase 1+2: hand the walker reference to matchFlow so its
+      // frame loops can read walker.ball / walker.players each frame.
+      if (this.sim.matchFlow) this.sim.matchFlow._walker = this;
+      // Seed walker.players from the renderer's current positions so
+      // the first frame paints the squad where it started.
+      this.players = {};
+      const flow = this.sim.matchFlow;
+      if (flow?.pitch?.playerVisuals) {
+        for (const idStr of Object.keys(flow.pitch.playerVisuals)) {
+          this._ensurePlayer(+idStr);
+        }
+      }
+      // Recovery-grace map: slot ID → match-time ms until the player
+      // recovers from a turnover. While grace is active they're
+      // skipped as a lane-pursuer (modelling the half-second of
+      // off-balance / wrong-footed-ness after losing the ball).
+      this.recoveryGraceUntil = {};
+
+      // Possession-tree tracking — every time the ball changes
+      // teams, the current possession is closed and a new one begins.
+      // The renderer in the test page polls this list (off the game
+      // loop) to draw the event tree without blocking the match.
+      this.possessions = [];          // finalized possessions
+      this.currentPossession = null;  // in-flight possession
+      this.possessionId = 0;
+
+      // Kickoff: place ball with a CM of the chosen team.
+      this.kickoff();
+
+      // The walker is the SINGLE movement engine. Suspend MatchFlow's
+      // autonomous movers (legacy drift + GK homing); the unified per-player
+      // tick below moves everyone itself. _carrierBusy gates the carrier's
+      // multi-beat on-ball action so it isn't re-decided mid-flight.
+      const flowRef = this.sim.matchFlow;
+      flowRef?._suspendAutoMovers?.();
+      this._carrierBusy = false;
+      this._deadball = false;   // fresh match — not in a set-piece
+
+      // ── Independent clock tick (Phase 6) ───────────────────────
+      // Match-time is no longer driven by event durations. A separate
+      // wall-time ticker advances `matchTime` continuously; the
+      // walker just keeps deciding/executing events until the time
+      // runs out. Speed multiplier maps wall-ms to game-ms.
+      //
+      //   matchSpeed = 'normal' → 24 game-ms per wall-ms
+      //                            (60 game-min in ~2.5 wall-min)
+      //   matchSpeed = 'fast'   → 60 game-ms per wall-ms
+      //                            (60 game-min in ~1 wall-min)
+      //   matchSpeed = 'slow'   → 12 game-ms per wall-ms
+      //                            (60 game-min in ~5 wall-min)
+      //
+      // Pause stops the clock (lastClock resets so no catch-up).
+      const initialMin = this.sim.timeRemaining || 60;
+      this._initialMin = initialMin;
+      const MATCH_DURATION_MS = initialMin * 60 * 1000;
+      this._matchDurationMs = MATCH_DURATION_MS;
+      const HALF_TIME_MS = MATCH_DURATION_MS / 2;
+
+      // Match clock. By default the walker runs its own wall-clock ticker
+      // (production). A host can drive time itself instead by setting
+      // `walker._externalClock = true` before run() and calling
+      // advanceClock(dt) — e.g. the test page owns the clock and feeds it
+      // in. Either way, matchTime is what the tick checks for full time.
+      let clockTimer = null;
+      if (!this._externalClock) {
+        let lastClockMs = (typeof performance !== "undefined" ? performance.now() : Date.now());
+        clockTimer = setInterval(() => {
+          if (!this.sim.isRunning) return;
+          const now = (typeof performance !== "undefined" ? performance.now() : Date.now());
+          if (this.sim.isPaused) { lastClockMs = now; return; }
+          const dt = now - lastClockMs;
+          lastClockMs = now;
+          this.advanceClock(dt);
+        }, 100);
+      }
+
+      // ── Unified per-player tick ────────────────────────────────
+      // One beat. Freeze the world once, then walk EVERY player against
+      // that SAME snapshot (so a player decided later can't react to one
+      // that already moved this tick): the carrier picks an on-ball action
+      // (if free), the GKs and everyone else pick a movement. No parallel
+      // loops — this single tick is the whole engine.
+      // Re-evaluation cadence. This is the MINOR-point clock — every player
+      // re-targets against the live situation each beat — so it must stay
+      // responsive in WALL-time. It was _ms(500) = ~1.4s at normal speed, which
+      // (with real-life-slow motion) made players glide to stale targets and
+      // look laggy. ~450ms keeps them tracking the play; the carrier's heavier
+      // decision is still gated by _carrierBusy during multi-beat actions, and
+      // committed off-ball intents persist across beats (only the target moves),
+      // so this doesn't thrash. Lightly scaled by speed but floored at 220ms.
+      const beatMs = () => {
+        const m = this.sim.matchFlow?._ms ? this.sim.matchFlow._ms(160) : 160;
+        return Math.max(220, m);
+      };
+
+      const tick = () => {
+        if (!this.sim.isRunning) {
+          if (clockTimer) clearInterval(clockTimer);
+          this._tickTimer = null;
+          return;
+        }
+
+        // Full time.
+        if (this.matchTime >= MATCH_DURATION_MS) {
+          if (clockTimer) clearInterval(clockTimer);
+          this.sim.timeRemaining = 0;
+          try { this.sim.updateUI?.(); } catch (e) {}
+          this.sim.addEvent(
+            `⏱ FULL TIME — ${this.sim.playerScore} - ${this.sim.cpuScore}`,
+            "goal", null, "high",
+          );
+          try { this.sim.endMatch?.(); } catch (e) {}
+          this.sim.isRunning = false;
+          this._tickTimer = null;
+          return;
+        }
+
+        // Paused — idle the beat (the clock freezes itself).
+        if (this.sim.isPaused) { this._tickTimer = setTimeout(tick, beatMs()); return; }
+
+        // Half-time — once at the midpoint, then immediate second-half
+        // kickoff by the other team.
+        if (!this.halfTimeFired && this.matchTime >= HALF_TIME_MS) {
+          this.halfTimeFired = true;
+          this.sim.addEvent("⏱ HALF TIME", "pass", null, "high");
+          [this.sim.playerTeam, this.sim.cpuTeam].forEach(t =>
+            t?.onField?.forEach(p => {
+              if (typeof p.condition === "number")
+                p.condition = Math.min(100, p.condition + 10);
+            })
+          );
+          const otherTeam = this.sim._attackTeam === "player" ? "cpu" : "player";
+          this.kickoff(otherTeam);
+          this._tickTimer = setTimeout(tick, beatMs());
+          return;
+        }
+
+        // Periodic sub evaluation — every ~5 game-min.
+        if (this.matchTime - this.lastSubCheck > 5 * 60 * 1000) {
+          this.lastSubCheck = this.matchTime;
+          try { this.sim._evaluateAutoSubs?.(); } catch (e) {}
+        }
+
+        // Return-to-position phase (after a goal). The clock keeps running;
+        // players jog back to their own half. Kickoff fires only once they
+        // are home. Skips the carrier/off-ball sections entirely.
+        if (this._restart) {
+          this._stepRestart();
+          this._tickTimer = setTimeout(tick, beatMs());
+          return;
+        }
+
+        // No carrier yet (kickoff / unresolved) — establish one, move on.
+        if (this.currentCarrier == null) {
+          this.kickoff();
+          this._tickTimer = setTimeout(tick, beatMs());
+          return;
+        }
+
+        // ── Freeze the world: every player decides against THIS snapshot ──
+        flowRef?._beginTickSnapshot?.();
+
+        // Per-tick zone-strength field, stored in game state — read by
+        // high-vision passing to exploit thin opponent zones (and available
+        // to any other decision that wants it).
+        this._zoneGrid = this._computeZoneGrid();
+
+        // (1) Carrier — on-ball action, decided first against the frozen
+        //     world, and only if a prior action isn't still in flight.
+        if (!this._carrierBusy) {
+          const decision = this.decideV5(this.currentCarrier);
+          if (decision) {
+            // Hold-streak decay — force another action after repeated holds.
+            if (decision.event === "hold") {
+              this.holdStreak++;
+              if (this.holdStreak >= 3) {
+                const alt = (decision.candidates || [])
+                  .filter(c => c.event !== "hold")
+                  .sort((a, b) => b.EV - a.EV)[0];
+                // Best real option if one exists; otherwise FORCE an outlet
+                // (release to nearest mate / carry out) so a marked, isolated
+                // carrier can never hold indefinitely.
+                Object.assign(decision, alt || this._forcedOutlet(this.currentCarrier));
+                this.holdStreak = 0;
+              }
+            } else {
+              this.holdStreak = 0;
+            }
+
+            this.decisionLog.push({
+              t: Math.round(this.matchTime / 1000),
+              carrier: this.currentCarrier,
+              event: decision.event,
+              EV: Number(decision.EV?.toFixed(3)),
+              reason: decision.reason,
+            });
+            if (this.decisionLog.length > 50) this.decisionLog.shift();
+
+            this.recordPossession(decision);
+
+            // execute() spans multiple beats; gate with _carrierBusy so the
+            // carrier isn't re-decided mid-action. Off-ball keeps ticking.
+            this._carrierBusy = true;
+            Promise.resolve()
+              .then(() => this.execute(decision))
+              .catch(e => console.error("V5 execute failed:", e, decision))
+              .finally(() => {
+                this._carrierBusy = false;
+                this.sim.updateStats?.();
+                this.sim.updateUI?.();
+                // Event resolved → every off-ball player updates against the
+                // new state now, before the next beat.
+                this.sim.matchFlow?._agentReactNow?.();
+              });
+          }
+        }
+
+        // (2) Everyone else — off-ball outfielders + GKs, SAME snapshot.
+        try { flowRef?._agentOffBallStep?.(); } catch (e) {}
+
+        flowRef?._endTickSnapshot?.();
+
+        this._tickTimer = setTimeout(tick, beatMs());
+      };
+
+      if (this._tickTimer) clearTimeout(this._tickTimer);
+      this._tickTimer = setTimeout(tick, beatMs());
+    }
+
+    // Advance the match clock by `wallDtMs` of wall-time. The engine applies
+    // its own speed multiplier to convert wall-time → game-time. The host
+    // calls this when driving the clock externally (_externalClock); the
+    // internal ticker calls it otherwise. The unified tick ends the match
+    // when matchTime reaches the duration — so feeding time here is what
+    // "determines when the match ends".
+    advanceClock(wallDtMs) {
+      if (!this.sim.isRunning || this.sim.isPaused) return;
+      if (!(wallDtMs > 0)) return;
+      this.matchTime += wallDtMs * this._currentSpeedMult();
+      this.sim.timeRemaining = Math.max(0, (this._initialMin || 60) - this.matchTime / 60000);
+      try { this.sim.updateUI?.(); } catch (e) {}
+    }
+
+    // Game-ms advanced per ms of wall-time. Wall-time × this = game-time.
+    // Tuned so a 60 game-min match completes in roughly:
+    //   slow=12  → 5 wall-min     normal=19.2 → ~3.1 wall-min
+    //   fast=60  → 1 wall-min
+    // 'normal' is set 20% slower than the old 24 (≈ a CM 03/04 normal-speed
+    // match's pacing — a more deliberate, watchable tempo).
+    _currentSpeedMult() {
+      const speed = this.sim.matchSpeed || 'normal';
+      return ({ slow: 12, normal: 19.2, fast: 60 })[speed] || 19.2;
+    }
+
+    // Kickoff — picks a CM of a random team as the starting carrier,
+    // animates the ball to them via _ballTo.
+    // Kickoff positions for both teams — all 22 players in their own
+    // halves, ball at the centre spot. The kicking team's central
+    // midfielder is placed AT the centre spot (the kickoff taker).
+    // Returns { [slotId]: { x, y } } covering every on-field player.
+    //
+    // Used by initial kickoff AND every goal restart, so positions are
+    // deterministic from formation rather than wherever the players
+    // happened to be when the ball went in.
+    kickoffPositions(kickingTeam) {
+      const positions = {};
+      // Per-team kickoff layout: GK on goal line, defenders on edge
+      // of the box, midfield just behind halfway, forwards along the
+      // half-way line in own half (one of them becomes the taker).
+      const layout = (teamId) => {
+        const team1 = teamId === 1;
+        return {
+          gkX: team1 ? 8 : 92,
+          defX: team1 ? 22 : 78,
+          midX: team1 ? 38 : 62,
+          fwdX: team1 ? 47 : 53,  // just inside own half
+        };
+      };
+      const fill = (teamObj, teamId, slotBase, isKicking) => {
+        if (!teamObj?.onField) return;
+        const L = layout(teamId);
+        const onField = teamObj.onField;
+        // Group players by role.
+        const groups = { GK: [], DEF: [], MID: [], FWD: [] };
+        const roleOf = (pos) => {
+          if (pos === 'GK') return 'GK';
+          if (['CB', 'LB', 'RB', 'LWB', 'RWB'].includes(pos)) return 'DEF';
+          if (['CDM', 'CM', 'CAM', 'LM', 'RM'].includes(pos)) return 'MID';
+          return 'FWD';
+        };
+        for (let i = 0; i < onField.length; i++) {
+          groups[roleOf(onField[i].position)].push({ i, p: onField[i] });
+        }
+        // Spread each group across y∈[10..90].
+        const spreadY = (n, min = 10, max = 90) => {
+          if (n === 1) return [(min + max) / 2];
+          const step = (max - min) / (n - 1);
+          return Array.from({ length: n }, (_, k) => min + k * step);
+        };
+        const writeRow = (rows, xCol, yMin, yMax) => {
+          const ys = spreadY(rows.length, yMin, yMax);
+          rows.forEach((r, k) => {
+            positions[slotBase + r.i] = { x: xCol, y: ys[k] };
+          });
+        };
+        writeRow(groups.GK,  L.gkX,  50, 50);
+        writeRow(groups.DEF, L.defX, 15, 85);
+        writeRow(groups.MID, L.midX, 18, 82);
+        writeRow(groups.FWD, L.fwdX, 30, 70);
+
+        // The kicking team's most-central midfielder takes the kick
+        // at the centre spot.
+        if (isKicking && groups.MID.length) {
+          const centerMid = groups.MID
+            .slice()
+            .sort((a, b) => Math.abs((positions[slotBase + a.i].y) - 50) -
+                            Math.abs((positions[slotBase + b.i].y) - 50))[0];
+          positions[slotBase + centerMid.i] = { x: 50, y: 50 };
+        }
+      };
+      fill(this.sim.playerTeam, 1, 0,   kickingTeam === "player");
+      fill(this.sim.cpuTeam,    2, 100, kickingTeam === "cpu");
+      return positions;
+    }
+
+    // Snap (or animate) every player to their kickoff position, place
+    // the ball at the centre spot, and set the kickoff taker as the
+    // walker's carrier. Used by initial kickoff AND post-goal restart.
+    kickoff(kickingTeam = null) {
+      const team = kickingTeam || (Math.random() < 0.5 ? "player" : "cpu");
+      const teamObj = team === "player" ? this.sim.playerTeam : this.sim.cpuTeam;
+      const onField = teamObj?.onField || [];
+      const slotBase = team === "player" ? 0 : 100;
+
+      // Move every player to their kickoff position. ms=900 reads as
+      // "players jog back into position" — long enough to be visible
+      // and clearly distinct from in-play motion.
+      const positions = this.kickoffPositions(team);
+      if (this.sim.matchFlow?._move) {
+        this._moveSource = 'deadball';   // legitimate phase-boundary write
+        for (const slotIdStr of Object.keys(positions)) {
+          const slotId = +slotIdStr;
+          const pos = positions[slotId];
+          this.sim.matchFlow._move(slotId, pos.x, pos.y, 900);
+        }
+        this._moveSource = null;
+      }
+      // Drop the ball at the centre spot.
+      if (this.sim.matchFlow?._placeBall) this.sim.matchFlow._placeBall(50, 50);
+
+      // Find the kicking team's central midfielder (now at 50,50) and
+      // set them as the carrier. The walker picks them up next iter.
+      const mids = ["CM", "CDM", "CAM"];
+      let idx = -1;
+      for (let i = 0; i < onField.length; i++) {
+        const slotId = slotBase + i;
+        const p = positions[slotId];
+        if (p && p.x === 50 && p.y === 50 && mids.includes(onField[i].position)) {
+          idx = i;
+          break;
+        }
+      }
+      if (idx < 0) idx = onField.findIndex(p => mids.includes(p.position));
+      if (idx < 0) idx = 5;
+      this.currentCarrier = slotBase + idx;
+      if (this.sim.matchFlow?._ballOwner !== undefined) {
+        this.sim.matchFlow._ballOwner = this.currentCarrier;
+      }
+      this.sim._attackTeam = team;
+    }
+
+    // ── Return-to-position (post-goal) ──────────────────────────
+    // Set up the restart phase. The ball is placed on the centre spot and
+    // every player jogs back to their kickoff position at distance-based
+    // pace (far players take longer). No carrier yet — _stepRestart polls
+    // each beat and fires the actual kickoff once everyone is home.
+    _beginRestart(team) {
+      const teamObj = team === "player" ? this.sim.playerTeam : this.sim.cpuTeam;
+      const onField = teamObj?.onField || [];
+      const slotBase = team === "player" ? 0 : 100;
+      const positions = this.kickoffPositions(team);
+
+      // Identify the kickoff taker (kicking team's central mid at 50,50).
+      const mids = ["CM", "CDM", "CAM"];
+      let idx = -1;
+      for (let i = 0; i < onField.length; i++) {
+        const p = positions[slotBase + i];
+        if (p && p.x === 50 && p.y === 50 && mids.includes(onField[i].position)) { idx = i; break; }
+      }
+      if (idx < 0) idx = onField.findIndex(p => mids.includes(p.position));
+      if (idx < 0) idx = 5;
+
+      // Ball to the centre spot while players walk back; no owner yet.
+      if (this.sim.matchFlow?._placeBall) this.sim.matchFlow._placeBall(50, 50);
+      if (this.sim.matchFlow?._ballOwner !== undefined) this.sim.matchFlow._ballOwner = null;
+      this.currentCarrier = null;
+      this._carrierBusy = false;
+
+      this._restart = {
+        phase: "return",
+        team,
+        positions,
+        taker: slotBase + idx,
+        startedAt: performance.now(),
+      };
+    }
+
+    // Per-beat step of the return phase. Re-issues a jog toward each player's
+    // kickoff spot (sticky — won't restart an in-flight tween) and finalises
+    // the kickoff when everyone has arrived (or after a safety timeout so a
+    // stuck tween can't hang the restart).
+    _stepRestart() {
+      const r = this._restart;
+      if (!r) return;
+      const flow = this.sim.matchFlow;
+      // Celebration phase: _evGoal owns the choreography; just wait it out.
+      if (r.phase !== "return" || !flow) return;
+
+      const TOL = 2.5;          // "home" tolerance, pitch units
+      // Safety cap. Real-life motion means a long jog-back (a celebrator
+      // returning from the far corner) genuinely takes ~15–20s, so the cap is
+      // generous to let players actually arrive before kickoff is forced.
+      const MAX_MS = flow._ms ? flow._ms(9000) : 9000;   // safety cap
+      let allHome = true;
+      this._moveSource = 'deadball';   // legitimate phase-boundary write
+      for (const slotIdStr of Object.keys(r.positions)) {
+        const slotId = +slotIdStr;
+        const pos = r.positions[slotId];
+        flow._moveAtPaceV4?.(slotId, pos.x, pos.y, "jog");
+        const v = flow._vis?.(slotId);
+        if (v && Math.hypot(pos.x - v.pitchX, pos.y - v.pitchY) > TOL) allHome = false;
+      }
+      this._moveSource = null;
+
+      const timedOut = performance.now() - r.startedAt > MAX_MS;
+      if (allHome || timedOut) {
+        // Everyone home — fire the kickoff. Snap any stragglers, set the
+        // taker as carrier, hand them the ball, resume play.
+        if (flow._placeBall) flow._placeBall(50, 50);
+        this.currentCarrier = r.taker;
+        if (flow._ballOwner !== undefined) flow._ballOwner = r.taker;
+        this.sim._attackTeam = r.team;
+        this._restart = null;
+        this.sim.addEvent?.("⚽ Kick-off", "pass", r.team, "low");
+      }
+    }
+
+    // ── Action execution dispatcher ─────────────────────────────
+    // Returns the action's duration in ms (added to match clock).
+    async execute(decision) {
+      switch (decision.event) {
+        case "shortPass":   return this.execPass(decision, false);
+        case "longPass":    return this.execPass(decision, true);
+        case "throughBall": return this.execThroughBall(decision);
+        case "dribble":     return this.execDribble(decision);
+        case "carry":       return this.execCarry(decision);
+        case "cross":       return this.execCross(decision);
+        case "shot":        return this.execShot(decision);
+        case "hold":        return this.execHold(decision);
+        default:            return 1000;
+      }
+    }
+
+    // Possession-tree recorder. Called from the walker loop after
+    // each decision is logged. If the carrier's team has changed,
+    // close the current possession + start a new one (the "next
+    // tree" the renderer will draw).
+    recordPossession(decision) {
+      const carrierId = this.currentCarrier;
+      if (carrierId == null) return;
+      const team = carrierId < 100 ? "player" : "cpu";
+      if (!this.currentPossession || this.currentPossession.team !== team) {
+        // Finalize previous + start a new possession root.
+        if (this.currentPossession) {
+          this.currentPossession.endedAt = this.matchTime;
+          this.currentPossession.endReason = "turnover";
+          this.possessions.push(this.currentPossession);
+          if (this.possessions.length > 60) this.possessions.shift();
+        }
+        this.currentPossession = {
+          id: ++this.possessionId,
+          team,
+          startedAt: this.matchTime,
+          decisions: [],
+        };
+      }
+      const carrier = this._playerFromSlot(carrierId);
+      // Capture all candidates considered, with their picked flag.
+      // Sorted by EV desc so the renderer can show best-first.
+      // `receiverId` is kept for pass-type candidates so the tree
+      // renderer can compute a 1-step lookahead via decideV5 on the
+      // hypothetical receiver.
+      const candidates = (decision.candidates || [])
+        .map((c) => ({
+          event: c.event,
+          EV: Number(c.EV?.toFixed?.(3)) || 0,
+          successProb: Number(c.successProb?.toFixed?.(2)) || 0,
+          reason: c.reason || "",
+          picked: !!c.picked,
+          receiverId: c.receiverId,
+        }))
+        .sort((a, b) => b.EV - a.EV);
+      this.currentPossession.decisions.push({
+        t: Math.round(this.matchTime / 1000),
+        carrierId,
+        carrierName: carrier?.name || `#${carrierId}`,
+        carrierPos: carrier?.position || "?",
+        event: decision.event,
+        EV: Number(decision.EV?.toFixed?.(3)) || 0,
+        successProb: Number(decision.successProb?.toFixed?.(2)) || 0,
+        reason: decision.reason || "",
+        candidates,
+      });
+    }
+
+    // Per-action condition cost. Maps to CM 03/04-style condition
+    // drain (0-100 scale). Sprints (dribble) cost the most; passes
+    // are cheap; holds are nearly free.
+    drainCost(event) {
+      return ({
+        shortPass:   0.2,
+        longPass:    0.5,
+        throughBall: 0.5,
+        dribble:     1.2,
+        carry:       0.8,
+        cross:       0.7,
+        shot:        0.8,
+        hold:        0.1,
+      })[event] || 0.3;
+    }
+
+    drainCondition(player, event) {
+      if (!player) return;
+      if (typeof player.condition !== "number") player.condition = 100;
+      const cost = this.drainCost(event);
+      const det = (player.determination || 70) / 100;
+      // Determined players burn less for the same effort.
+      player.condition = Math.max(0, player.condition - cost * (1 - det * 0.3));
+    }
+
+    // Helper: ball-loose race → sets currentCarrier from the winner.
+    // Used for failed actions (intercepted pass, lost dribble, etc.).
+    // ─── Pulse ────────────────────────────────────────────────────
+    // Real-time tick that runs DURING each action's animation. Every
+    // ~80 ms it evaluates live state and can fire an INTERRUPT that
+    // overrides the pre-rolled outcome. Models football moments the
+    // static decision tree can't: a covering defender sprinting in,
+    // a foul mid-action, a sudden injury, a freak bad touch.
+    //
+    // Each V5 executor races emit-completion against the pulse. If
+    // the pulse interrupts first, the planned outcome is dropped and
+    // fireInterrupt resolves the new event.
+    _startPulse(carrierId, opts = {}) {
+      const ctx = {
+        carrierId,
+        kind: opts.kind || "generic",
+        startMatchTime: this.matchTime,
+        interrupted: false,
+        resolver: null,
+        promise: null,
+        interval: null,
+      };
+      ctx.promise = new Promise((resolve) => { ctx.resolver = resolve; });
+      const tick = () => {
+        if (ctx.interrupted) return;
+        const interrupt = this._pulseCheck(ctx);
+        if (interrupt) {
+          ctx.interrupted = true;
+          ctx.resolver({ kind: "interrupted", interrupt });
+        }
+      };
+      ctx.interval = setInterval(tick, 80);
+      return ctx;
+    }
+
+    _stopPulse(ctx) {
+      if (!ctx) return;
+      if (ctx.interval) clearInterval(ctx.interval);
+      ctx.interval = null;
+      if (!ctx.interrupted) {
+        ctx.resolver({ kind: "completed" });
+      }
+    }
+
+    // Run an emit with Pulse active. Resolves to either
+    //   { kind: 'completed' }   (animation finished normally)
+    //   { kind: 'interrupted', interrupt }   (Pulse fired mid-action)
+    async raceEmitVsPulse(carrierId, kind, emitPromise) {
+      const pulse = this._startPulse(carrierId, { kind });
+      const racePromise = emitPromise.then(() => ({ kind: "completed" }));
+      const result = await Promise.race([racePromise, pulse.promise]);
+      this._stopPulse(pulse);
+      return result;
+    }
+
+    // Per-pulse check: rolls each interrupt source independently.
+    // Returns the first interrupt object that fires, or null.
+    // Per-tick probabilities are kept low (0.01-0.2 %) so cumulative
+    // chance per action sits at ~5 % — present but not noisy.
+    _pulseCheck(ctx) {
+      const carrierId = ctx.carrierId;
+      if (carrierId == null) return null;
+      const carrier = this._playerFromSlot(carrierId);
+      if (!carrier) return null;
+      const carrierPos = this._getPos(carrierId);
+      if (!carrierPos) return null;
+
+      // NOTE: the "surprise sprint tackle" interrupt was removed — tackles on
+      // the carrier are now resolved DETERMINISTICALLY by the contact-duel race
+      // (_carrierContactDuel) at the start of each on-ball action: a defender
+      // only wins the ball if his body actually reaches the carrier before he
+      // releases it. The Pulse keeps the non-contact mishaps below.
+
+      // ── 2. Foul ────────────────────────────────────────────────
+      // Mid-action late tackle. Only fires when there's an opp
+      // actually nearby (so it's not random).
+      if (Math.random() < 0.0008) {
+        const nearOpp = this._pulseNearestOpp(carrierId, carrierPos, 5);
+        if (nearOpp) {
+          return { type: "foul", fouler: nearOpp.player, foulerId: nearOpp.id, pos: carrierPos };
+        }
+      }
+
+      // ── 3. Bad touch ───────────────────────────────────────────
+      // Carrier loses control unprompted — common with low-balance
+      // / low-dribbling players under sustained pressure.
+      const balance = carrier.balance ?? 60;
+      const dribbling = carrier.dribbling ?? 60;
+      const skill = (balance + dribbling) / 200;
+      const badTouchRate = Math.max(0, 0.0010 - skill * 0.0006);
+      if (Math.random() < badTouchRate) {
+        return { type: "bad_touch", pos: carrierPos };
+      }
+
+      // ── 4. Injury ──────────────────────────────────────────────
+      // Per-action chance, scaled inversely by stamina/condition.
+      const condition = (typeof carrier.condition === "number" ? carrier.condition : 100);
+      const injuryRate = Math.max(0, 0.0002 + (100 - condition) / 100 * 0.0006);
+      if (Math.random() < injuryRate) {
+        return { type: "injury", victim: carrier, victimId: carrierId };
+      }
+
+      return null;
+    }
+
+    // Helper for sprint-tackle interrupt: pick the nearest opp
+    // outfielder NOT already in recovery grace, within 7 units of
+    // the carrier. Their pace decides if they "caught up".
+    _pulseFindSprintTackler(carrierId, carrierPos) {
+      const side = carrierId < 100 ? "player" : "cpu";
+      const oppSide = side === "player" ? "cpu" : "player";
+      const oppObj = oppSide === "player" ? this.sim.playerTeam : this.sim.cpuTeam;
+      const onField = oppObj?.onField || [];
+      const slotBase = oppSide === "player" ? 0 : 100;
+      const graceMap = this.recoveryGraceUntil;
+      const now = this.matchTime || 0;
+      let best = null, bestScore = -Infinity;
+      for (let i = 1; i < onField.length; i++) {
+        const id = slotBase + i;
+        if (graceMap && graceMap[id] && graceMap[id] > now) continue;
+        const p = onField[i];
+        const pos = this._getPos(id);
+        if (!pos) continue;
+        const d = Math.hypot(pos.x - carrierPos.x, pos.y - carrierPos.y);
+        if (d > 7) continue;
+        // Score by pace + acceleration / distance — fastest, closest.
+        const pace = (p.pace || 60) + (p.acceleration || 60);
+        const score = pace - d * 8;
+        if (score > bestScore) { bestScore = score; best = { id, player: p }; }
+      }
+      return best;
+    }
+
+    // Apply an interrupt's effect: update state, commentary, stats,
+    // mark the tree node. Returns the duration the interrupt consumes
+    // (added to match clock by the calling executor).
+    async fireInterrupt(intr, originalDecision) {
+      const carrierId = this.currentCarrier;
+      const team = carrierId < 100 ? "player" : "cpu";
+      const oppTeam = team === "player" ? "cpu" : "player";
+      const carrier = this._playerFromSlot(carrierId);
+      const carrierName = `<b class="ev-name">${carrier?.name || "Carrier"}</b>`;
+
+      // Stamp the interrupt info on the most-recent decision in the
+      // tree so the renderer can show "intent X → interrupted: Y".
+      const cp = this.currentPossession;
+      if (cp?.decisions?.length) {
+        const last = cp.decisions[cp.decisions.length - 1];
+        last.interrupt = intr.type;
+        last.interruptDetail =
+          intr.type === "tackle"   ? `tackled by ${intr.tackler?.name || "defender"}` :
+          intr.type === "foul"     ? `fouled by ${intr.fouler?.name || "opponent"}` :
+          intr.type === "bad_touch"? "bad touch" :
+          intr.type === "injury"   ? `${intr.victim?.name || "carrier"} injured` :
+          "interrupted";
+      }
+
+      switch (intr.type) {
+        case "tackle": {
+          const tackler = intr.tackler;
+          const tacklerName = `<b class="ev-name">${tackler?.name || "Defender"}</b>`;
+          this.sim.addEvent(
+            `⚡ ${tacklerName} sprints in and tackles ${carrierName}!`,
+            "tackle", oppTeam, "medium",
+          );
+          this.sim._addStat(tackler, "tackles");
+          if (oppTeam === "player") this.sim.stats.playerTackles++;
+          else this.sim.stats.cpuTackles++;
+          this.sim._addStat(carrier, "dispossessed");
+          this.markRecoveryGrace(carrierId);
+          this.currentCarrier = intr.tacklerId;
+          this.sim._attackTeam = oppTeam;
+          this.sim.matchFlow?._agentReactNow?.();   // turnover — off-ball reacts immediately
+          const cpos = this._getPos(carrierId) || { x: 50, y: 50 };
+          await this._animate("_evTackle", { team: oppTeam, x: cpos.x, y: cpos.y });
+          this.sim.matchFlow?._ballTo?.(intr.tacklerId, 320);
+          return 900;
+        }
+        case "foul": {
+          const fouler = intr.fouler;
+          const foulerName = `<b class="ev-name">${fouler?.name || "Opponent"}</b>`;
+          const minute = this.sim.rules.getMatchMinute(this.sim.timeRemaining);
+          this.sim._addStat(fouler, "fouls");
+          this.sim._addStat(carrier, "foulsSuffered");
+          if (team === "player") this.sim.stats.playerFouls++;
+          else this.sim.stats.cpuFouls++;
+          const fpos = this._getPos(carrierId) || { x: 50, y: 50 };
+          // PENALTY if the foul is in the attacking team's opponent box
+          // (player attacks x=100 → box x>83; cpu attacks x=0 → box x<17),
+          // central-ish; otherwise a free kick.
+          const inBox = ((team === "player" && fpos.x > 83) ||
+                         (team === "cpu" && fpos.x < 17)) &&
+                        fpos.y > 21 && fpos.y < 79;
+          if (inBox) {
+            this.sim.addEvent(
+              `🟨 Foul by ${foulerName} (${minute}') in the box — PENALTY!`,
+              "tackle", team, "high",
+            );
+            return await this._awardPenalty(team);
+          }
+          this.sim.addEvent(
+            `🟡 Foul by ${foulerName} (${minute}') — free kick to ${carrierName}'s team.`,
+            "tackle", team, "medium",
+          );
+          // DEAD-BALL: suspend the off-ball agent sweep — the wall/taker are
+          // scripted, everyone else just waits — until the kick is taken.
+          this._deadball = true;
+          try {
+            await this._animate("_evFreekick", {
+              team, x: fpos.x, y: fpos.y, takerId: carrierId,
+            });
+          } finally { this._deadball = false; }
+          return 1100;
+        }
+        case "bad_touch": {
+          this.sim.addEvent(
+            `💢 ${carrierName} loses control — heavy touch lets it go!`,
+            "tackle", oppTeam, "low",
+          );
+          this.sim._addStat(carrier, "dispossessed");
+          this.markRecoveryGrace(carrierId);
+          await this._animate("_evTackle", {
+            team: oppTeam, x: intr.pos.x, y: intr.pos.y,
+          });
+          this.looseBall(intr.pos.x, intr.pos.y);
+          return 800;
+        }
+        case "injury": {
+          const minute = this.sim.rules.getMatchMinute(this.sim.timeRemaining);
+          this.sim.addEvent(
+            `🚑 ${carrierName} goes down — looks injured (${minute}').`,
+            "tackle", null, "medium",
+          );
+          this.sim._addStat(carrier, "injuries");
+          // Ball drops where the carrier stood; loose-ball race.
+          const pos = this._getPos(carrierId) || { x: 50, y: 50 };
+          this.markRecoveryGrace(carrierId, 3000);
+          this.looseBall(pos.x, pos.y);
+          return 1500;
+        }
+        default:
+          return 600;
+      }
+    }
+
+    // ─── Contact-based duel model ───────────────────────────────
+    // A challenge happens ONLY if a defender's body actually reaches the
+    // carrier before the ball leaves him. The carrier needs RELEASE TIME to
+    // get his action away — a "swing the leg" wind-up that grows with the
+    // distance struck and shrinks with technique. Meanwhile the nearest
+    // defender is closing; if his time-to-CONTACT beats the release time he
+    // gets there first and a duel is fought for the ball. A carrier moving
+    // away FASTER than his pursuer is never reached — no duel, free to play.
+
+    // Wind-up (base ms, pre speed-mult). Bigger strike → longer backswing;
+    // better technique/composure → quicker release.
+    _releaseBaseMs(carrier, action, dist) {
+      const swing = action === "shot"     ? 220
+                  : action === "longPass" ? 200
+                  : action === "cross"    ? 190
+                  :                         130;   // short / through pass
+      const distMs = dist * 4.5;
+      const tech = ((carrier?.technique ?? carrier?.passing ?? 60)
+                  + (carrier?.composure ?? 60)
+                  + (carrier?.passing  ?? 60)) / 3;
+      const techFactor = 1 - (tech - 50) / 180;    // tech 90 → 0.78, 40 → 1.06
+      return Math.max(90, (swing + distMs) * techFactor);
+    }
+
+    // Nearest opponent who can physically CONTACT the carrier, and the base-ms
+    // until he does. `fleeMsPerUnit` is the carrier's pace if he's moving away
+    // (0 when planted to strike): if the defender can't out-close it, he never
+    // arrives. Returns { id, player, contactMs } or null.
+    _nearestContact(carrierId, fleeMsPerUnit) {
+      const flow = this.sim.matchFlow;
+      const cpos = this._getPos(carrierId);
+      if (!cpos) return null;
+      const side = carrierId < 100 ? "player" : "cpu";
+      const oppSide = side === "player" ? "cpu" : "player";
+      const oppObj = oppSide === "player" ? this.sim.playerTeam : this.sim.cpuTeam;
+      const onField = oppObj?.onField || [];
+      const slotBase = oppSide === "player" ? 0 : 100;
+      const grace = this.recoveryGraceUntil || {};
+      const now = this.matchTime || 0;
+      const CONTACT = 2.2;                                  // bodies "touch"
+      const carSpd = fleeMsPerUnit > 0 ? 1 / fleeMsPerUnit : 0;  // units/base-ms away
+      let best = null, bestMs = Infinity;
+      for (let i = 1; i < onField.length; i++) {
+        const id = slotBase + i;
+        if (grace[id] && grace[id] > now) continue;          // just beaten — off-balance
+        const pos = this._getPos(id);
+        if (!pos) continue;
+        const gap = Math.hypot(pos.x - cpos.x, pos.y - cpos.y) - CONTACT;
+        if (gap <= 0) return { id, player: onField[i], contactMs: 0 };  // already on him
+        const defPerUnit = flow?._runMsFor
+          ? flow._runMsFor(flow._playerInfo?.[id], 1, { effort: "sprint" })
+          : 28;
+        const defSpd = 1 / Math.max(1e-4, defPerUnit);       // units/base-ms toward carrier
+        const closeSpd = defSpd - carSpd;
+        if (closeSpd <= 0) continue;                         // carrier outruns him
+        const contactMs = gap / closeSpd;
+        if (contactMs < bestMs) { bestMs = contactMs; best = { id, player: onField[i], contactMs }; }
+      }
+      return best;
+    }
+
+    // Resolve the 50/50 once contact is made: tackler's challenge vs the
+    // carrier's protection of the ball, weighted by local zone strength.
+    _resolveContactDuel(carrierId, tacklerId) {
+      const carrier = this._playerFromSlot(carrierId);
+      const tackler = this._playerFromSlot(tacklerId);
+      const cpos = this._getPos(carrierId);
+      const protect = (carrier?.dribbling || 60) * 0.40 + (carrier?.strength || 60) * 0.30
+                    + (carrier?.balance || 60) * 0.20 + (carrier?.composure || 60) * 0.10;
+      const tackle  = (tackler?.tackling || 60) * 0.45 + (tackler?.strength || 60) * 0.30
+                    + (tackler?.aggression || 60) * 0.15 + (tackler?.anticipation || 60) * 0.10;
+      const side = carrierId < 100 ? "player" : "cpu";
+      const oppSide = side === "player" ? "cpu" : "player";
+      const share = cpos ? this._localShare(cpos.x, cpos.y, side, oppSide) : 0.5;
+      const cW = protect * (0.7 + 0.6 * share)       * (0.85 + Math.random() * 0.3);
+      const tW = tackle  * (0.7 + 0.6 * (1 - share)) * (0.85 + Math.random() * 0.3);
+      return tW > cW ? "tackler" : "carrier";
+    }
+
+    // Run the race for one on-ball action. Returns a DURATION (a duel was
+    // fought and the planned action is aborted) or null (carrier got it away /
+    // rode the challenge — proceed). `windowMs` is how long the ball stays on
+    // his boot (the release wind-up, or the exposure time of a carry).
+    async _carrierContactDuel(carrierId, dist, windowMs, fleeing) {
+      const flow = this.sim.matchFlow;
+      const carrier = this._playerFromSlot(carrierId);
+      if (!carrier) return null;
+      // A fleeing carrier drives at pace (sprint, with the ball penalty), so a
+      // same-or-slower pursuer can't reel him in — only a quicker defender, or
+      // one already alongside, gets to contest.
+      const fleeMsPerUnit = fleeing && flow?._runMsFor
+        ? flow._runMsFor(flow._playerInfo?.[carrierId], 1, { effort: "sprint", hasBall: true })
+        : 0;
+      const contact = this._nearestContact(carrierId, fleeMsPerUnit);
+      if (!contact || contact.contactMs >= windowMs) return null;  // released / escaped first
+      // Defender reached him before the ball left — fight for it.
+      if (this._resolveContactDuel(carrierId, contact.id) === "tackler") {
+        return await this.fireInterrupt(
+          { type: "tackle", tackler: contact.player, tacklerId: contact.id,
+            pos: this._getPos(carrierId) },
+          null,
+        );
+      }
+      return null;   // carrier shielded / rode it — play on
+    }
+
+    _pulseNearestOpp(carrierId, carrierPos, maxDist) {
+      const side = carrierId < 100 ? "player" : "cpu";
+      const oppSide = side === "player" ? "cpu" : "player";
+      const oppObj = oppSide === "player" ? this.sim.playerTeam : this.sim.cpuTeam;
+      const onField = oppObj?.onField || [];
+      const slotBase = oppSide === "player" ? 0 : 100;
+      let best = null, bestD = Infinity;
+      for (let i = 1; i < onField.length; i++) {
+        const id = slotBase + i;
+        const p = onField[i];
+        const pos = this._getPos(id);
+        if (!pos) continue;
+        const d = Math.hypot(pos.x - carrierPos.x, pos.y - carrierPos.y);
+        if (d > maxDist) continue;
+        if (d < bestD) { bestD = d; best = { id, player: p }; }
+      }
+      return best;
+    }
+
+    // Mark a slot as off-balance for `durationMs` of match time. While
+    // active, `_lanePursuers` skips them — modelling the brief moment
+    // the dispossessed player can't lunge back for the ball.
+    // Resolve a lane interception. The interceptor isn't guaranteed
+    // clean control — they roll a first-touch test (composure-driven).
+    // On success they take possession. On failure the ball spills 2-4
+    // units from their foot and a loose-ball race fires (whoever
+    // recovers may or may not be the same defender).
+    //   composure 80 (elite) → 82 % clean control
+    //   composure 60 (avg)   → 74 %
+    //   composure 40 (poor)  → 66 %
+    // Returns: { interceptor, controlled, spillX?, spillY? }
+    resolveInterceptControl(interceptor) {
+      const composure = interceptor.player.composure ?? 60;
+      const cleanProb = 0.50 + (composure / 100) * 0.40;
+      if (Math.random() < cleanProb) {
+        return { interceptor, controlled: true };
+      }
+      // Botched first touch — ball spills near the foot.
+      const spillX = (interceptor.foot?.x ?? interceptor.pos?.x ?? 50)
+                   + (Math.random() - 0.5) * 4;
+      const spillY = (interceptor.foot?.y ?? interceptor.pos?.y ?? 50)
+                   + (Math.random() - 0.5) * 4;
+      return { interceptor, controlled: false, spillX, spillY };
+    }
+
+    markRecoveryGrace(slotId, durationMs = 1500) {
+      if (slotId == null) return;
+      this.recoveryGraceUntil = this.recoveryGraceUntil || {};
+      // Game-time grace gates the ball-CONTEST math (loose-ball races, pass
+      // interception, sprint tackles).
+      this.recoveryGraceUntil[slotId] = (this.matchTime || 0) + durationMs;
+      // Wall-clock stun takes the player OUT OF ACTION in the off-ball
+      // DECISION tree — he won't chase/press the man who just beat him until
+      // he recovers. (Two clocks on purpose: contest math is game-time,
+      // movement/decisions are wall-time.)
+      this.sim.matchFlow?._stunPlayer?.(slotId);
+    }
+
+    looseBall(x, y, lastTouchTeam) {
+      // Out-of-bounds → award the right restart (throw-in / corner / goal kick)
+      // based on where it crossed and who last played it. In play → race for it.
+      if (this._resolveDeadBall(x, y, lastTouchTeam)) return null;
+      const race = this.looseBallRace(x, y);
+      if (race?.winner) {
+        this.currentCarrier = race.winner.id;
+        this.sim._attackTeam = race.winnerSide;
+        // Ball STAYS at the loose spot; the winner RUNS to it (run duration
+        // via the shared speed model so the chase matches normal movement).
+        const _mf = this.sim.matchFlow;
+        const runMs = (_mf && _mf._runMsFor)
+          ? Math.max(280, Math.round(_mf._runMsFor(race.winner.player, race.winner.dist || 0, { effort: 'sprint' })))
+          : Math.max(280, Math.round((race.winner.t_arrive || 0.5) * 1000));
+        if (this.sim.matchFlow?._placeBall) this.sim.matchFlow._placeBall(x, y);
+        if (this.sim.matchFlow?._move) {
+          this.sim.matchFlow._move(race.winner.id, x, y, runMs);
+        }
+        if (this.sim.matchFlow) this.sim.matchFlow._ballOwner = race.winner.id;
+        this.sim.matchFlow?._agentReactNow?.();   // loose ball claimed — off-ball reacts immediately
+      }
+      return race;
+    }
+
+    // Award a corner to `team`. Calls sim.cornerEvent (which fires
+    // the visual + stats + commentary) and sets walker.currentCarrier
+    // to the corner taker so the next decideV5 starts from them.
+    _awardCorner(team) {
+      this._setDeadball(3000);
+      this.sim.cornerEvent(team);
+      const teamObj = team === "player" ? this.sim.playerTeam : this.sim.cpuTeam;
+      const taker = teamObj?.onField
+        ?.slice()
+        ?.sort((a, b) => (b.crossing || 50) - (a.crossing || 50))[0];
+      const idx = taker ? teamObj.onField.indexOf(taker) : -1;
+      if (idx >= 0) {
+        this.currentCarrier = (team === "player" ? 0 : 100) + idx;
+      }
+      this.sim._attackTeam = team;
+    }
+
+    // Award a throw-in to `team` at (x, y). sim.throwInEvent picks
+    // its own throw spot and thrower; we mirror that here so
+    // walker.currentCarrier matches what the visual animates.
+    _awardThrowIn(team, x, y) {
+      const teamObj = team === "player" ? this.sim.playerTeam : this.sim.cpuTeam;
+      if (!teamObj?.onField?.length) return;
+      this._setDeadball(1400);
+      this.sim.throwInEvent(team);
+      // Pick the nearest teammate to (x, y) as the new carrier.
+      const slotBase = team === "player" ? 0 : 100;
+      let bestIdx = -1, bestD = Infinity;
+      for (let i = 0; i < teamObj.onField.length; i++) {
+        const pos = this._getPos(slotBase + i);
+        if (!pos) continue;
+        const d = Math.hypot(pos.x - x, pos.y - y);
+        if (d < bestD) { bestD = d; bestIdx = i; }
+      }
+      if (bestIdx >= 0) this.currentCarrier = slotBase + bestIdx;
+      this.sim._attackTeam = team;
+    }
+
+    // Enter the dead-ball phase for `ms` (scaled) — the off-ball agents wait
+    // (the set-piece taker is scripted / the GK decides) until play resumes.
+    _setDeadball(ms = 1500) {
+      this._deadball = true;
+      const d = this.sim.matchFlow?._ms ? this.sim.matchFlow._ms(ms) : ms;
+      clearTimeout(this._deadballTimer);
+      this._deadballTimer = setTimeout(() => { this._deadball = false; }, d);
+    }
+
+    // Award a goal kick — the keeper becomes the carrier with the ball in his
+    // six-yard box and resumes by DECIDING (a clearance / pass) like any other
+    // possession; no scripted kick. Player defends x=0, CPU defends x=100.
+    _awardGoalKick(team) {
+      const slotBase = team === "player" ? 0 : 100;
+      const gx = team === "player" ? 6 : 94;
+      this.currentCarrier = slotBase;               // GK slot
+      this.sim._attackTeam = team;
+      if (this.sim.matchFlow?._placeBall) this.sim.matchFlow._placeBall(gx, 50);
+      if (this.sim.matchFlow) this.sim.matchFlow._ballOwner = slotBase;
+      this.sim.addEvent?.(`🥅 Goal kick — ${team === "player" ? "Home" : "Away"}`, "pass", team, "low");
+      this._setDeadball(900);
+    }
+
+    // Award a penalty — resolved V5-native as a high-quality shot from the spot
+    // by the team's best finisher (the shot pipeline yields goal/save/restart).
+    async _awardPenalty(team) {
+      const slotBase = team === "player" ? 0 : 100;
+      const teamObj = team === "player" ? this.sim.playerTeam : this.sim.cpuTeam;
+      const outfield = (teamObj?.onField || []).map((p, i) => ({ p, i })).filter(o => o.i > 0);
+      const best = outfield.sort((a, b) => (b.p.finishing || 60) - (a.p.finishing || 60))[0];
+      if (!best) return 800;
+      const spotX = team === "player" ? 89 : 11;
+      this.currentCarrier = slotBase + best.i;
+      this.sim._attackTeam = team;
+      if (this.sim.matchFlow?._placeBall) this.sim.matchFlow._placeBall(spotX, 50);
+      this.sim.addEvent?.(`🎯 PENALTY to ${team === "player" ? "Home" : "Away"}!`, "goal", team, "high");
+      this._setDeadball(2600);
+      return await this._shotPipeline(team, {
+        shooter: best.p, shooterSlot: this.currentCarrier, x: spotX, y: 50, penalty: true,
+      });
+    }
+
+    // Classify a ball that has left the field and award the correct restart.
+    // lastTouchTeam = team that last played it (default: current carrier's).
+    // Returns true if a restart was awarded (caller should stop), else false.
+    _resolveDeadBall(x, y, lastTouchTeam) {
+      const touchedBy = lastTouchTeam
+        || (this.currentCarrier != null ? (this.currentCarrier < 100 ? "player" : "cpu") : "player");
+      const other = touchedBy === "player" ? "cpu" : "player";
+      // Byline first (corner/goal kick), then touchline (throw-in). Small
+      // margins so a ball deflected to within ~2u of a line counts as out.
+      // Player's byline (x≈0) — CPU attacks here.
+      if (x <= 2) {
+        if (touchedBy === "cpu") this._awardGoalKick("player");   // attacker put it out
+        else this._awardCorner("cpu");                            // defender → corner to CPU
+        return true;
+      }
+      // CPU's byline (x≈100) — Player attacks here.
+      if (x >= 98) {
+        if (touchedBy === "player") this._awardGoalKick("cpu");
+        else this._awardCorner("player");
+        return true;
+      }
+      // Touchline → throw-in to the team that did NOT put it out.
+      if (y <= 2 || y >= 98) {
+        this._awardThrowIn(other, Math.max(3, Math.min(97, x)), y <= 2 ? 1 : 99);
+        return true;
+      }
+      return false;   // still in play
+    }
+
+    // ── Per-action V5 executors ─────────────────────────────────
+    // Each rolls success vs decision.successProb, updates stats +
+    // commentary, fires the existing visual via _emitMatchEvent, and
+    // sets currentCarrier for the next iteration. Returns total
+    // duration in match-time ms.
+
+    async execPass(decision, isLong) {
+      const carrierId = this.currentCarrier;
+      const team = carrierId < 100 ? "player" : "cpu";
+      const oppTeam = team === "player" ? "cpu" : "player";
+      const carrier = this._playerFromSlot(carrierId);
+      const receiverId = decision.receiverId;
+      const receiver = this._playerFromSlot(receiverId);
+
+      if (!carrier || !receiver) return 600;
+
+      this.drainCondition(carrier, isLong ? "longPass" : "shortPass");
+      if (team === "player") this.sim.stats.playerPasses++;
+      else this.sim.stats.cpuPasses++;
+      this.sim._addStat(carrier, "passes");
+
+      // CONTACT DUEL: can a defender reach the carrier before he gets the pass
+      // away? He's planted to strike (not fleeing); his release time grows with
+      // the pass distance and shrinks with technique. If a defender's body
+      // arrives first, the duel is fought here and the pass is aborted.
+      {
+        const cP = this._getPos(carrierId), rP = this._getPos(receiverId);
+        const passDist = (cP && rP) ? Math.hypot(rP.x - cP.x, rP.y - cP.y) : 20;
+        const release = this._releaseBaseMs(carrier, isLong ? "longPass" : "shortPass", passDist);
+        const duel = await this._carrierContactDuel(carrierId, passDist, release, false);
+        if (duel != null) return duel;
+      }
+
+      // A LONG ball is a hopeful, scattered, CONTESTED ball — not a precise
+      // pass to feet. Resolved separately (scatter + aerial contest at the
+      // landing). Short passes keep the Phase-A convergence + flight monitor.
+      if (isLong) return await this._execLongBall(decision, carrier, carrierId, team);
+
+      // Announce the ATTEMPT — the outcome is now decided in flight by real
+      // collisions (Phase A), not pre-rolled. decision.successProb still drove
+      // the carrier's CHOICE (EV); it no longer dictates the result.
+      const label = isLong ? "launches a long ball to" : "finds";
+      this.sim.addEvent(
+        `⚪ <b class="ev-name">${carrier.name}</b> ${label} <b class="ev-name">${receiver.name}</b>`,
+        "pass", team,
+      );
+      const emitP = this._animate("_evPass", {
+        passer: carrierId, receiver: receiverId, team, lofted: isLong,
+      });
+      // ── PHASE A: real-time flight ──────────────────────────────
+      // Watch the ball travel and let a body that actually reaches it decide
+      // the outcome — an opponent in the lane intercepts (or deflects), the
+      // receiver gathers it, otherwise it arrives. No upfront success roll.
+      const flight = await this._monitorPassFlight(carrierId, receiverId, team, isLong);
+      if (this.sim.matchFlow) this.sim.matchFlow._receivingId = null;
+
+      if (flight.kind === "received") {
+        if (team === "player") this.sim.stats.playerPassesCompleted++;
+        else this.sim.stats.cpuPassesCompleted++;
+        this.sim._addStat(carrier, "passesCompleted");
+        this.currentCarrier = receiverId;
+        this.sim._attackTeam = team;
+        return isLong ? 2200 : 1400;
+      }
+
+      // A defender's body reached the ball in flight.
+      this.sim._addStat(carrier, "dispossessed");
+      this.markRecoveryGrace(carrierId);
+      const interceptor = this._playerFromSlot(flight.playerId);
+      if (flight.kind === "intercepted") {
+        this.sim._addStat(interceptor, "interceptions");
+        if (oppTeam === "player") this.sim.stats.playerTackles++;
+        else this.sim.stats.cpuTackles++;
+        this.sim.addEvent(
+          `🛡️ <b class="ev-name">${interceptor?.name || "A defender"}</b> reads it and cuts out <b class="ev-name">${carrier.name}</b>'s pass!`,
+          "tackle", oppTeam, "medium",
+        );
+        this.currentCarrier = flight.playerId;
+        this.sim._attackTeam = oppTeam;
+        this.sim.matchFlow?._ballTo?.(flight.playerId, 200);
+        this.sim.matchFlow?._agentReactNow?.();   // turnover — off-ball reacts now
+      } else {
+        // Deflection — got a touch but couldn't control it → loose ball.
+        this.sim.addEvent(
+          `💢 <b class="ev-name">${interceptor?.name || "A defender"}</b> gets a touch on it — loose ball!`,
+          "tackle", oppTeam, "low",
+        );
+        this.markRecoveryGrace(flight.playerId);
+        this.looseBall(flight.pos.x, flight.pos.y);
+      }
+      return isLong ? 1800 : 1100;
+    }
+
+    // ── Phase A: real-time pass-flight collision monitor ─────────
+    // While the ball is travelling, poll the actual ball position (updated by
+    // the renderer each frame) against bodies. The FIRST contact decides the
+    // outcome — exactly the "bullet flies, target runs, hit or miss" model:
+    //   • an opponent reaches the (low) ball → intercept (control roll) or
+    //     deflect → loose;
+    //   • the receiver gathers it → received;
+    //   • nobody touches it before it arrives → received.
+    // Lofted balls (z high) can only be met when they come down. Resolves a
+    // promise the executor awaits.
+    async _monitorPassFlight(passerId, receiverId, team, isLong) {
+      const flow = this.sim.matchFlow;
+      const oppSide = team === "player" ? "cpu" : "player";
+      const oppObj = oppSide === "player" ? this.sim.playerTeam : this.sim.cpuTeam;
+      const oppBase = oppSide === "player" ? 0 : 100;
+      const onField = oppObj?.onField || [];
+      const grace = this.recoveryGraceUntil || {};
+      const CONTROL = 2.0;                       // body "on the ball" radius (units)
+      const LOW = 2.5;                           // ball low enough to be played (units of z)
+      const startPos = this._getPos(passerId) || { x: 50, y: 50 };
+      const startT = performance.now();
+      const MAX = flow?._ms ? flow._ms(2800) : 2800;
+      return new Promise((resolve) => {
+        let done = false;
+        const finish = (r) => {
+          if (done) return; done = true;
+          if (this._flightTimer) { clearTimeout(this._flightTimer); this._flightTimer = null; }
+          resolve(r);
+        };
+        const step = () => {
+          const b = this.ball;
+          if (!b) return finish({ kind: "received" });
+          if (b.ownerId === receiverId) return finish({ kind: "received" });
+          const bx = b.x, by = b.y, bz = b.z || 0;
+          const playable = bz < LOW;
+          // Has the ball actually left the passer? (avoid a presser by the
+          // passer "intercepting" the ball still on his boot.)
+          const launched = Math.hypot(bx - startPos.x, by - startPos.y) > 4;
+          if (playable && launched) {
+            // Opponent on the ball → interception / deflection (priority).
+            let bestId = null, bestD = CONTROL;
+            const nowMt = this.matchTime || 0;
+            for (let i = 0; i < onField.length; i++) {
+              const id = oppBase + i;
+              if (grace[id] && grace[id] > nowMt) continue;
+              const p = this._getPos(id);
+              if (!p) continue;
+              const d = Math.hypot(p.x - bx, p.y - by);
+              if (d < bestD) { bestD = d; bestId = id; }
+            }
+            if (bestId != null) {
+              const def = this._playerFromSlot(bestId);
+              const q = ((def?.tackling || 60) + (def?.anticipation || 60) + (def?.composure || 60)) / 300;
+              const clean = Math.random() < 0.5 + q * 0.45;   // clean pick vs scuffed touch
+              return finish({ kind: clean ? "intercepted" : "loose", playerId: bestId, pos: { x: bx, y: by } });
+            }
+            // Receiver gathers it.
+            const rp = this._getPos(receiverId);
+            if (rp && Math.hypot(rp.x - bx, rp.y - by) <= CONTROL) return finish({ kind: "received" });
+          }
+          if (performance.now() - startT > MAX) return finish({ kind: "received" });
+          this._flightTimer = setTimeout(step, 28);
+        };
+        step();
+      });
+    }
+
+    // A long ball: aimed at a teammate but SCATTERED (a hopeful, lofted ball),
+    // then CONTESTED where it lands. Scatter grows with distance and shrinks
+    // with the kicker's passing/technique — so a great distributor finds his
+    // man, a keeper launches a genuine 50/50. The landing is resolved by the
+    // loose-ball race (nearest player, either team) or, if it drifts out, by
+    // the dead-ball logic (corner / throw-in / goal kick). No upfront roll —
+    // the ball's plan (where it lands) is set; physics + the race resolve it.
+    async _execLongBall(decision, carrier, carrierId, team) {
+      const flow = this.sim.matchFlow;
+      const from = this._getPos(carrierId) || { x: 50, y: 50 };
+      const tgt = this._getPos(decision.receiverId) || decision.target || from;
+      const aimDist = Math.hypot(tgt.x - from.x, tgt.y - from.y) || 1;
+      const skill = ((carrier.passing || 55) + (carrier.technique || carrier.passing || 55)) / 2;
+      // Scatter radius: ~12% of distance for an average kicker, ~8% great,
+      // ~16% poor. (skill 90 → ×0.076, 55 → ×0.132, 40 → ×0.156.)
+      const scatterR = Math.max(2.5, aimDist * (0.22 - skill / 100 * 0.16));
+      const ang = Math.random() * Math.PI * 2;
+      const rr = scatterR * (0.4 + 0.6 * Math.random());
+      const lx = Math.max(-3, Math.min(103, tgt.x + Math.cos(ang) * rr));
+      const ly = Math.max(-3, Math.min(103, tgt.y + Math.sin(ang) * rr));
+
+      this.sim.addEvent(
+        `⚪ <b class="ev-name">${carrier.name}</b> hits a long ball forward.`, "pass", team,
+      );
+
+      // Off-ball reads the landing ZONE (anticipation), not a receiver.
+      if (flow) flow._ballAimOverride = { x: Math.max(1, Math.min(99, lx)), y: Math.max(1, Math.min(99, ly)) };
+
+      // Launch the lofted ball under real gravity physics from the kicker to
+      // the (scattered) landing.
+      const ldist = Math.hypot(lx - from.x, ly - from.y) || 1;
+      const baseMs = flow?._ballDurationMs ? flow._ballDurationMs(ldist, MatchFlow.BALL_LONG_MPS) : 700;
+      const wallMs = flow?._ms ? flow._ms(baseMs) : baseMs;
+      if (this.startBallPhysics) {
+        const Tp = baseMs / 1000, f = 3;
+        const v0 = (ldist + 0.5 * f * Tp * Tp) / Tp;
+        const apex = Math.max(3, Math.min(15, ldist * 0.17));
+        const g = 8 * apex / (Tp * Tp);
+        const ux = (lx - from.x) / ldist, uy = (ly - from.y) / ldist;
+        this.placeBall?.(from.x, from.y);
+        if (flow) flow._ballOwner = null;
+        this.startBallPhysics(v0 * ux, v0 * uy, {
+          vz: g * Tp / 2, z: 0, gravity: g, friction: f, bounceZ: 0.4, bounce: 0.4,
+          minSpeed: 0.3, maxMs: wallMs + 1200, stopAtPitchExit: false,
+        });
+      } else if (flow?._animBall) {
+        flow._animBall(lx, ly, baseMs, true);
+      }
+      await new Promise(res => setTimeout(res, wallMs + 40));
+      if (flow) flow._ballAimOverride = null;
+
+      // Contested landing: nearest player from EITHER team wins the 50/50; off
+      // the pitch → the dead-ball logic awards the right restart.
+      this.looseBall(lx, ly, team);
+      return 2200;
+    }
+
+    async execThroughBall(decision) {
+      const carrierId = this.currentCarrier;
+      const team = carrierId < 100 ? "player" : "cpu";
+      const oppTeam = team === "player" ? "cpu" : "player";
+      const carrier = this._playerFromSlot(carrierId);
+      const receiver = this._playerFromSlot(decision.receiverId);
+      if (!carrier || !receiver) return 1000;
+
+      this.drainCondition(carrier, "throughBall");
+      if (team === "player") this.sim.stats.playerPasses++;
+      else this.sim.stats.cpuPasses++;
+      this.sim._addStat(carrier, "passes");
+
+      const success = Math.random() < decision.successProb;
+      if (success) {
+        if (team === "player") this.sim.stats.playerPassesCompleted++;
+        else this.sim.stats.cpuPassesCompleted++;
+        this.sim._addStat(carrier, "passesCompleted");
+        this.sim._addStat(carrier, "keyPasses");
+        this.sim.addEvent(
+          `🎯 <b class="ev-name">${carrier.name}</b> threads a ball for <b class="ev-name">${receiver.name}</b>!`,
+          "pass", team, "medium",
+        );
+        // Reuse the pass visual — engine animates ball from carrier to
+        // the gap; the receiver arrives there.
+        const p = this._animate("_evPass", {
+          passer: carrierId, receiver: decision.receiverId, team,
+        });
+        await p;
+        this.currentCarrier = decision.receiverId;
+        this.sim._attackTeam = team;
+        return 1800;
+      } else {
+        this.sim._addStat(carrier, "dispossessed");
+        this.markRecoveryGrace(carrierId);
+        const fromPos = this._getPos(carrierId) || decision.target;
+        const lp = this._lanePursuers(
+          fromPos, decision.target, carrierId,
+          { ballSpeed: 18, laneWidth: 3 },
+        );
+        if (lp.length > 0) {
+          lp.sort((a, b) => a.t_opp - b.t_opp);
+          const interceptor = lp[0];
+          this.sim._addStat(interceptor.player, "interceptions");
+          if (oppTeam === "player") this.sim.stats.playerTackles++;
+          else this.sim.stats.cpuTackles++;
+          const ctrl = this.resolveInterceptControl(interceptor);
+          if (ctrl.controlled) {
+            this.sim.addEvent(
+              `🚫 <b class="ev-name">${interceptor.player.name}</b> reads <b class="ev-name">${carrier.name}</b>'s through-ball!`,
+              "tackle", oppTeam, "medium",
+            );
+            this.currentCarrier = interceptor.id;
+            this.sim._attackTeam = oppTeam;
+            this.sim.matchFlow?._agentReactNow?.();   // turnover — off-ball reacts immediately
+            await this._animate("_evTackle", {
+              team: oppTeam, x: interceptor.foot?.x, y: interceptor.foot?.y,
+            });
+            this.sim.matchFlow?._ballTo?.(interceptor.id, 400);
+          } else {
+            this.sim.addEvent(
+              `💢 <b class="ev-name">${interceptor.player.name}</b> dives in but only deflects the through-ball!`,
+              "tackle", oppTeam, "medium",
+            );
+            await this._animate("_evTackle", {
+              team: oppTeam, x: interceptor.foot?.x, y: interceptor.foot?.y,
+            });
+            this.markRecoveryGrace(interceptor.id);
+            this.looseBall(ctrl.spillX, ctrl.spillY);
+          }
+        } else {
+          this.sim.addEvent(
+            `🚫 <b class="ev-name">${carrier.name}</b>'s through-ball is misweighted.`,
+            "tackle", oppTeam, "low",
+          );
+          this.looseBall(decision.target.x, decision.target.y);
+        }
+        return 1500;
+      }
+    }
+
+    async execDribble(decision) {
+      const carrierId = this.currentCarrier;
+      const team = carrierId < 100 ? "player" : "cpu";
+      const oppTeam = team === "player" ? "cpu" : "player";
+      const carrier = this._playerFromSlot(carrierId);
+      const beatenId = decision.beatenDefenderId;
+      const beaten = beatenId != null ? this._playerFromSlot(beatenId) : null;
+      if (!carrier) return 1000;
+
+      this.drainCondition(carrier, "dribble");
+      if (beaten) this.drainCondition(beaten, "dribble");
+      const success = Math.random() < decision.successProb;
+      if (success) {
+        this.sim.addEvent(
+          `🌀 <b class="ev-name">${carrier.name}</b> takes on <b class="ev-name">${beaten?.name || "the defender"}</b>!`,
+          "dribble", team,
+        );
+        const p = this._animate("_evDribble", {
+          dribbler: carrierId, team, success: true,
+        });
+        const raceResult = await this.raceEmitVsPulse(carrierId, "dribble", p);
+        if (raceResult.kind === "interrupted") {
+          return await this.fireInterrupt(raceResult.interrupt, decision);
+        }
+        this.sim._addStat(carrier, "dribblesCompleted");
+        this.sim._attackTeam = team;
+        // Beaten defender is off-balance — they can't immediately spin
+        // and tackle from behind. Other opponents nearby aren't graced,
+        // so a covering defender can still close down.
+        if (beatenId != null) this.markRecoveryGrace(beatenId);
+        // Carrier stays — they kept the ball.
+        return 1500;
+      } else {
+        // Foul roll on a lost dribble — 25% baseline, modulated by
+        // the defender's tackling style (hard tackler fouls more).
+        let foulRate = 0.25;
+        const style = this._playerTactic?.(beaten, "tackling") || "normal";
+        if (style === "hard") foulRate = 0.45;
+        else if (style === "easy") foulRate = 0.10;
+        const fouled = beaten && Math.random() < foulRate;
+
+        if (fouled) {
+          // Free kick to the attacking team. Foul is recorded; small
+          // card-roll layered on the hard-tackler.
+          if (team === "player") this.sim.stats.cpuFouls++;
+          else this.sim.stats.playerFouls++;
+          this.sim._addStat(beaten, "fouls");
+          this.sim._addStat(carrier, "foulsSuffered");
+          const minute = this.sim.rules.getMatchMinute(this.sim.timeRemaining);
+          this.sim.addEvent(
+            `🟡 Foul by <b class="ev-name">${beaten.name}</b> (${minute}') — free kick to <b class="ev-name">${carrier.name}</b>'s team.`,
+            "tackle", team, "medium",
+          );
+          // Card roll — hard tacklers see more cards.
+          const cardChance = style === "hard" ? 0.35 : style === "easy" ? 0.05 : 0.18;
+          if (Math.random() < cardChance) {
+            this.sim.cardEvent?.(oppTeam, beaten);
+          }
+          // Original carrier becomes the free-kick taker — next
+          // decideV5 iteration handles the kick (their candidates
+          // will include a longPass / shot depending on position).
+          this.currentCarrier = carrierId;
+          this.sim._attackTeam = team;
+          this.sim.matchFlow?._ballTo?.(carrierId, 400);
+          return 1500;
+        }
+
+        this.sim.addEvent(
+          `🛡️ <b class="ev-name">${beaten?.name || "Defender"}</b> dispossesses <b class="ev-name">${carrier.name}</b>!`,
+          "tackle", oppTeam,
+        );
+        if (beaten) this.sim._addStat(beaten, "tackles");
+        if (oppTeam === "player") this.sim.stats.playerTackles++;
+        else this.sim.stats.cpuTackles++;
+        this.sim._addStat(carrier, "dispossessed");
+        // Failed dribbler is off-balance — won't be a lane-pursuer
+        // against the defender's recovery pass for the next ~1.5 s.
+        this.markRecoveryGrace(carrierId);
+        const p = this._animate("_evDribble", {
+          dribbler: carrierId, team, success: false,
+        });
+        await p;
+        // Beaten defender becomes the new carrier.
+        if (beatenId != null) {
+          this.currentCarrier = beatenId;
+          this.sim._attackTeam = oppTeam;
+          this.sim.matchFlow?._agentReactNow?.();   // turnover — off-ball reacts immediately
+        } else {
+          this.looseBall(decision.target.x, decision.target.y);
+        }
+        return 1300;
+      }
+    }
+
+    async execCarry(decision) {
+      const carrierId = this.currentCarrier;
+      const team = carrierId < 100 ? "player" : "cpu";
+      const carrier = this._playerFromSlot(carrierId);
+      if (!carrier) return 800;
+
+      this.drainCondition(carrier, "carry");
+      // CONTACT DUEL: a chasing defender catching the carrier mid-drive. The
+      // carrier is moving (fleeing) with the ball, so a pursuer who isn't
+      // quicker never closes the gap — he drives away free. If a quicker one
+      // does reach him during the drive, they contest it.
+      {
+        const carryDuel = await this._carrierContactDuel(carrierId, 0, 700, true);
+        if (carryDuel != null) return carryDuel;
+      }
+      // Carry rarely fails (the candidate generator already excluded
+      // cases with defenders in path) — just animate the run.
+      const success = Math.random() < decision.successProb;
+      if (success) {
+        this.sim.addEvent(
+          `➡️ <b class="ev-name">${carrier.name}</b> drives forward with the ball.`,
+          "pass", team, "low",
+        );
+        const p = this._animate("_evCarry", { carrier: carrierId, team });
+        const raceResult = await this.raceEmitVsPulse(carrierId, "carry", p);
+        if (raceResult.kind === "interrupted") {
+          return await this.fireInterrupt(raceResult.interrupt, decision);
+        }
+        this.sim._attackTeam = team;
+        return 1300;
+      } else {
+        this.sim.addEvent(
+          `🛡️ <b class="ev-name">${carrier.name}</b> is caught — loses the ball.`,
+          "tackle", team === "player" ? "cpu" : "player",
+        );
+        this.markRecoveryGrace(carrierId);
+        this.looseBall(decision.target.x, decision.target.y);
+        return 1100;
+      }
+    }
+
+    async execCross(decision) {
+      const carrierId = this.currentCarrier;
+      const team = carrierId < 100 ? "player" : "cpu";
+      const carrier = this._playerFromSlot(carrierId);
+      if (!carrier) return 1500;
+
+      this.drainCondition(carrier, "cross");
+      if (team === "player") this.sim.stats.playerPasses++;
+      else this.sim.stats.cpuPasses++;
+      this.sim._addStat(carrier, "passes");
+      this.sim._addStat(carrier, "crosses");
+
+      this.sim.addEvent(
+        `📐 <b class="ev-name">${carrier.name}</b> whips a cross into the box!`,
+        "pass", team, "medium",
+      );
+      // Off-ball anticipation: the ball is going to the box spot, not to a
+      // single receiver — both teams should converge on the cross target while
+      // it's in the air. Cleared once the aerial is resolved below.
+      if (this.sim.matchFlow) {
+        this.sim.matchFlow._ballAimOverride = { x: decision.target.x, y: decision.target.y };
+      }
+      // Cross animation: ball whipped from carrier toward the box.
+      const p = this._animate("_evPass", {
+        passer: carrierId, receiver: carrierId, team,
+      });
+      await p;
+      if (this.sim.matchFlow) this.sim.matchFlow._ballAimOverride = null;
+      // Race for the aerial — whoever wins becomes the new carrier.
+      const race = this.looseBall(decision.target.x, decision.target.y);
+      const winnerSide = race?.winnerSide;
+      const winnerId = race?.winner?.id;
+      // Fire the header animation at the cross target — winner is
+      // the headerer, attacking flag tracks who got there first.
+      await this._animate("_evHeader", {
+        crosser: carrierId,
+        headerer: winnerId,
+        team: winnerSide,
+        attacking: winnerSide === team,
+        x: decision.target.x,
+        y: decision.target.y,
+      });
+      if (winnerSide === team) {
+        // Crossing team won the aerial — set up a potential shot.
+        this.sim._addStat(carrier, "passesCompleted");
+        return 2200;
+      }
+      // Defender won the aerial. Roll for set-piece outcome:
+      //   25% → headed behind for a corner
+      //   25% → deflected out for a throw-in to the attacking team
+      //   50% → clean clearance, normal play (carrier already set)
+      const r = Math.random();
+      if (r < 0.25) {
+        this._awardCorner(team);
+        return 3500;
+      }
+      if (r < 0.50) {
+        // Throw-in to attacking team near the cross target.
+        this._awardThrowIn(team, decision.target.x, decision.target.y);
+        return 1500;
+      }
+      return 2200;
+    }
+
+    // Shot execution. Walker owns the entire pipeline: shooter
+    // resolution, trajectory, block roll, GK save/parry, parry-into-
+    // own-net, parry destination, visual emit, stats, commentary,
+    // outcome routing (kickoff / loose-ball / goal-kick carrier set).
+    // No state ping-pongs to the sim; sim is only called for its
+    // primitives (addEvent / _emitMatchEvent / stats / audio).
+    async execShot(decision) {
+      const carrierId = this.currentCarrier;
+      const team = carrierId < 100 ? "player" : "cpu";
+      const carrier = this._playerFromSlot(carrierId);
+      const v = this.sim.matchFlow?._vis?.(carrierId);
+
+      if (carrier) this.drainCondition(carrier, "shot");
+      await this._shotPipeline(team, {
+        shooter: carrier,
+        shooterSlot: carrierId,
+        x: v?.pitchX,
+        y: v?.pitchY,
+      });
+      return 2500;
+    }
+
+    async execHold(decision) {
+      const carrierId = this.currentCarrier;
+      const carrier = this._playerFromSlot(carrierId);
+      // Hold = scan + small move. No visual emit — just a beat.
+      if (carrier && Math.random() < 0.3) {
+        this.sim.addEvent(
+          `⏸ <b class="ev-name">${carrier.name}</b> holds the ball, looking for options...`,
+          "pass", carrierId < 100 ? "player" : "cpu", "low",
+        );
+      }
+      return 800;
+    }
+    onBallLoose(ballX, ballY) {
+      const race = this.looseBallRace(ballX, ballY);
+      if (!race?.winner) return null;
+
+      const winnerSide = race.winnerSide;
+      const winnerName = race.winner.player?.name || "A player";
+      const verb = race.contested
+        ? "muscles in"
+        : race.winner.dist < 5
+          ? "is right there"
+          : "gets there first";
+      this.sim.addEvent(
+        `⚪ Loose ball — <b class="ev-name">${winnerName}</b> ${verb} to claim possession!`,
+        "tackle",
+        winnerSide,
+        "low",
+      );
+
+      // Ball STAYS where it dropped; the winner RUNS to it (shared speed model).
+      const _mf = this.sim.matchFlow;
+      const runMs = (_mf && _mf._runMsFor)
+        ? Math.max(280, Math.round(_mf._runMsFor(race.winner.player, race.winner.dist || 0, { effort: 'sprint' })))
+        : Math.max(280, Math.round((race.winner.t_arrive || 0.5) * 1000));
+      if (this.sim.matchFlow?._placeBall) this.sim.matchFlow._placeBall(ballX, ballY);
+      if (this.sim.matchFlow?._move) {
+        this.sim.matchFlow._move(race.winner.id, ballX, ballY, runMs);
+      }
+      if (this.sim.matchFlow) this.sim.matchFlow._ballOwner = race.winner.id;
+      this.sim.matchFlow?._agentReactNow?.();   // loose ball claimed — off-ball reacts immediately
+
+      this.sim._attackTeam = winnerSide;
+      this.sim._attackPhase = "buildup";
+      this.sim._phaseTicks = 0;
+
+      // V5 walker picks up the new owner on its next iteration via
+      // `currentCarrier`. Legacy engine ignored this field.
+      if (this.currentCarrier != null) {
+        this.currentCarrier = race.winner.id;
+      }
+
+      return winnerSide;
+    }
+
+    // ─── Parry destination chooser ──────────────────────────────
+    // Given the shot end-point and the GK, generate candidate spots
+    // for the ball to spill toward, score each by SAFETY (toward
+    // teammates / out for a corner / away from attackers), then pick
+    // weighted by GK handling. Returns
+    //   { kind, x, y, score }
+    // Kinds:
+    //   'corner'      — pushed around the post → corner kick
+    //   'wide_same'   — pushed wide toward the shot's side
+    //   'wide_opp'    — pushed wide toward the opposite side
+    //   'forward'     — spilled forward into traffic (worst case)
+    chooseParryDestination(shotTeam, shotEnd, gk) {
+      const gkSide = shotTeam === "player" ? "cpu" : "player";
+      const goalX = shotTeam === "player" ? 100 : 0;
+      const sign = shotTeam === "player" ? 1 : -1;
+      const sameSideTop = shotEnd.y < 50;
+      const gkTeamObj = gkSide === "player" ? this.sim.playerTeam : this.sim.cpuTeam;
+      const attTeamObj = gkSide === "player" ? this.sim.cpuTeam : this.sim.playerTeam;
+      const gkBase = gkSide === "player" ? 0 : 100;
+      const attBase = gkBase === 0 ? 100 : 0;
+
+      const candidates = [
+        { kind: "corner",    x: goalX - sign * 1.5, y: sameSideTop ? 4 : 96 },
+        { kind: "wide_same", x: goalX - sign * 6,   y: sameSideTop ? 22 : 78 },
+        { kind: "wide_opp",  x: goalX - sign * 6,   y: sameSideTop ? 78 : 22 },
+        { kind: "forward",   x: goalX - sign * 12,  y: 50 + (Math.random() - 0.5) * 8 },
+      ];
+
+      const nearestDist = (x, y, teamObj, slotBase) => {
+        let best = Infinity;
+        for (let i = 1; i < (teamObj?.onField || []).length; i++) {
+          const v = this.sim.matchFlow?._vis?.(slotBase + i);
+          if (!v) continue;
+          const d = Math.hypot(v.pitchX - x, v.pitchY - y);
+          if (d < best) best = d;
+        }
+        return best;
+      };
+
+      for (const c of candidates) {
+        if (c.kind === "corner") { c.score = 25; continue; }
+        const tm = nearestDist(c.x, c.y, gkTeamObj, gkBase);
+        const op = nearestDist(c.x, c.y, attTeamObj, attBase);
+        c.score = 10 + (op - tm);
+      }
+
+      const handling = gk?.handling ?? 70;
+      const positioning = gk?.positioning ?? 70;
+      const gkSkill = (handling * 0.6 + positioning * 0.4) / 100;
+      const temp = Math.max(0.30, 2.2 - gkSkill * 2.0);
+      for (const c of candidates) {
+        if (c.kind === "corner") c.score *= gkSkill;
+      }
+
+      const weights = candidates.map((c) => Math.exp(c.score / 10 / temp));
+      const total = weights.reduce((s, w) => s + w, 0);
+      let r = Math.random() * total;
+      for (let i = 0; i < candidates.length; i++) {
+        r -= weights[i];
+        if (r <= 0) return candidates[i];
+      }
+      return candidates[candidates.length - 1];
+    }
+
+    async _shotPipeline(team, opts = {}) {
+      const teamObj = team === "player" ? this.sim.playerTeam : this.sim.cpuTeam;
+      const defTeamObj = team === "player" ? this.sim.cpuTeam : this.sim.playerTeam;
+      if (!teamObj?.onField?.length) return null;
+
+      // ── 1. Resolve shooter + origin ────────────────────────────
+      let shooter = opts.shooter || null;
+      let shooterSlot = opts.shooterSlot != null ? opts.shooterSlot : null;
+      let shotX = opts.x;
+      let shotY = opts.y;
+
+      if (!shooter) {
+        // Prefer forwards/CAM closest to the opp goal.
+        const goalX = team === "player" ? 100 : 0;
+        const pool = teamObj.onField.filter((p) =>
+          ["ST", "CF", "CAM", "LW", "RW", "LM", "RM"].includes(p.position),
+        );
+        const candidates = pool.length
+          ? pool
+          : teamObj.onField.filter((p) => p.position !== "GK");
+        if (!candidates.length) return null;
+        // If matchFlow is live, pick the one nearest the opp goal by
+        // pitch coords; otherwise fall back to the best finisher.
+        if (this.sim.matchFlow?._vis) {
+          const baseId = team === "player" ? 0 : 100;
+          let best = null,
+            bestD = Infinity;
+          for (const p of candidates) {
+            const idx = teamObj.onField.findIndex((q) => q.id === p.id);
+            if (idx < 0) continue;
+            const slot = baseId + idx;
+            const v = this.sim.matchFlow._vis(slot);
+            if (!v) continue;
+            const d = Math.abs(goalX - v.pitchX);
+            if (d < bestD) {
+              bestD = d;
+              best = { p, slot, v };
+            }
+          }
+          if (best) {
+            shooter = best.p;
+            shooterSlot = best.slot;
+            if (shotX == null) shotX = best.v.pitchX;
+            if (shotY == null) shotY = best.v.pitchY;
+          }
+        }
+        if (!shooter) {
+          shooter = candidates
+            .slice()
+            .sort((a, b) => (b.finishing || 60) - (a.finishing || 60))[0];
+        }
+      }
+      if (!shooter) return null;
+
+      // Stat — every shot counts.
+      if (team === "player") this.sim.stats.playerShots++;
+      else this.sim.stats.cpuShots++;
+      this.sim._addStat(shooter, "shots");
+
+      // Preamble line so the shot is visible in the event log
+      // INDEPENDENTLY of the outcome line below — makes it obvious
+      // that shotEvent fired even if the visual chain stalls.
+      const minutePre = this.sim.rules.getMatchMinute(this.sim.timeRemaining);
+      this.sim.addEvent(
+        `🎯 <b class="ev-name">${shooter.name}</b> takes aim (${minutePre}')...`,
+        "chance",
+        team,
+        "low",
+      );
+
+      // Default shot origin if matchFlow not mounted — somewhere near
+      // the edge of the opp box.
+      if (shotX == null || shotY == null) {
+        shotX =
+          team === "player" ? 85 + Math.random() * 5 : 10 + Math.random() * 5;
+        shotY = 50 + (Math.random() - 0.5) * 14;
+      }
+
+      // ── 2. Trajectory + accuracy ───────────────────────────────
+      const goalX = team === "player" ? 100 : 0;
+      const finishing = this.sim._effectiveAttr(shooter, "finishing", 60);
+      const composure = this.sim._effectiveAttr(shooter, "composure", 60);
+      const strength  = this.sim._effectiveAttr(shooter, "strength", 60);
+
+      // PRESSURE: a defender closing the shooter rushes the strike — accuracy
+      // drops and the shot loses a little power. pressure = nearest-opponent
+      // distance (units): tight (≤2u) → ~0.6× accuracy, open (≥7u) → full.
+      const sPos = (shotX != null && shotY != null) ? { x: shotX, y: shotY }
+                 : (shooterSlot != null ? this._getPos(shooterSlot) : null);
+      const pressDist = (shooterSlot != null && sPos)
+        ? this._nearestOpponentDistance(shooterSlot, sPos) : 99;
+      const pressFactor = clamp(0.58 + pressDist / 7 * 0.42, 0.58, 1.0);
+
+      const accuracy = ((finishing + composure) / 2) * pressFactor;
+      // Spread: high accuracy ≈ 1 unit, low accuracy ≈ 12 units (wider when
+      // pressured — rushed shots miss the target more).
+      const spread = ((100 - accuracy) / 100) * 12;
+
+      // POWER varies by the shooter and the situation. Feeds the shot's
+      // flight speed (and the physics power for wide/over). Modifiers:
+      //   • attribute — strength+finishing: ~0.78× (weak) … ~1.23× (rocket)
+      //   • pressure  — a rushed strike loses up to ~10%
+      //   • fatigue   — a drained player ~12% softer (legs still swing, so
+      //                 milder than the running-speed fatigue floor)
+      // Net ~24 m/s (weak/tired/pressed) … ~36 m/s (fresh power striker, free).
+      const powerAttr = (strength * 0.6 + finishing * 0.4);
+      const cond = typeof shooter.condition === "number" ? shooter.condition : 100;
+      const fatigueF = 0.88 + Math.max(0, Math.min(100, cond)) / 100 * 0.12;
+      const shotMps = MatchFlow.BALL_SHOT_MPS
+        * (0.78 + powerAttr / 100 * 0.45)
+        * (0.9 + pressFactor * 0.1)
+        * fatigueF;
+      let endY = 50 + (Math.random() - 0.5) * 2 * spread;
+      // 6% of shots fly OVER the bar regardless of accuracy roll.
+      let outcome;
+      const overRoll = Math.random() < 0.06 * (1 - finishing / 200);
+      let endX = goalX;
+      // Goalmouth y bounds: ~46 to 54 (8-unit wide goal).
+      const goalMin = 46,
+        goalMax = 54;
+      if (overRoll) {
+        outcome = "over";
+        endY = 50 + (Math.random() < 0.5 ? -1 : 1) * (16 + Math.random() * 6);
+      } else if (endY < goalMin || endY > goalMax) {
+        outcome = "wide";
+      } else {
+        outcome = "on_target"; // tentative — block/save may overwrite
+      }
+      // Clamp endY so visuals don't shoot to absurd y.
+      endY = Math.max(0, Math.min(100, endY));
+
+      // ── 3. Block roll ──────────────────────────────────────────
+      // Only on-target / wide shots can be blocked (over-the-bar
+      // fizzes too high). Find defenders intersecting the segment
+      // from (shotX,shotY) to (endX,endY) within 2 units.
+      let blocker = null,
+        blockedAt = null;
+      if (outcome !== "over" && this.sim.matchFlow?._vis) {
+        const oppBase = team === "player" ? 100 : 0;
+        const path = { ax: shotX, ay: shotY, bx: endX, by: endY };
+        const candidates = [];
+        for (let i = 1; i < (defTeamObj.onField || []).length; i++) {
+          const id = oppBase + i;
+          const v = this.sim.matchFlow._vis(id);
+          if (!v) continue;
+          // Reuse segmentFoot via global helper if loaded — else inline.
+          const dx = path.bx - path.ax,
+            dy = path.by - path.ay;
+          const len2 = dx * dx + dy * dy;
+          if (len2 < 1e-9) continue;
+          let t = ((v.pitchX - path.ax) * dx + (v.pitchY - path.ay) * dy) / len2;
+          t = Math.max(0, Math.min(1, t));
+          const fx = path.ax + t * dx,
+            fy = path.ay + t * dy;
+          const perpD = Math.hypot(v.pitchX - fx, v.pitchY - fy);
+          if (perpD > 1.8) continue;
+          // Defender must be IN FRONT of the shooter (between shooter and goal).
+          const distFromShooter = Math.hypot(fx - shotX, fy - shotY);
+          if (distFromShooter < 2) continue; // too close to shooter — can't block
+          candidates.push({
+            id,
+            player: defTeamObj.onField[i],
+            foot: { x: fx, y: fy },
+            distFromShooter,
+            perpD,
+          });
+        }
+        // Earliest foot wins.
+        candidates.sort((a, b) => a.distFromShooter - b.distFromShooter);
+        for (const c of candidates) {
+          const posR = c.player.positioning || 60;
+          const comp = c.player.composure || 60;
+          // Base block probability scales with attribute and inverse
+          // perpendicular distance (closer to the line = better).
+          const closeBonus = (2 - c.perpD) * 0.1;
+          const p = 0.12 + (posR + comp - 120) / 320 + closeBonus;
+          if (Math.random() < p) {
+            blocker = c;
+            blockedAt = c.foot;
+            outcome = "blocked";
+            break;
+          }
+        }
+      }
+
+      // ── 4. GK reach + save roll ────────────────────────────────
+      const gk = defTeamObj.onField.find((p) => p.position === "GK");
+      if (outcome === "on_target" && gk) {
+        // GK rest position — own goal-line area.
+        const gkHomeX = team === "player" ? 100 : 0;
+        const gkHomeY = 50;
+        const reach = 4 + ((gk.reflexes || 70) - 60) * 0.1;
+        const distToShot = Math.hypot(endX - gkHomeX, endY - gkHomeY);
+        const inReach = distToShot < reach + 4; // +4: GK can dive a bit
+        if (inReach) {
+          const reflexes = gk.reflexes || 70;
+          const handling = gk.handling || 70;
+          const positioning = gk.positioning || 70;
+          const gkRating =
+            (reflexes * 0.4 + handling * 0.3 + positioning * 0.3) / 100;
+          const saveProb = Math.max(0.15, Math.min(0.88, gkRating * 0.95));
+          if (Math.random() < saveProb) {
+            // Clean catch vs parry — high handling = more catches.
+            outcome = Math.random() < 0.35 + handling / 200 ? "saved" : "parried";
+            this.sim._addStat(gk, "saves");
+            // ── Parry-into-own-net sub-roll ─────────────────────
+            // If the parry deflects into the goal, the original
+            // shooter scores. Probability is small — scales with
+            // GK's BAD handling (worse handlers spill more) plus
+            // shooter's finishing (harder/sharper shots are harder
+            // to parry safely). Capped at ~10% to keep it rare.
+            if (outcome === "parried") {
+              const shotFinishing = shooter.finishing || 60;
+              const parryFailRate = Math.max(0.02, Math.min(0.10,
+                0.03
+                + (100 - handling) / 100 * 0.05
+                + (shotFinishing - 60) / 100 * 0.025,
+              ));
+              if (Math.random() < parryFailRate) {
+                outcome = "goal";
+                this.sim._parryOwnGoal = true;   // commentary flag
+                this.sim._addStat(gk, "errorsLeadingToGoal");
+              }
+            }
+          } else {
+            outcome = "goal";
+          }
+        } else {
+          outcome = "goal";
+        }
+      } else if (outcome === "on_target") {
+        // No GK on the field — that's a goal.
+        outcome = "goal";
+      }
+
+      // ── 5. Stats + commentary ──────────────────────────────────
+      if (outcome === "blocked") {
+        this.sim._addStat(blocker.player, "blocks");
+      }
+      if (outcome === "goal" || outcome === "saved" || outcome === "parried") {
+        if (team === "player") this.sim.stats.playerShotsOnTarget++;
+        else this.sim.stats.cpuShotsOnTarget++;
+        this.sim._addStat(shooter, "shotsOnTarget");
+      }
+      const minute = this.sim.rules.getMatchMinute(this.sim.timeRemaining);
+      const shooterName = `<b class="ev-name">${shooter.name}</b>`;
+      const gkName = gk ? `<b class="ev-name">${gk.name}</b>` : "The keeper";
+      if (outcome === "goal") {
+        if (team === "player") {
+          this.sim.playerScore++;
+          this.sim.momentum = Math.min(100, this.sim.momentum + 16);
+        } else {
+          this.sim.cpuScore++;
+          this.sim.momentum = Math.max(0, this.sim.momentum - 16);
+        }
+        this.sim.goals.push({
+          team,
+          scorer: shooter.name,
+          assister: null,
+          time: `${minute}'`,
+          kind: "shot",
+        });
+        this.sim._addStat(shooter, "goalsScored");
+        if (typeof shooter.goals === "number") shooter.goals++;
+        this.sim._applyPersonality(shooter, "goalScored");
+        this.sim.audio?.goalRoar();
+        // Parry-into-own-net gets its own commentary line — the
+        // shooter still scores, but the goal is on the GK.
+        if (this.sim._parryOwnGoal) {
+          this.sim.goals[this.sim.goals.length - 1].kind = "parry_in";
+          this.sim.addEvent(
+            `⚽ GOAL (${minute}')! ${gkName} can only parry it into his own net — ${shooterName} thanks him!`,
+            "goal",
+            team,
+          );
+          this.sim._parryOwnGoal = false;
+        } else {
+          this.sim.addEvent(
+            `⚽ GOAL (${minute}')! ${shooterName} smashes it home!`,
+            "goal",
+            team,
+          );
+        }
+      } else if (outcome === "saved") {
+        const oppGkSlot = team === "player" ? 100 : 0;
+        this.currentCarrier = oppGkSlot;
+        this.sim.audio?.save();
+        this.sim.addEvent(
+          `🧤 SAVED — ${gkName} denies ${shooterName}!`,
+          "save",
+          team === "player" ? "cpu" : "player",
+        );
+      } else if (outcome === "parried") {
+        this.sim.audio?.save();
+        this.sim.addEvent(
+          `↩️ ${gkName} parries ${shooterName}'s shot — loose ball!`,
+          "save",
+          team === "player" ? "cpu" : "player",
+        );
+      } else if (outcome === "blocked") {
+        const blockerName = `<b class="ev-name">${blocker.player.name}</b>`;
+        this.sim.addEvent(
+          `🚫 BLOCKED — ${blockerName} flings himself in front of ${shooterName}'s shot!`,
+          "tackle",
+          team === "player" ? "cpu" : "player",
+        );
+      } else if (outcome === "wide") {
+        this.sim.addEvent(`❌ ${shooterName} drags the shot wide.`, "chance", team);
+      } else if (outcome === "over") {
+        this.sim.addEvent(
+          `💨 ${shooterName} blazes it over the bar.`,
+          "chance",
+          team,
+        );
+      }
+
+      // For parried outcomes, decide WHERE the ball goes BEFORE the
+      // visual fires so the animation can show realistic trajectory
+      // (off-pitch for corner, slow-rolling spill otherwise).
+      let parryDest = null;
+      if (outcome === "parried") {
+        parryDest = this.chooseParryDestination(team, { x: endX, y: endY }, gk);
+      }
+
+      // ── 6. Visual emit + outcome chaining ──────────────────────
+      {
+        const _p = this._animate("_evShot", {
+          team,
+          shooter: shooterSlot,
+          shotOrigin: { x: shotX, y: shotY },
+          endPoint: { x: endX, y: endY },
+          outcome,
+          blockedAt,
+          blockerId: blocker?.id,
+          parryDest,
+          mps: shotMps,            // per-shooter strike speed (power)
+        });
+        await _p;
+      }
+
+      // Loose-ball race for parry / block — fires AFTER the shot
+      // animation lands so the race begins where the ball ended up.
+      if (outcome === "parried") {
+        if (parryDest?.kind === "corner") {
+          // GK fingertipped it around the post — concedes a corner.
+          this.sim.addEvent(
+            `🚩 ${gkName} pushes it around the post — corner!`,
+            "save",
+            team,
+            "low",
+          );
+          // Honor existing cornerEvent path (sets up corner setup +
+          // ball flag + push). It picks the best crosser as taker;
+          // we mirror that here so V5 walker.currentCarrier matches.
+          this.sim.cornerEvent(team);
+          const teamObjC = team === "player" ? this.sim.playerTeam : this.sim.cpuTeam;
+          const cornerTaker = teamObjC.onField
+            .slice()
+            .sort((a, b) => (b.crossing || 50) - (a.crossing || 50))[0];
+          const tIdx = teamObjC.onField.indexOf(cornerTaker);
+          if (tIdx >= 0) {
+            this.currentCarrier = (team === "player" ? 0 : 100) + tIdx;
+          }
+          this.sim._attackTeam = team;
+          // Sentinel outcome so V5's execShot skips the loose-ball race.
+          return "cornerConceded";
+        }
+        this.onBallLoose(parryDest.x, parryDest.y);
+      } else if (outcome === "blocked" && blockedAt) {
+        this.onBallLoose(blockedAt.x, blockedAt.y);
+      } else if (outcome === "goal") {
+        const oppTeam = team === "player" ? "cpu" : "player";
+        // Suspend off-ball logic immediately so non-celebrating players
+        // don't drift toward the netted ball during the celebration.
+        this._restart = { phase: "celebrate" };
+        // Fire the renderer's goal animation (scorer wheels away, mates mob).
+        await this._animate("_evGoal", { scorer: shooterSlot, team });
+        this.sim.showCelebration(shooter, team);
+        // Begin the return-to-position phase. Players jog back to their own
+        // half at distance-based pace; the actual kickoff fires only once
+        // everyone is home (handled in the tick loop via _stepRestart).
+        this._beginRestart(oppTeam);
+      } else if (outcome === "saved") {
+        const oppGkSlot = team === "player" ? 100 : 0;
+        this.currentCarrier = oppGkSlot;
+        // GK has it cleanly — defending team restarts buildup from
+        // their own keeper.
+        const opp = team === "player" ? "cpu" : "player";
+        this.sim._attackTeam = opp;
+        this.sim._attackPhase = "buildup";
+        this.sim._phaseTicks = 0;
+      } else if (outcome === "wide" || outcome === "over") {
+        // Goal kick to the defending side.
+        const oppGkSlot = team === "player" ? 100 : 0;
+        this.currentCarrier = oppGkSlot;
+        const opp = team === "player" ? "cpu" : "player";
+        this.sim._attackTeam = opp;
+        this.sim._attackPhase = "buildup";
+        this.sim._phaseTicks = 0;
+        // Compute the landing zone here so the renderer and walker
+        // race for the same spot. Around the halfway line on the
+        // kicking side's half, with a y-spread.
+        const landX = 50 + (team === "player" ? -1 : 1) * (Math.random() * 6 - 3);
+        const landY = 30 + Math.random() * 40;
+        // DEAD-BALL: GK walks to the spot and winds up — scripted; everyone
+        // else just waits (agent sweep suspended) until the ball is struck.
+        this._deadball = true;
+        try {
+          await this._animate("_evGoalKick", { team: opp, landX, landY });
+        } finally { this._deadball = false; }
+        // After the ball lands, race for the recoverer (live play resumes).
+        this.looseBall(landX, landY);
+      }
+
+      // Pace the next event tick to the visual length.
+      this.sim._nextTickDelay =
+        outcome === "goal"
+          ? 1500
+          : outcome === "saved"
+            ? 900
+            : outcome === "parried"
+              ? 1000
+              : outcome === "blocked"
+                ? 800
+                : 700;
+
+      return outcome;
+    }
+
+}
+
+// ─── Pure helpers ───────────────────────────────────────────────
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+// Foot of perpendicular from (px, py) onto segment {ax,ay → bx,by},
+// clamped to segment endpoints.
+function segmentFoot(px, py, seg) {
+    const dx = seg.bx - seg.ax;
+    const dy = seg.by - seg.ay;
+    const len2 = dx * dx + dy * dy;
+    if (len2 < 1e-9) return { x: seg.ax, y: seg.ay };
+    let t = ((px - seg.ax) * dx + (py - seg.ay) * dy) / len2;
+    t = clamp(t, 0, 1);
+    return { x: seg.ax + t * dx, y: seg.ay + t * dy };
+}
+
+if (typeof window !== 'undefined') {
+    window.V5Walker = V5Walker;
+    window.PURSUIT_TUNING = PURSUIT_TUNING;
+}
 // Pure-SVG pitch renderer. Replaces the previous Phaser-backed
 // implementation. Public API surface (createPitchSVG / renderPlayer /
 // updatePlayerPosition / renderBall / updateStamina / updateRating /
@@ -23,7 +3637,9 @@ class PitchRenderer {
     this.pitchHeight = 100;
     this.playerVisuals = {};
     this.ballElement = null;
+    this.ballShadow = null;
     this.svg = null;
+    this._carrierId = null; // id of the player currently shown with the ball
   }
 
   // Tiny helper — create a namespaced SVG element with attributes.
@@ -31,6 +3647,19 @@ class PitchRenderer {
     const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
     if (attrs) for (const k in attrs) el.setAttribute(k, attrs[k]);
     return el;
+  }
+
+  // Three-point string for a player's direction nub — a small triangle
+  // pointing "up" (toward -y) then rotated so "up" maps to (ux, uy).
+  _dirNubPoints(radius, ux, uy) {
+    const apex = radius + 4,
+      base = radius - 1,
+      halfW = 3.5;
+    const c = -uy,
+      s = ux; // rotation taking (0,-1) -> (ux,uy)
+    const rot = (px, py) =>
+      `${(px * c - py * s).toFixed(1)},${(px * s + py * c).toFixed(1)}`;
+    return [rot(0, -apex), rot(-halfW, -base), rot(halfW, -base)].join(" ");
   }
 
   createPitchSVG(containerId) {
@@ -41,6 +3670,8 @@ class PitchRenderer {
     // Reset state on re-init (new match without page reload).
     this.playerVisuals = {};
     this.ballElement = null;
+    this.ballShadow = null;
+    this._carrierId = null;
 
     const svg = this._ns("svg", {
       viewBox: `0 0 ${this.width} ${this.height}`,
@@ -52,8 +3683,133 @@ class PitchRenderer {
     this.svg = svg;
     container.appendChild(svg);
 
+    this._drawPitchSurface();
+    this._drawPitchLighting();
     this._drawPitchLines();
+    this._drawCornerFlags();
     return svg;
+  }
+
+  // Draw the grass — a full-canvas base fill plus alternating "mowing"
+  // stripes: vertical bands running touchline-to-touchline across the
+  // playable area, matching the Stadium view's pitch. Drawn before
+  // _drawPitchLines so the white markings sit on top.
+  _drawPitchSurface() {
+    const M = 20; // touchline margin
+    const PITCH_W = this.width - 2 * M;
+    const PITCH_H = this.height - 2 * M;
+    const add = (tag, attrs) => this.svg.appendChild(this._ns(tag, attrs));
+
+    // Base fill — covers the touchline margin too (so the goal mouths,
+    // drawn in the margin, sit on green).
+    add("rect", {
+      x: 0,
+      y: 0,
+      width: this.width,
+      height: this.height,
+      fill: "#1a7a1a",
+    });
+
+    // Vertical mowing stripes over the playable area. The pair of
+    // greens straddles the old flat #1a7a1a so the overall pitch tone
+    // is unchanged — only the texture is new. The +0.6 px width
+    // overlap hides any anti-alias seam between adjacent bands.
+    const STRIPES = 14;
+    const sw = PITCH_W / STRIPES;
+    for (let i = 0; i < STRIPES; i++) {
+      add("rect", {
+        x: M + i * sw,
+        y: M,
+        width: sw + 0.6,
+        height: PITCH_H,
+        fill: i % 2 ? "#1e851e" : "#177017",
+      });
+    }
+  }
+
+  // Stadium-light vignette — darkens the grass toward the touchlines
+  // so the centre of the pitch reads brighter, as under floodlights.
+  // Built from stacked translucent dark "frames" (rect outlines with a
+  // wide stroke) rather than an SVG radialGradient, so it renders the
+  // same in every environment. Drawn over the grass but under the
+  // markings, players and ball, which stay at full brightness.
+  _drawPitchLighting() {
+    const M = 20;
+    const W = this.width - 2 * M;
+    const H = this.height - 2 * M;
+    const FRAMES = 9; // number of stacked bands
+    const DEPTH = 135; // how far in (px) the darkening reaches
+    for (let k = 0; k < FRAMES; k++) {
+      // Frame k darkens the outer band [0..d] from the edge; with d
+      // shrinking each step, pixels nearer the touchline are covered by
+      // more frames, building a smooth edge-to-centre darkening ramp.
+      const d = DEPTH * (1 - k / FRAMES);
+      if (d < 1) continue;
+      this.svg.appendChild(
+        this._ns("rect", {
+          x: M + d / 2,
+          y: M + d / 2,
+          width: W - d,
+          height: H - d,
+          fill: "none",
+          stroke: "rgba(6,20,11,0.045)",
+          "stroke-width": d,
+        }),
+      );
+    }
+  }
+
+  // Corner flags — a small pennant on a pole planted at each of the
+  // four pitch corners. Drawn after the markings so the pennants sit
+  // on top of the corner arcs.
+  _drawCornerFlags() {
+    const M = 20;
+    const x1 = M,
+      y1 = M,
+      x2 = this.width - M,
+      y2 = this.height - M;
+    const add = (tag, attrs) => this.svg.appendChild(this._ns(tag, attrs));
+    // sx, sy point from the corner toward the pitch interior.
+    const flag = (cx, cy, sx, sy) => {
+      const POLE = 12;
+      // Pole tip, set out diagonally into the touchline margin.
+      const tx = cx - sx * POLE,
+        ty = cy - sy * POLE;
+      // Pole, base nub at the corner, and a finial at the top.
+      add("line", {
+        x1: cx,
+        y1: cy,
+        x2: tx,
+        y2: ty,
+        stroke: "#e9e9ec",
+        "stroke-width": 2,
+        "stroke-linecap": "round",
+      });
+      add("circle", { cx, cy, r: 1.7, fill: "#cdced2" });
+      add("circle", { cx: tx, cy: ty, r: 1.5, fill: "#f0f0f2" });
+      // Triangular pennant — base along the top of the pole, waving
+      // horizontally toward the pitch interior. It stays inside the
+      // touchline margin so it never overlaps the playing area.
+      const u = 0.707; // 1/√2 — a step taken down the pole
+      const b2x = tx + sx * 5 * u,
+        b2y = ty + sy * 5 * u;
+      const apx = (tx + b2x) / 2 + sx * 12,
+        apy = (ty + b2y) / 2;
+      add("polygon", {
+        points:
+          `${tx.toFixed(1)},${ty.toFixed(1)} ` +
+          `${b2x.toFixed(1)},${b2y.toFixed(1)} ` +
+          `${apx.toFixed(1)},${apy.toFixed(1)}`,
+        fill: "#e8472f",
+        stroke: "#8c1f16",
+        "stroke-width": 0.5,
+        "stroke-linejoin": "round",
+      });
+    };
+    flag(x1, y1, 1, 1);
+    flag(x2, y1, -1, 1);
+    flag(x2, y2, -1, -1);
+    flag(x1, y2, 1, -1);
   }
 
   // Draw the full pitch markings from FIFA standard measurements.
@@ -302,6 +4058,42 @@ class PitchRenderer {
       class: "player-visual",
     });
 
+    // Ball-carrier highlight — a soft gold glow ring, hidden until this
+    // player is flagged as the carrier via setBallCarrier(). Drawn first
+    // so it sits behind the body and reads as a halo around the token.
+    const carrierRing = this._ns("g", { display: "none" });
+    carrierRing.appendChild(
+      this._ns("circle", {
+        r: radius + 3,
+        fill: "none",
+        stroke: "rgba(255,221,70,0.40)",
+        "stroke-width": 5,
+      }),
+    );
+    carrierRing.appendChild(
+      this._ns("circle", {
+        r: radius + 3,
+        fill: "none",
+        stroke: "#ffd83a",
+        "stroke-width": 2,
+      }),
+    );
+    g.appendChild(carrierRing);
+
+    // Direction indicator — a small triangular nub that pokes out past
+    // the body, pointing along the player's movement. Its three points
+    // are recomputed in updatePlayerPosition; the initial heading faces
+    // the opponent goal. Drawn behind the body so it reads as a pointer.
+    const facing = playerId < 100 ? 1 : -1; // +1 attacks right
+    const dirNub = this._ns("polygon", {
+      points: this._dirNubPoints(radius, facing, 0),
+      fill: "#f4f4f2",
+      stroke: "#1c1c1c",
+      "stroke-width": 0.5,
+      "stroke-linejoin": "round",
+    });
+    g.appendChild(dirNub);
+
     // Body circle + jersey number
     g.appendChild(
       this._ns("circle", {
@@ -458,6 +4250,8 @@ class PitchRenderer {
       ratingText,
       cardIcon,
       injuryIcon: { v: injuryV, h: injuryH },
+      carrierRing,
+      dirNub,
     };
     return g;
   }
@@ -471,6 +4265,21 @@ class PitchRenderer {
     if (v.element && v.element.parentNode)
       v.element.parentNode.removeChild(v.element);
     delete this.playerVisuals[playerId];
+    if (this._carrierId === playerId) this._carrierId = null;
+  }
+
+  // Flag which player currently has the ball. Shows a gold glow ring on
+  // that player and clears it from the previous carrier; pass null when
+  // the ball is loose. Called from MatchFlow's drift tick.
+  setBallCarrier(playerId) {
+    if (playerId === this._carrierId) return;
+    const prev = this.playerVisuals[this._carrierId];
+    if (prev && prev.carrierRing)
+      prev.carrierRing.setAttribute("display", "none");
+    this._carrierId = playerId;
+    const cur = this.playerVisuals[playerId];
+    if (cur && cur.carrierRing)
+      cur.carrierRing.setAttribute("display", "inline");
   }
 
   // Live-update a player's rating badge. Pass rating <= 0 to hide.
@@ -533,10 +4342,24 @@ class PitchRenderer {
 
   renderBall(x, y) {
     const coords = this.getPixelCoords(x, y);
+    this._ballR = 5; // base ball radius
+    // Ground shadow — hidden while the ball is grounded, revealed by
+    // setBallLift() while the ball is airborne. Drawn before the ball
+    // so it sits behind it.
+    const shadow = this._ns("ellipse", {
+      cx: coords.x,
+      cy: coords.y,
+      rx: this._ballR,
+      ry: this._ballR * 0.42,
+      fill: "rgba(0,0,0,0.34)",
+      display: "none",
+    });
+    if (this.svg) this.svg.appendChild(shadow);
+    this.ballShadow = shadow;
     const ball = this._ns("circle", {
       cx: coords.x,
       cy: coords.y,
-      r: 5,
+      r: this._ballR,
       fill: "#ffffff",
       stroke: "#000000",
       "stroke-width": 0.5,
@@ -547,10 +4370,65 @@ class PitchRenderer {
     this.ballElement = ball;
   }
 
+  // High-ball effect — driven each frame by MatchFlow's arced ball
+  // animations. `lift` is the ball's height above the ground in px
+  // (0 = grounded); (gx, gy) is the ground point the ball sits over.
+  // While airborne the ball is drawn larger (as if nearer the camera)
+  // and a shadow appears on the ground below it; both ease back to
+  // normal as the ball comes down to land.
+  setBallLift(lift, gx, gy) {
+    const ball = this.ballElement,
+      sh = this.ballShadow;
+    if (!ball) return;
+    const baseR = this._ballR || 5;
+    if (!lift || lift <= 0.5) {
+      ball.setAttribute("r", baseR);
+      if (sh) sh.setAttribute("display", "none");
+      return;
+    }
+    // Normalise against the engine's tallest arc (~95 px after the long-ball
+    // loft increase). Using the true peak means the size/shadow track the
+    // whole rise instead of saturating halfway up (which read as flat).
+    const h = Math.min(1, lift / 95);
+    // Ball swells as it nears the camera (perspective). Up to ~1.7× at apex —
+    // a clearly airborne ball, not a dot that nudges upward.
+    ball.setAttribute("r", (baseR * (1 + 0.7 * h)).toFixed(2));
+    if (sh && gx != null) {
+      // The shadow STAYS on the ground under the ball while the sprite lifts
+      // away (the gap sells the height). It shrinks and fades a little as the
+      // ball climbs, then snaps back together on landing.
+      const s = 1 - 0.35 * h;
+      sh.setAttribute("cx", gx);
+      sh.setAttribute("cy", gy);
+      sh.setAttribute("rx", (baseR * s).toFixed(2));
+      sh.setAttribute("ry", (baseR * 0.42 * s).toFixed(2));
+      sh.setAttribute(
+        "fill",
+        `rgba(0,0,0,${(0.34 * (1 - 0.5 * h)).toFixed(3)})`,
+      );
+      sh.setAttribute("display", "inline");
+    }
+  }
+
   updatePlayerPosition(playerId, x, y) {
     const visual = this.playerVisuals[playerId];
     if (!visual) return;
     const coords = this.getPixelCoords(x, y);
+    // Point the direction nub along the visual movement — but only when
+    // the player moved enough this frame to give a stable heading, so
+    // the nub doesn't jitter while a player is standing still.
+    if (visual.dirNub) {
+      const dpx = coords.x - visual.x;
+      const dpy = coords.y - visual.y;
+      const d2 = dpx * dpx + dpy * dpy;
+      if (d2 > 0.36) {
+        const len = Math.sqrt(d2);
+        visual.dirNub.setAttribute(
+          "points",
+          this._dirNubPoints(8, dpx / len, dpy / len),
+        );
+      }
+    }
     if (visual.element) {
       visual.element.setAttribute(
         "transform",
@@ -587,6 +4465,33 @@ class AnimationEngine {
   // jump) and the last frame settles exactly on (toX, toY) so
   // there's no drift past the target.
   animateMove(playerId, fromX, fromY, toX, toY, duration = 400) {
+    // Phase 2: when walker is mounted, route through walker.movePlayer.
+    // Walker owns the state; renderer's frame loop interpolates.
+    const walker = this.pitch?._matchFlow?._walker
+      || (typeof window !== "undefined" && window.sim && window.sim.walker);
+    if (walker?.movePlayer) {
+      // Anti-teleport guard: only snap to (fromX, fromY) if it
+      // significantly differs from the player's current state. Most
+      // callers read fresh `_vis(id)` and pass the player's actual
+      // current position — drift = 0, no snap. Callers that pass a
+      // STALE origin (captured before an intervening wind-up move)
+      // would otherwise yank the player back to the captured spot
+      // before animating forward — the "teleport back" glitch.
+      const p = walker.players?.[playerId];
+      if (!p) {
+        walker.placePlayer(playerId, fromX, fromY);
+      } else {
+        const drift = Math.hypot((p.x ?? fromX) - fromX, (p.y ?? fromY) - fromY);
+        if (drift > 3) {
+          // Significant gap — caller really did mean "start here".
+          // (Scenario scripts setting up a specific position.)
+          walker.placePlayer(playerId, fromX, fromY);
+        }
+        // else: trust the live state. movePlayer starts from current p.x/p.y.
+      }
+      return walker.movePlayer(playerId, toX, toY, duration);
+    }
+    // Fallback — original rAF tween.
     const prev = this._cancels.get(playerId);
     if (prev) prev();
     return new Promise((resolve) => {
@@ -602,7 +4507,6 @@ class AnimationEngine {
       const tick = (now) => {
         if (dead) return;
         const t = Math.min((now - start) / duration, 1);
-        // Linear interpolation — proportional timing window.
         this.pitch.updatePlayerPosition(
           playerId,
           fromX + (toX - fromX) * t,
@@ -704,27 +4608,46 @@ class AvatarGenerator {
   // Nation → region. Covers the Tier-1 pool plus the SEA nations; any
   // unlisted nation falls back to its confederation, then to 'default'.
   static _NATION_REGION = {
-    Brazil: "latin_american", Argentina: "latin_american",
-    Uruguay: "latin_american", Chile: "latin_american",
-    Colombia: "latin_american", Mexico: "latin_american",
-    Spain: "south_european", Italy: "south_european",
-    Portugal: "south_european", France: "south_european",
+    Brazil: "latin_american",
+    Argentina: "latin_american",
+    Uruguay: "latin_american",
+    Chile: "latin_american",
+    Colombia: "latin_american",
+    Mexico: "latin_american",
+    Spain: "south_european",
+    Italy: "south_european",
+    Portugal: "south_european",
+    France: "south_european",
     Croatia: "south_european",
-    Germany: "north_european", England: "north_european",
-    Netherlands: "north_european", Belgium: "north_european",
-    Austria: "north_european", Czechia: "north_european",
+    Germany: "north_european",
+    England: "north_european",
+    Netherlands: "north_european",
+    Belgium: "north_european",
+    Austria: "north_european",
+    Czechia: "north_european",
     Poland: "north_european",
-    Egypt: "north_africa_mideast", Morocco: "north_africa_mideast",
-    Iran: "north_africa_mideast", "Saudi Arabia": "north_africa_mideast",
-    Japan: "east_asian", "South Korea": "east_asian",
-    Senegal: "sub_saharan", Nigeria: "sub_saharan",
-    Australia: "oceanian", "New Zealand": "oceanian",
-    USA: "oceanian", Canada: "oceanian",
-    Vietnam: "southeast_asian", Thailand: "southeast_asian",
-    Indonesia: "southeast_asian", Malaysia: "southeast_asian",
-    Philippines: "southeast_asian", Singapore: "southeast_asian",
-    Myanmar: "southeast_asian", Cambodia: "southeast_asian",
-    Laos: "southeast_asian", Brunei: "southeast_asian",
+    Egypt: "north_africa_mideast",
+    Morocco: "north_africa_mideast",
+    Iran: "north_africa_mideast",
+    "Saudi Arabia": "north_africa_mideast",
+    Japan: "east_asian",
+    "South Korea": "east_asian",
+    Senegal: "sub_saharan",
+    Nigeria: "sub_saharan",
+    Australia: "oceanian",
+    "New Zealand": "oceanian",
+    USA: "oceanian",
+    Canada: "oceanian",
+    Vietnam: "southeast_asian",
+    Thailand: "southeast_asian",
+    Indonesia: "southeast_asian",
+    Malaysia: "southeast_asian",
+    Philippines: "southeast_asian",
+    Singapore: "southeast_asian",
+    Myanmar: "southeast_asian",
+    Cambodia: "southeast_asian",
+    Laos: "southeast_asian",
+    Brunei: "southeast_asian",
   };
 
   // Resolve a nation (object or name string) to a region key.
@@ -736,9 +4659,11 @@ class AvatarGenerator {
     const conf = nation && nation.confederation;
     if (conf) {
       return (
-        { UEFA: "south_european", CONMEBOL: "latin_american", CAF: "sub_saharan" }[
-          conf
-        ] || "default"
+        {
+          UEFA: "south_european",
+          CONMEBOL: "latin_american",
+          CAF: "sub_saharan",
+        }[conf] || "default"
       );
     }
     return "default";
@@ -890,8 +4815,20 @@ class AvatarGenerator {
     }
 
     return {
-      skin, hair, hairStyle, eyes, jersey, build, hasBeard, beardColor, expr,
-      age, greyStart, greyEnd, recedeStart, baldAge,
+      skin,
+      hair,
+      hairStyle,
+      eyes,
+      jersey,
+      build,
+      hasBeard,
+      beardColor,
+      expr,
+      age,
+      greyStart,
+      greyEnd,
+      recedeStart,
+      baldAge,
     };
   }
 
@@ -1005,60 +4942,80 @@ class AvatarGenerator {
         .from(0, 0)
         .to(0, 1);
 
-      // ── Arms ───────────────────────────────────────────────────
-      draw
-        .path(`M${bx + 4},65 L${bx - 13},72 L${bx - 14},94 L${bx + 4},90 Z`)
-        .fill(jrGrad);
-      draw
-        .path(
-          `M${bx + bw - 4},65 L${bx + bw + 13},72 L${bx + bw + 14},94 L${bx + bw - 4},90 Z`,
-        )
-        .fill(jrGrad);
-      draw
-        .ellipse(9, 6)
-        .center(bx - 11, 95)
-        .fill(sk)
-        .opacity(0.9);
-      draw
-        .ellipse(9, 6)
-        .center(bx + bw + 11, 95)
-        .fill(sk)
-        .opacity(0.9);
+      // ── Arms — short-sleeved upper arm, skin forearm, hand ──────
+      // Drawn before the torso so the torso edge laps over each
+      // sleeve's inner seam, giving a clean shoulder join. dir: -1 =
+      // left, +1 = right; in X(), o > 0 means "away from the body".
+      const drawArm = (sx, dir) => {
+        const X = (o) => sx + dir * o;
+        // forearm (skin) — tucks up under the sleeve, hangs at the side
+        draw
+          .path(
+            `M${X(2)},75 Q${X(6.5)},74 ${X(9.5)},76 Q${X(10.5)},84 ${X(9)},91 ` +
+              `L${X(3.5)},91 Q${X(2.8)},83 ${X(2)},76 Z`,
+          )
+          .fill(sk);
+        // outer-edge shading down the forearm
+        draw
+          .path(
+            `M${X(9.5)},76 Q${X(10.5)},84 ${X(9)},91 L${X(6.8)},91 ` +
+              `Q${X(8)},84 ${X(7.3)},76.5 Z`,
+          )
+          .fill(skD)
+          .opacity(0.3);
+        // hand — thumb, palm, knuckle shading
+        draw.circle(3.4).center(X(2.6), 91.5).fill(sk);
+        draw.ellipse(10.5, 10).center(X(6), 93.5).fill(sk);
+        draw.ellipse(8.5, 4.3).center(X(6), 96.5).fill(skD).opacity(0.22);
+        // short sleeve (jersey) draped over the deltoid
+        draw
+          .path(
+            `M${X(-5)},64 Q${X(-1)},58.5 ${X(5.5)},60 Q${X(10.5)},65 ${X(10)},77 ` +
+              `Q${X(4.5)},80 ${X(-0.5)},78 Q${X(-3)},74 ${X(-5)},68 Z`,
+          )
+          .fill(jrGrad);
+        // sleeve hem (cuff) line
+        draw
+          .path(`M${X(10)},77 Q${X(4.5)},80 ${X(-0.5)},78`)
+          .fill("none")
+          .stroke({ color: jerD, width: 1.1, opacity: 0.55 });
+      };
+      drawArm(bx, -1);
+      drawArm(bx + bw, 1);
 
-      // ── Jersey body ────────────────────────────────────────────
+      // ── Torso — shoulders → chest → slight waist → hem ──────────
+      const torso =
+        `M${bx},63 Q50,59 ${bx + bw},63 ` +
+        `C${bx + bw + 2.5},72 ${bx + bw + 1.5},82 ${bx + bw - 1},88 ` +
+        `L${bx + bw + 1.5},100 L${bx - 1.5},100 L${bx + 1},88 ` +
+        `C${bx - 1.5},82 ${bx - 2.5},72 ${bx},63 Z`;
+      draw.path(torso).fill(jrGrad);
+      draw.path(torso).fill(jrvGrad);
+      // inner-side shadows
       draw
         .path(
-          `M${bx},63 Q50,60 ${bx + bw},63 L${bx + bw + 5},100 L${bx - 5},100 Z`,
+          `M${bx},63 C${bx - 2.5},72 ${bx - 1.5},82 ${bx + 1},88 ` +
+            `L${bx + 5.5},88 C${bx + 3.5},82 ${bx + 3.5},72 ${bx + 6},63 Z`,
         )
-        .fill(jrGrad);
+        .fill("rgba(0,0,0,0.10)");
       draw
         .path(
-          `M${bx},63 Q50,60 ${bx + bw},63 L${bx + bw + 5},100 L${bx - 5},100 Z`,
+          `M${bx + bw},63 C${bx + bw + 2.5},72 ${bx + bw + 1.5},82 ${bx + bw - 1},88 ` +
+            `L${bx + bw - 5.5},88 C${bx + bw - 3.5},82 ${bx + bw - 3.5},72 ${bx + bw - 6},63 Z`,
         )
-        .fill(jrvGrad);
-      draw
-        .path(`M${bx},63 L${bx + 7},63 L${bx + 3},100 L${bx - 5},100 Z`)
-        .fill("rgba(0,0,0,0.08)");
-      draw
-        .path(
-          `M${bx + bw},63 L${bx + bw - 7},63 L${bx + bw - 3},100 L${bx + bw + 5},100 Z`,
-        )
-        .fill("rgba(0,0,0,0.08)");
+        .fill("rgba(0,0,0,0.10)");
 
-      draw.polygon(`${50 - 8},63 50,73 ${50 + 8},63`).fill(jerD);
+      // ── Collar (V-neck) + shoulder-seam highlights ─────────────
+      draw.polygon(`44,62.5 50,71.5 56,62.5`).fill(jerD);
+      draw.polygon(`45.6,62.5 50,69 54.4,62.5`).fill(sk).opacity(0.14);
       draw
-        .polygon(`${50 - 6},63 50,71 ${50 + 6},63`)
-        .fill(sk)
-        .opacity(0.15);
-
-      draw
-        .path(`M${bx},63 Q${bx + 5},61 ${bx + 14},63`)
+        .path(`M${bx + 2.5},63 Q${bx + 9},60 44,62.5`)
         .fill("none")
-        .stroke({ color: jerL, width: 1.2, opacity: 0.55 });
+        .stroke({ color: jerL, width: 1.2, opacity: 0.5 });
       draw
-        .path(`M${bx + bw},63 Q${bx + bw - 5},61 ${bx + bw - 14},63`)
+        .path(`M${bx + bw - 2.5},63 Q${bx + bw - 9},60 56,62.5`)
         .fill("none")
-        .stroke({ color: jerL, width: 1.2, opacity: 0.55 });
+        .stroke({ color: jerL, width: 1.2, opacity: 0.5 });
     }
 
     // ── Neck ───────────────────────────────────────────────────
@@ -1464,7 +5421,10 @@ class AvatarGenerator {
           .fill(this.shade(hair, -20))
           .opacity(0.75)
           .radius(1);
-        draw.circle(11).center(cx, topY - 3).fill(hair);
+        draw
+          .circle(11)
+          .center(cx, topY - 3)
+          .fill(hair);
         draw
           .circle(11)
           .center(cx, topY - 3)
@@ -1505,7 +5465,11 @@ class AvatarGenerator {
               .circle(4)
               .center(lx, s)
               .fill("none")
-              .stroke({ color: this.shade(hair, -16), width: 0.6, opacity: 0.4 });
+              .stroke({
+                color: this.shade(hair, -16),
+                width: 0.6,
+                opacity: 0.4,
+              });
           }
         });
         draw
@@ -1550,6 +5514,12 @@ class AvatarGenerator {
 }
 
 class CrestGenerator {
+  // Monotonic counter — every generateSVG call gets a globally unique
+  // clip-path id, so multiple crests on one page never collide (a shared
+  // id made the secondary pattern clip to the wrong / a removed shield
+  // outline, leaving the pattern overflowing past the crest).
+  static _uid = 0;
+
   // Seeded RNG shared with AvatarGenerator — lives in random.js.
   static _rng(seed) {
     return Random.seeded(seed);
@@ -1567,20 +5537,53 @@ class CrestGenerator {
   static _pickEmblem(seed, name) {
     const l = (name || "").toLowerCase();
     const map = [
-      ["lion", "lion"], ["tiger", "lion"], ["leopard", "lion"], ["panther", "lion"],
-      ["eagle", "eagle"], ["falcon", "eagle"], ["hawk", "eagle"], ["raven", "eagle"],
-      ["wolf", "wolf"], ["wolves", "wolf"], ["fox", "wolf"], ["hound", "wolf"],
-      ["dragon", "dragon"], ["serpent", "dragon"], ["viper", "dragon"],
-      ["fire", "phoenix"], ["thunder", "phoenix"], ["storm", "phoenix"],
-      ["flame", "phoenix"], ["phoenix", "phoenix"],
-      ["rose", "rose"], ["bloom", "rose"],
-      ["knight", "crown"], ["royal", "crown"], ["king", "crown"],
-      ["noble", "crown"], ["victoria", "crown"], ["crown", "crown"],
-      ["saint", "fleur"], ["city", "fleur"], ["albion", "fleur"],
-      ["star", "star"], ["comet", "star"], ["united", "star"],
+      ["lion", "lion"],
+      ["tiger", "lion"],
+      ["leopard", "lion"],
+      ["panther", "lion"],
+      ["eagle", "eagle"],
+      ["falcon", "eagle"],
+      ["hawk", "eagle"],
+      ["raven", "eagle"],
+      ["wolf", "wolf"],
+      ["wolves", "wolf"],
+      ["fox", "wolf"],
+      ["hound", "wolf"],
+      ["dragon", "dragon"],
+      ["serpent", "dragon"],
+      ["viper", "dragon"],
+      ["fire", "phoenix"],
+      ["thunder", "phoenix"],
+      ["storm", "phoenix"],
+      ["flame", "phoenix"],
+      ["phoenix", "phoenix"],
+      ["rose", "rose"],
+      ["bloom", "rose"],
+      ["knight", "crown"],
+      ["royal", "crown"],
+      ["king", "crown"],
+      ["noble", "crown"],
+      ["victoria", "crown"],
+      ["crown", "crown"],
+      ["saint", "fleur"],
+      ["city", "fleur"],
+      ["albion", "fleur"],
+      ["star", "star"],
+      ["comet", "star"],
+      ["united", "star"],
     ];
     for (const [kw, em] of map) if (l.includes(kw)) return em;
-    const all = ["lion", "eagle", "wolf", "dragon", "phoenix", "rose", "fleur", "crown", "star"];
+    const all = [
+      "lion",
+      "eagle",
+      "wolf",
+      "dragon",
+      "phoenix",
+      "rose",
+      "fleur",
+      "crown",
+      "star",
+    ];
     return all[Math.floor(this._rng(seed + 700)() * all.length)];
   }
 
@@ -1603,15 +5606,27 @@ class CrestGenerator {
       let s = `<g fill="${F}">`;
       for (let k = 0; k < 5; k++) {
         const a = ((-90 + k * 72) * Math.PI) / 180;
-        const dx = Math.cos(a), dy = Math.sin(a), px = -dy, py = dx;
-        const tx = 50 + 13.5 * dx, ty = 24 + 13.5 * dy;
-        const mx = 50 + 6.5 * dx, my = 24 + 6.5 * dy;
+        const dx = Math.cos(a),
+          dy = Math.sin(a),
+          px = -dy,
+          py = dx;
+        const tx = 50 + 13.5 * dx,
+          ty = 24 + 13.5 * dy;
+        const mx = 50 + 6.5 * dx,
+          my = 24 + 6.5 * dy;
         s += `<path d="M50,24 Q${f(mx + 5.6 * px)},${f(my + 5.6 * py)} ${f(tx)},${f(ty)} Q${f(mx - 5.6 * px)},${f(my - 5.6 * py)} 50,24 Z"/>`;
       }
-      return s + `</g><circle cx="50" cy="24" r="4.8" fill="${D}"/><circle cx="50" cy="24" r="2.1" fill="${F}"/>`;
+      return (
+        s +
+        `</g><circle cx="50" cy="24" r="4.8" fill="${D}"/><circle cx="50" cy="24" r="2.1" fill="${F}"/>`
+      );
     }
     // lion — fluffy maned head + cat face
-    const N = 8, cx = 50, cy = 23.5, tip = [], ctl = [];
+    const N = 8,
+      cx = 50,
+      cy = 23.5,
+      tip = [],
+      ctl = [];
     for (let i = 0; i < N; i++) {
       const a = (i / N) * 2 * Math.PI - Math.PI / 2;
       tip.push([cx + 14 * Math.cos(a), cy + 14 * Math.sin(a)]);
@@ -1621,7 +5636,15 @@ class CrestGenerator {
     let mane = "M" + f(tip[0][0]) + "," + f(tip[0][1]);
     for (let i = 0; i < N; i++) {
       const t = tip[(i + 1) % N];
-      mane += " Q" + f(ctl[i][0]) + "," + f(ctl[i][1]) + " " + f(t[0]) + "," + f(t[1]);
+      mane +=
+        " Q" +
+        f(ctl[i][0]) +
+        "," +
+        f(ctl[i][1]) +
+        " " +
+        f(t[0]) +
+        "," +
+        f(t[1]);
     }
     mane += " Z";
     return `<g fill="${F}"><circle cx="42" cy="14" r="3.3"/><circle cx="58" cy="14" r="3.3"/><path d="${mane}"/></g><ellipse cx="50" cy="24.5" rx="8.4" ry="9" fill="${D}"/><g fill="${F}"><circle cx="46.2" cy="22" r="1.7"/><circle cx="53.8" cy="22" r="1.7"/><path d="M47,26.4 L53,26.4 L50,29.4 Z"/><path d="M50,29.4 Q47.6,32 45,30.8 M50,29.4 Q52.4,32 55,30.8" fill="none" stroke="${F}" stroke-width="1.1" stroke-linecap="round"/></g>`;
@@ -1689,28 +5712,52 @@ class CrestGenerator {
     // needed), `mid` the chief's bottom-edge x-range.
     const shapes = [
       // pointed shield
-      { sh: "M50,6 L94,20 L94,74 Q94,107 50,117 Q6,107 6,74 L6,20 Z",
-        ch: "M50,6 L94,20 L94,44 L6,44 L6,20 Z", mid: [6, 94] },
+      {
+        sh: "M50,6 L94,20 L94,74 Q94,107 50,117 Q6,107 6,74 L6,20 Z",
+        ch: "M50,6 L94,20 L94,44 L6,44 L6,20 Z",
+        mid: [6, 94],
+      },
       // flat-topped rounded shield
-      { sh: "M17,9 Q17,6 23,6 L77,6 Q83,6 83,9 L83,74 Q83,104 50,117 Q17,104 17,74 Z",
-        ch: "M17,9 Q17,6 23,6 L77,6 Q83,6 83,9 L83,44 L17,44 Z", mid: [17, 83] },
+      {
+        sh: "M17,9 Q17,6 23,6 L77,6 Q83,6 83,9 L83,74 Q83,104 50,117 Q17,104 17,74 Z",
+        ch: "M17,9 Q17,6 23,6 L77,6 Q83,6 83,9 L83,44 L17,44 Z",
+        mid: [17, 83],
+      },
       // curved-top shield
-      { sh: "M9,15 Q50,5 91,15 L91,72 Q91,103 50,118 Q9,103 9,72 Z",
-        ch: "M9,15 Q50,5 91,15 L91,44 L9,44 Z", mid: [9, 91] },
+      {
+        sh: "M9,15 Q50,5 91,15 L91,72 Q91,103 50,118 Q9,103 9,72 Z",
+        ch: "M9,15 Q50,5 91,15 L91,44 L9,44 Z",
+        mid: [9, 91],
+      },
       // circular roundel
-      { sh: "M50,12 A46,46 0 1 1 50,104 A46,46 0 1 1 50,12 Z",
-        ch: "M6.2,44 A46,46 0 0 1 93.8,44 Z", mid: [6.2, 93.8] },
+      {
+        sh: "M50,12 A46,46 0 1 1 50,104 A46,46 0 1 1 50,12 Z",
+        ch: "M6.2,44 A46,46 0 0 1 93.8,44 Z",
+        mid: [6.2, 93.8],
+      },
       // rounded-rectangle badge
-      { sh: "M24,8 L76,8 Q90,8 90,22 L90,100 Q90,114 76,114 L24,114 Q10,114 10,100 L10,22 Q10,8 24,8 Z",
-        ch: "M24,8 L76,8 Q90,8 90,22 L90,44 L10,44 L10,22 Q10,8 24,8 Z", mid: [10, 90] },
+      {
+        sh: "M24,8 L76,8 Q90,8 90,22 L90,100 Q90,114 76,114 L24,114 Q10,114 10,100 L10,22 Q10,8 24,8 Z",
+        ch: "M24,8 L76,8 Q90,8 90,22 L90,44 L10,44 L10,22 Q10,8 24,8 Z",
+        mid: [10, 90],
+      },
       // octagon
-      { sh: "M30,10 L70,10 L92,32 L92,92 L70,114 L30,114 L8,92 L8,32 Z",
-        ch: "M30,10 L70,10 L92,32 L92,44 L8,44 L8,32 Z", mid: [8, 92] },
+      {
+        sh: "M30,10 L70,10 L92,32 L92,92 L70,114 L30,114 L8,92 L8,32 Z",
+        ch: "M30,10 L70,10 L92,32 L92,44 L8,44 L8,32 Z",
+        mid: [8, 92],
+      },
     ];
     const shapeIdx = Math.floor(rng() * shapes.length);
     const S = shapes[shapeIdx];
     const designs = [
-      "halves", "quarters", "stripes", "chevron", "diagonal", "cross", "plain",
+      "halves",
+      "quarters",
+      "stripes",
+      "chevron",
+      "diagonal",
+      "cross",
+      "plain",
     ];
     const design = designs[Math.floor(rng() * designs.length)];
     const name = this.generateName(seed);
@@ -1722,8 +5769,10 @@ class CrestGenerator {
       .map((w) => w[0])
       .join("")
       .slice(0, 3);
-    // Deterministic id — the same seed always yields identical markup.
-    const uid = `cr${seed}s${shapeIdx}`;
+    // Unique per render — never collides with another crest's clip id,
+    // even when several crests (or the same crest at two sizes) are on
+    // the page at once.
+    const uid = `cr${seed}s${shapeIdx}u${this._uid++}`;
     let s = `<svg width="${size}" height="${h}" viewBox="0 0 100 120" xmlns="http://www.w3.org/2000/svg">`;
     s += `<defs><clipPath id="${uid}"><path d="${S.sh}"/></clipPath></defs>`;
     // Soft shadow — two stepped offset copies.
@@ -1768,8 +5817,7 @@ class CrestGenerator {
 // `const NATION_CODE_TO_NAME` don't collide with these locals).
 // Fallback to safe defaults when the file isn't loaded — keeps the
 // classes parseable in test harnesses that mock SEED_DATA.
-const NATIONS =
-  (typeof SEED_DATA !== "undefined" && SEED_DATA.NATIONS) || [];
+const NATIONS = (typeof SEED_DATA !== "undefined" && SEED_DATA.NATIONS) || [];
 const NATION_CODE_TO_NAME =
   (typeof SEED_DATA !== "undefined" && SEED_DATA.NATION_CODE_TO_NAME) || {};
 
@@ -1800,27 +5848,32 @@ let GLOBAL_NATIONS = null;
 function hydrateGlobalNations(fifarankings) {
   if (!Array.isArray(fifarankings) || GLOBAL_NATIONS) return GLOBAL_NATIONS;
 
-  GLOBAL_NATIONS = fifarankings.map(rawNation => {
-    const code = rawNation.code || '';
-    const name = rawNation.country || rawNation.name || '';
-    const flag = rawNation.flag || '🏳️';
-    const confederation = rawNation.confederation || 'UNKNOWN';
+  GLOBAL_NATIONS = fifarankings.map((rawNation) => {
+    const code = rawNation.code || "";
+    const name = rawNation.country || rawNation.name || "";
+    const flag = rawNation.flag || "🏳️";
+    const confederation = rawNation.confederation || "UNKNOWN";
 
     // Try Tier 1 first
-    let tierData = (typeof SEED_DATA !== 'undefined' && SEED_DATA.NATIONS)
-      ? SEED_DATA.NATIONS.find(n => n.name === name)
-      : null;
+    let tierData =
+      typeof SEED_DATA !== "undefined" && SEED_DATA.NATIONS
+        ? SEED_DATA.NATIONS.find((n) => n.name === name)
+        : null;
 
     // Generate from regional seeds if Tier 1 doesn't have it
-    if (!tierData && typeof SEED_DATA !== 'undefined' && SEED_DATA.generateNationFromSeed) {
+    if (
+      !tierData &&
+      typeof SEED_DATA !== "undefined" &&
+      SEED_DATA.generateNationFromSeed
+    ) {
       tierData = SEED_DATA.generateNationFromSeed(code, name, confederation);
     }
 
     // Fallback to generic names if everything else fails
     if (!tierData) {
       tierData = {
-        first: ['Player'],
-        last: ['Unknown']
+        first: ["Player"],
+        last: ["Unknown"],
       };
     }
 
@@ -1830,8 +5883,8 @@ function hydrateGlobalNations(fifarankings) {
       ...Array.from({ length: 10 }, (_, i) => ({
         name: `${name} City ${i + 1}`,
         x: 20 + (i % 5) * 16,
-        y: 20 + Math.floor(i / 5) * 35
-      }))
+        y: 20 + Math.floor(i / 5) * 35,
+      })),
     ];
 
     return {
@@ -1846,7 +5899,7 @@ function hydrateGlobalNations(fifarankings) {
       middle: tierData.middle || [],
       middleProb: tierData.middleProb || 0.2,
       cities,
-      outline: null // No stylized maps for non-SEA nations
+      outline: null, // No stylized maps for non-SEA nations
     };
   });
 
@@ -1857,21 +5910,21 @@ function getNationByCode(code) {
   if (!code) return null;
 
   // First check SEA_NATIONS for backward compat (stores 2-letter codes)
-  if (typeof SEA_NATIONS !== 'undefined') {
-    const seaNation = SEA_NATIONS.find(n => n.code === code);
+  if (typeof SEA_NATIONS !== "undefined") {
+    const seaNation = SEA_NATIONS.find((n) => n.code === code);
     if (seaNation) return seaNation;
   }
 
   // Then check GLOBAL_NATIONS (stores 3-letter FIFA codes)
   if (GLOBAL_NATIONS) {
-    return GLOBAL_NATIONS.find(n => n.code === code);
+    return GLOBAL_NATIONS.find((n) => n.code === code);
   }
 
   // Fallback: try to generate from seed data using FIFA code
-  if (typeof SEED_DATA !== 'undefined' && SEED_DATA.NATION_CODE_TO_NAME) {
+  if (typeof SEED_DATA !== "undefined" && SEED_DATA.NATION_CODE_TO_NAME) {
     const name = SEED_DATA.NATION_CODE_TO_NAME[code];
-    if (name && typeof SEED_DATA !== 'undefined' && SEED_DATA.NATIONS) {
-      return SEED_DATA.NATIONS.find(n => n.name === name) || null;
+    if (name && typeof SEED_DATA !== "undefined" && SEED_DATA.NATIONS) {
+      return SEED_DATA.NATIONS.find((n) => n.name === name) || null;
     }
   }
 
@@ -2101,12 +6154,17 @@ class Team {
     // ranking bands used elsewhere in the engine.
     let mul;
     if (nationRank == null) mul = 0.7;
-    else if (nationRank <= 6)   mul = 1.00; // worldclass — France, Brazil, Spain
-    else if (nationRank <= 18)  mul = 0.95; // elite
-    else if (nationRank <= 40)  mul = 0.85; // national
-    else if (nationRank <= 80)  mul = 0.65; // professional
-    else if (nationRank <= 130) mul = 0.40; // semipro
-    else                        mul = 0.18; // amateur
+    else if (nationRank <= 6)
+      mul = 1.0; // worldclass — France, Brazil, Spain
+    else if (nationRank <= 18)
+      mul = 0.95; // elite
+    else if (nationRank <= 40)
+      mul = 0.85; // national
+    else if (nationRank <= 80)
+      mul = 0.65; // professional
+    else if (nationRank <= 130)
+      mul = 0.4; // semipro
+    else mul = 0.18; // amateur
 
     return Math.max(1, Math.round(base * mul));
   }
@@ -2171,9 +6229,13 @@ class Team {
   // composure) decline slower — a 36-year-old midfielder loses
   // pace but keeps his reading of the game. Growth is spread evenly
   // across all attributes.
-  static applySeasonProgression(player) {
+  static applySeasonProgression(player, opts = {}) {
     if (!player) return { delta: 0, oldOverall: 0, newOverall: 0 };
     const oldOverall = Math.round(player.overall || 60);
+    const beforeAttrs = {};
+    for (const [k, v] of Object.entries(player)) {
+      if (typeof v === "number") beforeAttrs[k] = v;
+    }
     let delta = Team._seasonGrowthDelta(player);
     player.age = Math.max(1, (player.age || 25) + 1);
     // Keep the avatar's age in sync so it greys / recedes over the career.
@@ -2187,12 +6249,14 @@ class Team {
       focus: "general",
       intensity: "standard",
     };
-    const intensityMult = { light: 0.7, standard: 1.0, heavy: 1.5 }[
-      training.intensity
-    ] || 1.0;
+    const intensityMult =
+      { light: 0.7, standard: 1.0, heavy: 1.5 }[training.intensity] || 1.0;
     delta = Math.round(delta * intensityMult);
-
-    if (delta === 0) return { delta: 0, oldOverall, newOverall: oldOverall };
+    // Coaching multiplier — a strong coaching staff accelerates growth
+    // (applied to gains only; coaches don't speed a veteran's decline).
+    if (opts.devMult && delta > 0) {
+      delta = Math.round(delta * opts.devMult);
+    }
 
     const PHYSICAL = new Set([
       "pace",
@@ -2241,27 +6305,30 @@ class Team {
       mental: MENTAL,
     };
     const focusedSet = focusGroups[focus] || null;
+    let trainingInjury = null;
 
     // Per-attribute adjustment.
-    for (const k of Object.keys(player)) {
-      const v = player[k];
-      if (typeof v !== "number") continue;
-      if (k === "overall" || k === "potential" || k === "age") continue;
-      if (k === "naturalFitness" || k === "number" || k === "id") continue;
-      let scale = 0.25;
-      if (delta < 0) {
-        // Decline regime — physical falls fast, mental holds.
-        if (PHYSICAL.has(k)) scale = 0.5;
-        else if (MENTAL.has(k)) scale = 0.12;
-      } else if (focusedSet) {
-        // Growth + focus: focused group gets the lion's share, the
-        // rest grows at half the default rate so the manager's
-        // schedule actually shows in the attribute spread.
-        scale = focusedSet.has(k) ? 0.45 : 0.12;
+    if (delta !== 0) {
+      for (const k of Object.keys(player)) {
+        const v = player[k];
+        if (typeof v !== "number") continue;
+        if (k === "overall" || k === "potential" || k === "age") continue;
+        if (k === "naturalFitness" || k === "number" || k === "id") continue;
+        let scale = 0.25;
+        if (delta < 0) {
+          // Decline regime — physical falls fast, mental holds.
+          if (PHYSICAL.has(k)) scale = 0.5;
+          else if (MENTAL.has(k)) scale = 0.12;
+        } else if (focusedSet) {
+          // Growth + focus: focused group gets the lion's share, the
+          // rest grows at half the default rate so the manager's
+          // schedule actually shows in the attribute spread.
+          scale = focusedSet.has(k) ? 0.45 : 0.12;
+        }
+        const adj = delta * scale + (Math.random() - 0.5);
+        const next = Math.max(1, Math.min(99, Math.round(v + adj)));
+        player[k] = next;
       }
-      const adj = delta * scale + (Math.random() - 0.5);
-      const next = Math.max(1, Math.min(99, Math.round(v + adj)));
-      player[k] = next;
     }
 
     // Heavy intensity occasionally bites — a small chance of a
@@ -2270,12 +6337,13 @@ class Team {
     // don't stack damage.
     if (training.intensity === "heavy" && !player.injury) {
       if (Math.random() < 0.07) {
-        player.injury = {
+        trainingInjury = {
           severity: "minor",
           description: "pre-season strain",
           daysRemaining: 7 + Math.floor(Math.random() * 14),
           startDate: null,
         };
+        player.injury = trainingInjury;
       }
     }
 
@@ -2286,10 +6354,47 @@ class Team {
     } else {
       player.overall = Math.max(1, Math.min(99, oldOverall + delta));
     }
+    const attrChanges = {};
+    for (const [k, oldVal] of Object.entries(beforeAttrs)) {
+      if (k === "age") continue;
+      const nextVal = player[k];
+      if (typeof nextVal !== "number") continue;
+      const change = Math.round(nextVal) - Math.round(oldVal);
+      if (change !== 0) {
+        attrChanges[k] = {
+          delta: change,
+          source: "training",
+          focus,
+          intensity: training.intensity || "standard",
+        };
+      }
+    }
+    player.attributeChanges = {
+      ...Object.fromEntries(
+        Object.entries(player.attributeChanges || {}).filter(
+          ([, meta]) => meta?.source !== "training",
+        ),
+      ),
+      ...attrChanges,
+    };
+    player.lastTrainingResult = {
+      date: null,
+      focus,
+      intensity: training.intensity || "standard",
+      oldOverall,
+      newOverall: player.overall,
+      delta: player.overall - oldOverall,
+      attrChanges,
+      injury: trainingInjury,
+    };
     return {
       delta: player.overall - oldOverall,
       oldOverall,
       newOverall: player.overall,
+      focus,
+      intensity: training.intensity || "standard",
+      attrChanges,
+      injury: trainingInjury,
     };
   }
 
@@ -2423,39 +6528,44 @@ class Team {
     return "terrible"; // 10 %
   }
 
-  // CM 03/04-style individual player instructions, sensible defaults by position.
-  // Mentality / Tackling / Passing default to 'default' meaning "follow team setting";
-  // setting them to a concrete value overrides the team tactic for that player.
+  // CM 01/02-style individual player instructions, sensible defaults by
+  // position. In CM 01/02 every outfield setting — Mentality, Creative
+  // Freedom, Passing, Tackling, Closing Down, Marking — was set per player
+  // (only Counter Attack / Offside Trap / Time Wasting were team-wide), so
+  // these are all concrete per-player values, not team overrides.
   static defaultInstructions(position) {
     const inst = {
-      forwardRuns: "mixed", // often | mixed | rarely
-      runWithBall: "mixed", // often | mixed | rarely
-      longShots: "mixed", // often | mixed | rarely
-      throughBalls: "mixed", // often | mixed | rarely
-      crossBall: "mixed", // often | mixed | rarely (wide players)
-      holdUpBall: "no", // yes | no (forwards)
-      tightMarking: "no", // yes | no (defenders / midfielders)
-      freeRole: "no", // yes | no
+      mentality: "normal", // ultra-def | defensive | normal | attacking | gung-ho
+      creativeFreedom: "normal", // low | normal | high
+      passing: "mixed", // short | mixed | direct
+      tackling: "normal", // easy | normal | hard
+      closingDown: "normal", // low | normal | high
+      marking: "zonal", // zonal | man
+      tightMarking: "no", // no | yes
+      forwardRuns: "mixed", // rarely | mixed | often
+      runWithBall: "mixed", // rarely | mixed | often
+      longShots: "mixed", // rarely | mixed | often
+      throughBalls: "mixed", // rarely | mixed | often
+      crossBall: "mixed", // rarely | mixed | often (wide players)
       arrow: null, // null | 8 compass directions
-      // Per-player overrides of team tactics. 'default' = follow team.
-      mentality: "default", // default | ultra-def | defensive | normal | attacking | gung-ho
-      tackling: "default", // default | hard | normal | easy
-      passing: "default", // default | direct | mixed | short
     };
     if (["ST", "CF"].includes(position)) {
       inst.forwardRuns = "often";
-      inst.holdUpBall = "yes";
       inst.longShots = "often";
       inst.crossBall = "rarely";
+      inst.closingDown = "high"; // press from the front
     } else if (["LW", "RW"].includes(position)) {
       inst.forwardRuns = "often";
       inst.runWithBall = "often";
       inst.crossBall = "often";
+      inst.closingDown = "high";
     } else if (position === "CAM") {
       inst.forwardRuns = "often";
       inst.runWithBall = "often";
       inst.throughBalls = "often";
       inst.crossBall = "rarely";
+      inst.creativeFreedom = "high"; // playmaker — most license to improvise
+      inst.closingDown = "high";
     } else if (["LM", "RM"].includes(position)) {
       inst.runWithBall = "often";
       inst.crossBall = "often";
@@ -2471,17 +6581,50 @@ class Team {
       inst.longShots = "rarely";
       inst.crossBall = "mixed";
       inst.tightMarking = "yes";
-    } else if (["CB", "CDM"].includes(position)) {
+      inst.marking = "man"; // full-backs pick up the winger
+      inst.creativeFreedom = "low"; // full-backs play it simple
+    } else if (position === "CB") {
       inst.forwardRuns = "rarely";
       inst.runWithBall = "rarely";
       inst.longShots = "rarely";
       inst.tightMarking = "yes";
+      inst.marking = "man"; // CM 01/02 central defenders man-mark
+      inst.creativeFreedom = "low"; // stoppers play it simple
+    } else if (position === "CDM") {
+      inst.forwardRuns = "rarely";
+      inst.runWithBall = "rarely";
+      inst.longShots = "rarely";
+      inst.tightMarking = "yes";
+      inst.creativeFreedom = "low";
     } else if (position === "GK") {
       inst.forwardRuns = "rarely";
       inst.runWithBall = "rarely";
       inst.longShots = "rarely";
+      inst.creativeFreedom = "low";
+      inst.closingDown = "low";
     }
     return inst;
+  }
+
+  // Backfill any missing / legacy instruction keys (old saves predate
+  // Marking / Closing Down and used a 'default' override sentinel for
+  // Mentality / Tackling / Passing). Returns the player's normalised
+  // instructions object so the per-player engine reads always see a
+  // concrete value.
+  static normaliseInstructions(player) {
+    if (!player) return null;
+    const def = Team.defaultInstructions(
+      player.naturalPosition || player.position || "CM",
+    );
+    const cur = player.instructions || {};
+    const out = { ...def };
+    for (const k in def) {
+      const v = cur[k];
+      if (v != null && v !== "default") out[k] = v;
+    }
+    if ("arrow" in cur) out.arrow = cur.arrow;
+    player.instructions = out;
+    return out;
   }
 
   // Back-fill the new CM 03/04-style fitness fields on legacy player
@@ -2494,6 +6637,8 @@ class Team {
   // We clamp the imputed rating up to 60 in that case.
   static _migratePlayer(p) {
     if (!p) return p;
+    if (!p.naturalPosition && p.position) p.naturalPosition = p.position;
+    if (!Array.isArray(p.secondaryPositions)) p.secondaryPositions = [];
     if (typeof p.condition !== "number") p.condition = 100;
     if (typeof p.naturalFitness !== "number") {
       const stam = typeof p.stamina === "number" ? Math.max(60, p.stamina) : 75;
@@ -2537,6 +6682,7 @@ class Team {
     // Persistent injury / suspension fields — null on older saves.
     if (p.injury === undefined) p.injury = null;
     if (p.suspension === undefined) p.suspension = null;
+    if (p.absence === undefined) p.absence = null;
     // Tier 3 stat fields — backfill 0 on older `career` objects
     // so summary readers don't need defensive `?? 0` everywhere.
     if (p.career) {
@@ -2564,10 +6710,7 @@ class Team {
     // saved name has only 2 words (older Vietnam data had no
     // `middle` pool — players were generated as "Last First"
     // instead of "Last Middle First").
-    if (
-      p.nameFormat === "last_first" &&
-      typeof p.name === "string"
-    ) {
+    if (p.nameFormat === "last_first" && typeof p.name === "string") {
       const parts = p.name.trim().split(/\s+/);
       if (parts.length === 2) {
         // Try to find nation by name in both SEA_NATIONS and GLOBAL_NATIONS
@@ -2611,6 +6754,24 @@ class Team {
       this.players = (
         Array.isArray(restored.players) ? restored.players : []
       ).map(Team._migratePlayer);
+      const restoredLineup = Array.isArray(restored.lineup)
+        ? restored.lineup.slice()
+        : null;
+      this._restoredLineupCustomPos = Array.isArray(restored.lineupCustomPos)
+        ? restored.lineupCustomPos.map((pos) =>
+            pos && typeof pos.x === "number" && typeof pos.y === "number"
+              ? { x: pos.x, y: pos.y }
+              : null,
+          )
+        : restoredLineup
+          ? restoredLineup.map((id) => {
+              const p = this.players.find((pl) => String(pl.id) === String(id));
+              return p?.customPos ? { ...p.customPos } : null;
+            })
+          : null;
+      this.players.forEach((p) => {
+        if (p?.customPos) delete p.customPos;
+      });
       this.homeNation = restored.homeNation || null;
       this.budget = restored.budget != null ? restored.budget : null;
       this.youthPlayers = Array.isArray(restored.youthPlayers)
@@ -2628,8 +6789,9 @@ class Team {
       // players, customPos drags, and instructions all referenced
       // the lineup the user had set, but the engine was now showing
       // a different greedy-picked 11.
-      this._restoredLineup = Array.isArray(restored.lineup)
-        ? restored.lineup.slice()
+      this._restoredLineup = restoredLineup;
+      this._restoredBench = Array.isArray(restored.bench)
+        ? restored.bench.slice()
         : null;
       return;
     }
@@ -2694,14 +6856,34 @@ class Team {
       crestSeed: this.crestSeed,
       homeNation: this.homeNation, // { code, name, flag, first, last, format }
       budget: this.budget,
-      players: this.players,
+      players: (this.players || []).map((p) => {
+        if (!p || !p.customPos) return p;
+        const { customPos, ...clean } = p;
+        return clean;
+      }),
       youthPlayers: this.youthPlayers || [],
       // Saved starting XI by player id, in slot order. setupSquad
       // is greedy by overall and would re-pick the "optimal" XI
       // on every reload — capturing the user's chosen lineup
       // here lets reset() honor their Clubhouse Tactic selection.
-      lineup: (this.onField || []).map((p) => p.id),
+      lineup: (this.onField || []).map((p) => p?.id ?? null),
+      lineupCustomPos: (this.onField || []).map((p) =>
+        p?.customPos ? { ...p.customPos } : null,
+      ),
+      bench: (this.bench || []).map((p) => p?.id ?? null),
     };
+  }
+
+  clearLineupToBench() {
+    const squadPool = this._fullSquadPool();
+    this.startingXI = [];
+    this.onField = [];
+    this.bench = squadPool.slice();
+    this.bench.forEach((p) => {
+      p.position = p.naturalPosition || p.position;
+      if (p.customPos) delete p.customPos;
+    });
+    Team.sortBenchByPosition(this.bench);
   }
 
   // Rebuild the roster in place using the team's current homeNation /
@@ -2751,7 +6933,8 @@ class Team {
   // reference. Quality shift drives both starting OVR and the
   // potential gap a high-rep academy graduate is expected to have.
   static createYouthPlayer(idx, jerseyColor, opts = {}) {
-    const age = opts.age != null ? opts.age : 15 + Math.floor(Math.random() * 4); // 15-18
+    const age =
+      opts.age != null ? opts.age : 15 + Math.floor(Math.random() * 4); // 15-18
     // Youth current ability is below the equivalent senior seed.
     // Potential is handled separately below; this shift should only
     // describe what the player can do now.
@@ -2769,10 +6952,7 @@ class Team {
     // ages, but we want the ceiling spread to lean higher for
     // academy hopefuls (the user might develop one into a star).
     const ovr = Math.round(player.overall || 50);
-    player.potential = Math.min(
-      99,
-      ovr + Random.gaussianInt(20, 5, 8, 35),
-    );
+    player.potential = Math.min(99, ovr + Random.gaussianInt(20, 5, 8, 35));
     player.number = null;
     return player;
   }
@@ -2807,12 +6987,19 @@ class Team {
       "CF",
     ];
     const pool = [];
+    const seniorMaxId = Math.max(
+      -1,
+      ...(club?.players || [])
+        .map((p) => Number(p?.id))
+        .filter((id) => Number.isFinite(id)),
+    );
+    const youthBaseId = Math.max(1000, seniorMaxId + 1);
     for (let i = 0; i < size; i++) {
       const pos = positions[i % positions.length];
       const seedKey = Team.positionSeedKey(pos);
       const seedLevel = clubSeeds[seedKey] || "professional";
       const sq = Team.SEED_QUALITY[seedLevel] || Team.SEED_QUALITY.professional;
-      const p = Team.createYouthPlayer(i, jerseyColor, {
+      const p = Team.createYouthPlayer(youthBaseId + i, jerseyColor, {
         position: pos,
         nation: homeNation,
         qualityShift: sq.median,
@@ -3338,8 +7525,7 @@ class Team {
     // Caller can override via opts.playerCount for testing / scenarios.
     const TOTAL_SQUAD = Math.max(
       1,
-      opts.playerCount ||
-        Team.targetSquadSize(reputation, opts.nationRank),
+      opts.playerCount || Team.targetSquadSize(reputation, opts.nationRank),
     );
 
     // Star-count curve. The +1 jitter prevents identical rosters
@@ -4483,8 +8669,8 @@ class Team {
 
   // Position penalty for playing a player out of role:
   //   1.00 natural · 0.88 secondary · 0.72 same family · 0.50 cross-family.
-  // Standalone helper (ZoneStrength.positionMult reads player.position;
-  // here we need to score arbitrary candidate roles without mutating).
+  // A flat multiplier — scores an arbitrary candidate role for a player
+  // without mutating player.position.
   static _rolePenalty(player, role) {
     if (!player || !role) return 1.0;
     if (player.naturalPosition === role) return 1.0;
@@ -4500,9 +8686,98 @@ class Team {
     return 0.5;
   }
 
+  static _roleFitKind(player, role) {
+    if (!player || !role) return "natural";
+    const natural = player.naturalPosition || player.position;
+    if (natural === role) return "natural";
+    if ((player.secondaryPositions || []).includes(role)) return "secondary";
+    const fam =
+      typeof ZoneStrength !== "undefined" ? ZoneStrength.POSITION_FAMILY : null;
+    if (fam && fam[natural] && fam[natural] === fam[role]) return "family";
+    return "foreign";
+  }
+
+  static _attributePenalty(attr, fitKind, role, natural) {
+    if (fitKind === "natural") return 1.0;
+
+    const physical = new Set(["pace", "strength", "stamina", "naturalFitness"]);
+    const broadMental = new Set(["determination"]);
+    const roleMental = new Set([
+      "positioning",
+      "anticipation",
+      "composure",
+      "offTheBall",
+    ]);
+    const technical = new Set([
+      "finishing",
+      "marking",
+      "tackling",
+      "heading",
+      "crossing",
+      "passing",
+      "vision",
+      "creativity",
+      "dribbling",
+    ]);
+    const gkSpecific = new Set(["reflexes", "handling"]);
+
+    if (gkSpecific.has(attr)) {
+      if (role === "GK") {
+        return { secondary: 0.86, family: 0.62, foreign: 0.35 }[fitKind] || 0.35;
+      }
+      return natural === "GK"
+        ? ({ secondary: 0.7, family: 0.55, foreign: 0.42 }[fitKind] || 0.42)
+        : 1.0;
+    }
+    if (physical.has(attr)) {
+      return { secondary: 0.99, family: 0.96, foreign: 0.92 }[fitKind] || 0.92;
+    }
+    if (broadMental.has(attr)) {
+      return { secondary: 0.98, family: 0.94, foreign: 0.88 }[fitKind] || 0.88;
+    }
+    if (roleMental.has(attr)) {
+      return { secondary: 0.95, family: 0.86, foreign: 0.74 }[fitKind] || 0.74;
+    }
+    if (technical.has(attr)) {
+      return { secondary: 0.94, family: 0.82, foreign: 0.66 }[fitKind] || 0.66;
+    }
+    return { secondary: 0.96, family: 0.88, foreign: 0.78 }[fitKind] || 0.78;
+  }
+
+  static effectiveRoleAttribute(player, role, attr, fallback = 50) {
+    const raw = player?.[attr];
+    const base = typeof raw === "number" && raw > 0 ? raw : fallback;
+    const natural = player?.naturalPosition || player?.position;
+    const fitKind = Team._roleFitKind(player, role);
+    return base * Team._attributePenalty(attr, fitKind, role, natural);
+  }
+
+  static formationRoleOverall(player, role) {
+    if (!player || !role) return 0;
+    const adjusted = new Proxy(player, {
+      get(target, prop) {
+        if (typeof prop === "string") {
+          return Team.effectiveRoleAttribute(
+            target,
+            role,
+            prop,
+            prop in target ? target[prop] : 50,
+          );
+        }
+        return target[prop];
+      },
+    });
+    return typeof Team.computeOverall === "function"
+      ? Team.computeOverall(role, adjusted)
+      : player.overall || 0;
+  }
+
   // Greedy best-XI selection. Walks the formation's SLOT_POSITIONS in
   // order; for each slot, picks the highest-rated unused player at that
   // role. Returns an array of 11 picks (or fewer if the squad is short).
+  // Slot ratings come from formationRoleOverall — the same role-fit
+  // calculation the match engine uses (per-attribute out-of-position
+  // penalties), so selection scoring matches what the engine rewards.
   static _pickBestXI(squad, formation) {
     const slots = Team.SLOT_POSITIONS[formation] || Team.SLOT_POSITIONS["442"];
     const pool = (squad || []).slice();
@@ -4513,7 +8788,7 @@ class Team {
         bestRating = -Infinity;
       for (let i = 0; i < pool.length; i++) {
         const p = pool[i];
-        const r = Team.computeOverall(role, p) * Team._rolePenalty(p, role);
+        const r = Team.formationRoleOverall(p, role);
         if (r > bestRating) {
           bestRating = r;
           best = p;
@@ -4621,7 +8896,7 @@ class Team {
           "CF",
         ];
         for (const r of allRoles) {
-          const v = Team.computeOverall(r, p) * Team._rolePenalty(p, r);
+          const v = Team.formationRoleOverall(p, r);
           if (v > best) best = v;
         }
         return { player: p, rating: best };
@@ -4699,6 +8974,7 @@ class Team {
   // Minor knocks pass (player is "carrying it" — still available).
   static _isUnavailable(p) {
     if (!p) return false;
+    if (p.absence && (p.absence.matchesRemaining || 0) > 0) return true;
     if (p.suspension && (p.suspension.matchesRemaining || 0) > 0) return true;
     if (
       p.injury &&
@@ -4709,20 +8985,88 @@ class Team {
     return false;
   }
 
+  static _positionSortRank(position) {
+    const p = position || "";
+    const order = {
+      GK: 0,
+      LB: 1,
+      RB: 2,
+      SW: 3,
+      CB: 4,
+      LWB: 5,
+      RWB: 6,
+      CDM: 7,
+      DM: 7,
+      CM: 8,
+      LM: 9,
+      RM: 10,
+      CAM: 11,
+      AM: 11,
+      LW: 12,
+      RW: 13,
+      CF: 14,
+      ST: 15,
+    };
+    return order[p] ?? 99;
+  }
+
+  static sortBenchByPosition(players) {
+    if (!Array.isArray(players)) return [];
+    return players.sort((a, b) => {
+      const ar = Team._positionSortRank(a.naturalPosition || a.position);
+      const br = Team._positionSortRank(b.naturalPosition || b.position);
+      if (ar !== br) return ar - br;
+      return (b.overall || 0) - (a.overall || 0);
+    });
+  }
+
+  static attackingSlotOrder(slots) {
+    const grouped = new Map();
+    (slots || []).forEach((role, i) => {
+      const key = `${Team._positionSortRank(role)}:${role || ""}`;
+      if (!grouped.has(key)) grouped.set(key, []);
+      grouped.get(key).push(i);
+    });
+    const shuffle = (arr) => {
+      const out = arr.slice();
+      for (let i = out.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [out[i], out[j]] = [out[j], out[i]];
+      }
+      return out;
+    };
+    return [...grouped.entries()]
+      .sort((a, b) => {
+        const ar = Number(a[0].split(":")[0]);
+        const br = Number(b[0].split(":")[0]);
+        return br - ar;
+      })
+      .flatMap(([, indices]) => shuffle(indices));
+  }
+
+  _fullSquadPool() {
+    const byId = new Map();
+    const add = (p) => {
+      if (!p || p.id == null || byId.has(p.id)) return;
+      byId.set(p.id, p);
+    };
+    (this.players || []).forEach(add);
+    (this.startingXI || []).forEach(add);
+    (this.onField || []).forEach(add);
+    (this.bench || []).forEach(add);
+    const pool = [...byId.values()];
+    if (pool.length > (this.players || []).length) {
+      this.players = pool;
+    }
+    return pool;
+  }
+
   setupSquad(formation, opts = {}) {
     // Walk the formation's SLOT_POSITIONS in order and, for each
-    // slot, pick the unused player that maximises
-    //     baseScore(p) × Team._rolePenalty(p, slot)
-    //
-    // `_rolePenalty` is the priority the user wants:
-    //   1.00  player's naturalPosition matches the slot
-    //   0.88  slot is in the player's secondaryPositions
-    //   0.72  same position family (CB↔CDM, LB↔LWB, CM↔CAM, …)
-    //   0.50  cross-family fallback
-    //
-    // So a natural CB at OVR 80 (80 × 1.00 = 80) wins the CB slot
-    // over a "better" LB at OVR 85 played as CB (85 × 0.88 = 74.8),
-    // and the LB falls through to a wide slot where they belong.
+    // slot, pick the unused player that maximises Role OVR for
+    // that slot. Role OVR is Team.formationRoleOverall(player, slot):
+    // a per-attribute role-fit score using the same model Formation
+    // View and the match engine use.
     //
     // `excludeUnavailable: true` skips suspended / moderately-or-
     // worse injured players during the slot-greedy pick, so they
@@ -4745,23 +9089,25 @@ class Team {
     // ranks above a "normal" 90 (the manager prioritises form),
     // but two equally-moraled players sort by quality.
     const metric = opts.metric || "overall";
-    const baseScore = (p) => {
+    const pickScore = (p, slot) => {
+      const roleOvr = Team.formationRoleOverall(p, slot);
       if (metric === "morale")
-        return Team.moraleScore(p.morale) + (p.overall || 0) * 0.05;
-      return p.overall || 0;
+        return Team.moraleScore(p.morale) + roleOvr * 0.05;
+      return roleOvr;
     };
 
     const skipUnavailable = !!opts.excludeUnavailable;
+    const squadPool = this._fullSquadPool();
     const used = new Set();
     const lineup = [];
 
     for (const slot of slots) {
       let best = null;
       let bestScore = -Infinity;
-      for (const p of this.players) {
+      for (const p of squadPool) {
         if (used.has(p.id)) continue;
         if (skipUnavailable && Team._isUnavailable(p)) continue;
-        const score = baseScore(p) * Team._rolePenalty(p, slot);
+        const score = pickScore(p, slot);
         if (score > bestScore) {
           bestScore = score;
           best = p;
@@ -4777,14 +9123,14 @@ class Team {
     // greedy pass didn't already include them, swap them in for
     // the lowest-scoring forward (or last picked, as fallback).
     if (this.teamName === "You") {
-      const special = this.players.find((p) => p.name === "Nguyễn Thế Chí Vỹ");
+      const special = squadPool.find((p) => p.name === "Nguyễn Thế Chí Vỹ");
       if (special && !used.has(special.id)) {
         const fwdSet = new Set(["ST", "CF", "CAM", "LW", "RW"]);
         let weakestIdx = -1,
           weakestScore = Infinity;
         slots.forEach((slot, i) => {
           if (fwdSet.has(slot) && lineup[i]) {
-            const s = baseScore(lineup[i]);
+            const s = pickScore(lineup[i], slot);
             if (s < weakestScore) {
               weakestScore = s;
               weakestIdx = i;
@@ -4802,33 +9148,43 @@ class Team {
 
     // Fill any shortfall (squad short of 11) with best remaining.
     if (lineup.length < needed) {
-      const rest = this.players
-        .filter((p) => !used.has(p.id))
-        .sort((a, b) => baseScore(b) - baseScore(a));
-      for (const p of rest) {
-        if (lineup.length >= needed) break;
-        lineup.push(p);
-        used.add(p.id);
+      while (lineup.length < needed) {
+        const slot = slots[lineup.length];
+        let best = null;
+        let bestScore = -Infinity;
+        for (const p of squadPool) {
+          if (used.has(p.id)) continue;
+          const score = pickScore(p, slot);
+          if (score > bestScore) {
+            bestScore = score;
+            best = p;
+          }
+        }
+        if (!best) break;
+        lineup.push(best);
+        used.add(best.id);
       }
     }
 
     this.startingXI = lineup.slice(0, needed);
-    this.bench = this.players.filter((p) => !used.has(p.id));
+    this.bench = squadPool.filter((p) => !used.has(p.id));
 
-    // When auto-picking with excludeUnavailable, sink suspended /
-    // injured players to the end of the bench. The Squad/Tactic
-    // UI splits the bench at index MAX_BENCH (9): first 9 are the
-    // matchday Bench, the rest are Reserve. Putting unavailables
-    // at the tail effectively moves them into Reserve. Within
-    // each availability group we sort by baseScore so the bench
-    // still leads with the best available substitutes.
+    // Keep the bench in Formation View order: GK down to forwards,
+    // then higher OVR first within the same position. When auto-
+    // picking with excludeUnavailable, sink unavailable players to
+    // the end so the first 9 matchday bench places stay usable.
     if (skipUnavailable && this.bench.length > 1) {
       this.bench.sort((a, b) => {
         const au = Team._isUnavailable(a) ? 1 : 0;
         const bu = Team._isUnavailable(b) ? 1 : 0;
-        if (au !== bu) return au - bu; // available first
-        return baseScore(b) - baseScore(a); // then best score
+        if (au !== bu) return au - bu;
+        const ar = Team._positionSortRank(a.naturalPosition || a.position);
+        const br = Team._positionSortRank(b.naturalPosition || b.position);
+        if (ar !== br) return ar - br;
+        return (b.overall || 0) - (a.overall || 0);
       });
+    } else if (this.bench.length > 1) {
+      Team.sortBenchByPosition(this.bench);
     }
 
     this.onField = this.startingXI.map((p) => ({ ...p, isOnField: true }));
@@ -4836,25 +9192,18 @@ class Team {
     // Force each onField slot to play its formation-expected role.
     // Natural positions are preserved so the efficiency penalty
     // (and out-of-position UI warning) still kicks in for mismatches.
-    this.assignSlotPositions(formation);
+    this.assignSlotPositions(formation, slots);
     // Bench players go back to their natural position label.
     this.bench.forEach((p) => {
       p.position = p.naturalPosition || p.position;
     });
   }
 
-  // Strict natural-position picker. Two-pass:
-  //   Pass 1: per slot, the highest-overall player whose
-  //           naturalPosition exactly matches the slot
-  //           (Team._rolePenalty === 1.0).
-  //   Pass 2: any slot still empty gets filled by best
-  //           overall × _rolePenalty fallback (same penalty
-  //           ladder as setupSquad: secondary 0.88, family
-  //           0.72, cross 0.5).
-  // The result is "best natural fit per slot" with no regard
-  // for total team strength — e.g. a top-rated CM is NOT
-  // pulled into a CB slot to lift the side's overall rating
-  // when there is a weaker natural CB available.
+  // Strict position-order picker. Walks slots from highest attacking
+  // role down to GK. For each slot, try every player whose primary OR
+  // secondary positions include that role, score them using that role's
+  // attribute formula, and pick the best. Only if nobody can play the
+  // role does it fall back out-of-position before moving to the next slot.
   setupSquadByPositionPurity(formation, opts = {}) {
     // `opts.slots` overrides per-slot role — see setupSquad above.
     const slots =
@@ -4862,69 +9211,82 @@ class Team {
       Team.SLOT_POSITIONS[formation] ||
       Team.SLOT_POSITIONS["442"];
     const needed = slots.length;
+    const slotOrder = Array.isArray(opts.slotOrder)
+      ? opts.slotOrder.filter((i) => i >= 0 && i < needed)
+      : slots.map((_, i) => i);
     const skipUnavailable = !!opts.excludeUnavailable;
+    const squadPool = this._fullSquadPool();
     const used = new Set();
     const lineup = new Array(needed).fill(null);
 
-    // Pass 1 — exact natural fits per slot
-    for (let i = 0; i < slots.length; i++) {
-      const slot = slots[i];
-      let best = null,
-        bestOvr = -Infinity;
-      for (const p of this.players) {
+    // Best unused, available player matching `matches`, scored by the
+    // slot's role-fit overall.
+    const pickBest = (slot, matches) => {
+      let best = null;
+      let bestScore = -Infinity;
+      for (const p of squadPool) {
         if (used.has(p.id)) continue;
         if (skipUnavailable && Team._isUnavailable(p)) continue;
-        if (Team._rolePenalty(p, slot) !== 1.0) continue;
-        const ovr = p.overall || 0;
-        if (ovr > bestOvr) {
-          bestOvr = ovr;
-          best = p;
-        }
-      }
-      if (best) {
-        used.add(best.id);
-        lineup[i] = best;
-      }
-    }
-
-    // Pass 2 — fall back to best fit-weighted score for any
-    // slots without a natural option in the squad.
-    for (let i = 0; i < needed; i++) {
-      if (lineup[i]) continue;
-      const slot = slots[i];
-      let best = null,
-        bestScore = -Infinity;
-      for (const p of this.players) {
-        if (used.has(p.id)) continue;
-        if (skipUnavailable && Team._isUnavailable(p)) continue;
-        const score = (p.overall || 0) * Team._rolePenalty(p, slot);
+        if (!matches(p)) continue;
+        const score = Team.formationRoleOverall(p, slot);
         if (score > bestScore) {
           bestScore = score;
           best = p;
         }
       }
+      return best;
+    };
+
+    // Strict natural-first tiers per slot: a natural-position player
+    // wins the slot outright; only with no natural left does a
+    // secondary-position player take it; only with neither does it
+    // fall back to the best out-of-position fit. Resolved per slot in
+    // slotOrder so an earlier slot never strands a later slot's
+    // natural fit before that slot is reached.
+    for (const i of slotOrder) {
+      const slot = slots[i];
+      const best =
+        pickBest(slot, (p) => (p.naturalPosition || p.position) === slot) ||
+        pickBest(slot, (p) => (p.secondaryPositions || []).includes(slot)) ||
+        pickBest(slot, () => true);
       if (best) {
         used.add(best.id);
         lineup[i] = best;
       }
     }
 
-    this.startingXI = lineup.filter(Boolean).slice(0, needed);
-    this.bench = this.players.filter((p) => !used.has(p.id));
+    // Compact the slot-indexed lineup and its slot labels together so
+    // each picked player stays paired with the slot they were chosen
+    // for. A squad short of 11 available players leaves holes; pairing
+    // the survivors with their slots keeps assignSlotPositions correct
+    // (it bails out when onField.length !== slots.length).
+    const finalSlots = [];
+    const finalXI = [];
+    for (let i = 0; i < needed; i++) {
+      if (lineup[i]) {
+        finalXI.push(lineup[i]);
+        finalSlots.push(slots[i]);
+      }
+    }
+    this.startingXI = finalXI;
+    this.bench = squadPool.filter((p) => !used.has(p.id));
 
-    // Bench sorted by overall desc; suspended/injured sink to
+    // Bench sorted by position, then OVR desc; suspended/injured sink to
     // the tail so they end up in Reserve (UI splits at index 9).
     if (this.bench.length > 1) {
       this.bench.sort((a, b) => {
         const au = Team._isUnavailable(a) ? 1 : 0;
         const bu = Team._isUnavailable(b) ? 1 : 0;
         if (au !== bu) return au - bu;
+        const ar = Team._positionSortRank(a.naturalPosition || a.position);
+        const br = Team._positionSortRank(b.naturalPosition || b.position);
+        if (ar !== br) return ar - br;
         return (b.overall || 0) - (a.overall || 0);
       });
     }
 
     this.onField = this.startingXI.map((p) => ({ ...p, isOnField: true }));
-    this.assignSlotPositions(formation);
+    this.assignSlotPositions(formation, finalSlots);
     this.bench.forEach((p) => {
       p.position = p.naturalPosition || p.position;
     });
@@ -4935,63 +9297,70 @@ class Team {
   // the user's XI choice survives a reset / reload. Any missing or
   // dead IDs fall through to setupSquad's greedy tail-fill so the
   // pitch never ends up under 11 players.
-  setupSquadWithLineup(formation, lineupIds) {
-    if (!Array.isArray(lineupIds) || !lineupIds.length) {
-      return this.setupSquad(formation);
-    }
+  setupSquadWithLineup(formation, lineupIds, opts = {}) {
+    if (!Array.isArray(lineupIds)) return this.setupSquad(formation);
     const slots = Team.SLOT_POSITIONS[formation] || Team.SLOT_POSITIONS["442"];
     const needed = slots.length;
 
     const used = new Set();
-    const lineup = [];
-    for (const id of lineupIds) {
-      if (lineup.length >= needed) break;
-      const p = this.players.find((pl) => pl.id === id);
+    const lineup = new Array(needed).fill(null);
+    for (let i = 0; i < needed; i++) {
+      const id = lineupIds[i];
+      if (id == null) continue;
+      const p = this.players.find((pl) => String(pl.id) === String(id));
       if (p && !used.has(p.id)) {
         used.add(p.id);
-        lineup.push(p);
+        lineup[i] = p;
       }
     }
 
-    // Greedy fill for any slots left short (stale IDs, traded
-    // players, etc.) — picks by overall × role-fit for the
-    // remaining slot label.
-    if (lineup.length < needed) {
-      const filled = lineup.length;
-      for (let i = filled; i < needed; i++) {
-        const slot = slots[i];
-        let best = null,
-          bestScore = -Infinity;
-        for (const p of this.players) {
-          if (used.has(p.id)) continue;
-          const score = (p.overall || 0) * Team._rolePenalty(p, slot);
-          if (score > bestScore) {
-            bestScore = score;
-            best = p;
-          }
-        }
-        if (best) {
-          used.add(best.id);
-          lineup.push(best);
-        }
-      }
-    }
-
-    this.startingXI = lineup.slice(0, needed);
+    this.startingXI = lineup.filter(Boolean);
     this.bench = this.players.filter((p) => !used.has(p.id));
-    this.onField = this.startingXI.map((p) => ({ ...p, isOnField: true }));
+    if (Array.isArray(opts.benchIds) && opts.benchIds.length) {
+      const byId = new Map(this.bench.map((p) => [String(p.id), p]));
+      const ordered = [];
+      opts.benchIds.forEach((id) => {
+        const p = byId.get(String(id));
+        if (p) {
+          ordered.push(p);
+          byId.delete(String(id));
+        }
+      });
+      byId.forEach((p) => ordered.push(p));
+      this.bench = ordered;
+    } else {
+      Team.sortBenchByPosition(this.bench);
+    }
+    this.onField = lineup.map((p) => (p ? { ...p, isOnField: true } : null));
+    const slotCustomPos = Array.isArray(opts.lineupCustomPos)
+      ? opts.lineupCustomPos
+      : [];
+    this.onField.forEach((p, i) => {
+      if (!p) return;
+      const pos = slotCustomPos[i];
+      if (pos && typeof pos.x === "number" && typeof pos.y === "number") {
+        p.customPos = { x: pos.x, y: pos.y };
+      } else if (p.customPos) {
+        delete p.customPos;
+      }
+    });
     this.assignSlotPositions(formation);
     this.bench.forEach((p) => {
       p.position = p.naturalPosition || p.position;
+      if (p.customPos) delete p.customPos;
+    });
+    this.players.forEach((p) => {
+      if (p.customPos) delete p.customPos;
     });
   }
 
   // Set each onField player's `position` to match the formation slot they occupy.
   // No-op if the squad doesn't have exactly 11 players (e.g. after a red card).
-  assignSlotPositions(formation) {
-    const slots = Team.SLOT_POSITIONS[formation];
+  assignSlotPositions(formation, slotOverride = null) {
+    const slots = slotOverride || Team.SLOT_POSITIONS[formation];
     if (!slots || this.onField.length !== slots.length) return;
     this.onField.forEach((p, idx) => {
+      if (!p) return;
       p.position = slots[idx];
     });
   }
@@ -5162,6 +9531,9 @@ class FootballSimulator {
     this.timeRemaining = 60;
     this.isRunning = false;
     this.isPaused = false;
+    // Match engine: matches run on the legacy V1 drift engine. Set this
+    // to true to restore the V5 spatial walker as the match engine.
+    this._useV5Walker = false;
     // Set by set-piece events (corner / free kick / penalty /
     // throw-in / goal kick) to push the NEXT event tick out
     // by N extra ms — players need time to walk into their
@@ -5198,14 +9570,19 @@ class FootballSimulator {
     this.substitutions = [];
     this.cardData = { player: [], cpu: [] };
     this.teamInstruction = "neutral"; // kept for legacy compat
+    // CM 01/02 team-wide settings — only these three were genuinely
+    // team-level in CM 01/02. Mentality / Passing / Tackling / Closing
+    // Down / Marking are per-player (see Team.defaultInstructions).
     this.tactics = {
-      mentality: "normal",
-      closingDown: "standard",
-      tackling: "normal",
-      passing: "mixed",
-      marking: "zonal",
-      timeWasting: "mixed",
       counterAttack: "no",
+      offsideTrap: "no",
+      menBehindBall: "no",
+      // CM 01/02 Team Instructions player designations (player id | null).
+      freeKickTakerL: null,
+      freeKickTakerR: null,
+      cornerTakerL: null,
+      cornerTakerR: null,
+      playmaker: null,
       autoSubs: { onInjury: "on", onStamina: "off", onPerformance: "off" },
     };
     // Restore previously-saved tactics + formation if a career is in progress
@@ -5232,12 +9609,12 @@ class FootballSimulator {
     // overrides this default.
     this.matchSpeed = "normal"; // 'slow' | 'normal' | 'fast'
     this._cpuLastFormationChangeMinute = 0; // CPU AI cooldown tracker
+    this._cpuLastTacticChangeMinute = 0; // CPU tactic-AI cooldown tracker
+    this.cpuTactics = null; // CPU's own tactic profile (set at match start)
 
-    // Carrier-pursuit system — lazily created in _onBallReceived
-    // once matchFlow is mounted (Live engine only). Holds the
-    // per-reception decision cache.
-    this.pursuit = null;
-    this._pursuitLog = []; // ring buffer of recent decisions, for debug
+    // V5 walker — instantiated in startMatch. Owns the event loop,
+    // decision pipeline, perception, geometry, kickoff, and execution.
+    this.walker = null;
 
     // NonLive shortcut: skip every UI/DOM/audio dependency. Audio,
     // dramatic overlay, pitch renderer, animation engine, saved
@@ -5307,24 +9684,27 @@ class FootballSimulator {
     // Falls back to greedy setupSquad if no lineup was stored (legacy
     // saves) or if all the stored IDs went stale.
     const restoredLineup = this.playerTeam._restoredLineup;
-    if (restoredLineup && restoredLineup.length) {
+    if (restoredLineup) {
       this.playerTeam.setupSquadWithLineup(
         this.playerFormation,
         restoredLineup,
+        {
+          lineupCustomPos: this.playerTeam._restoredLineupCustomPos,
+          benchIds: this.playerTeam._restoredBench,
+        },
       );
     } else {
-      this.playerTeam.setupSquad(this.playerFormation);
+      this.playerTeam.clearLineupToBench();
     }
     // One-shot field cleanup so the team object doesn't carry
     // restore-only state around forever.
     delete this.playerTeam._restoredLineup;
-    // Persist now — AFTER setupSquad has populated onField — so
+    delete this.playerTeam._restoredLineupCustomPos;
+    delete this.playerTeam._restoredBench;
+    // Persist now — AFTER the saved/empty lineup has been resolved — so
     // any migration-time mutations (back-filled moraleScore,
     // nameFormat, injected middle names, …) AND the resolved
-    // lineup are flushed. Doing the save before setupSquad would
-    // write `lineup: []` because onField was still empty, which
-    // is exactly the bug that left the Tactic view re-shuffled
-    // on every refresh.
+    // lineup are flushed.
     if (savedTeam) {
       try {
         GameStorage.savePlayerTeam(this.playerTeam.serialize());
@@ -5382,6 +9762,36 @@ class FootballSimulator {
           if (!this.audio.muted) this.audio.click();
         });
       }
+
+      // ── Live match controls (Pause / Sound / Speed) — mounted under
+      //    the pitch in the match view, next to Manage Team. ──────────
+      const matchPauseBtn = document.getElementById("matchPauseBtn");
+      if (matchPauseBtn)
+        matchPauseBtn.addEventListener("click", () => {
+          if (!this.isRunning) return;
+          this.togglePause();
+        });
+
+      const matchMuteBtn = document.getElementById("matchMuteBtn");
+      if (matchMuteBtn)
+        matchMuteBtn.addEventListener("click", () => {
+          if (!this.audio) return;
+          this.audio.setMuted(!this.audio.muted);
+          if (typeof GameStorage !== "undefined") {
+            GameStorage.saveSettings({ muted: this.audio.muted });
+          }
+          if (!this.audio.muted) this.audio.click();
+          this._syncMatchControls();
+        });
+
+      document
+        .querySelectorAll("#matchSpeedControls .speed-btn")
+        .forEach((b) => {
+          b.addEventListener("click", () => {
+            this.setMatchSpeed(b.dataset.speed);
+            this._syncMatchControls();
+          });
+        });
 
       // Triple-click on the match clock toggles debug mode (zone-rating overlay).
       const timerEl = document.getElementById("timer");
@@ -5751,6 +10161,28 @@ class FootballSimulator {
                        </div>`
       : "";
 
+    const motm =
+      m.manOfTheMatch ||
+      this._deriveManOfTheMatch?.(m.playerLineup, m.cpuLineup) ||
+      null;
+    const motmHtml = motm
+      ? `<div class="tm-section-head">Man of the Match</div>
+                       <div class="tm-motm-card">
+                           <div>
+                               <div class="tm-motm-name">${motm.flag ? motm.flag + " " : ""}${motm.name}</div>
+                               <div class="tm-motm-meta">${[
+                                 motm.clubName,
+                                 motm.position,
+                                 motm.goals ? `${motm.goals}G` : "",
+                                 motm.assists ? `${motm.assists}A` : "",
+                               ]
+                                 .filter(Boolean)
+                                 .join(" · ")}</div>
+                           </div>
+                           <div class="tm-motm-rating">${motm.rating ? motm.rating.toFixed(1) : "–"}</div>
+                       </div>`
+      : "";
+
     // Per-player line-ups (top players by rating)
     const lineupHtml = (label, snap) => {
       if (!snap || !snap.lineup?.length) return "";
@@ -5824,6 +10256,7 @@ class FootballSimulator {
                             <div class="tm-match-sub">${m.playerFormation || ""} vs ${m.cpuFormation || ""} · ${dateStr}</div>
                             ${goalsHtml}
                             ${teamStatsHtml}
+                            ${motmHtml}
                             ${cardsHtml}
                             ${lineupHtml(m.playerTeam || "You", m.playerLineup)}
                             ${lineupHtml(m.cpuTeam || "CPU", m.cpuLineup)}
@@ -5965,7 +10398,8 @@ class FootballSimulator {
     }
 
     // Make sure GLOBAL_NATIONS is available (will be filled by world data load)
-    const allNations = GLOBAL_NATIONS || (typeof SEA_NATIONS !== "undefined" ? SEA_NATIONS : []);
+    const allNations =
+      GLOBAL_NATIONS || (typeof SEA_NATIONS !== "undefined" ? SEA_NATIONS : []);
 
     const renderDropdown = (filter = "") => {
       const filterLower = filter.toLowerCase();
@@ -6211,7 +10645,7 @@ class FootballSimulator {
                         (c, i) => `
                         <div class="league-row ${c.isUserClub ? "user-club" : ""}">
                             <span class="lp-num">${i + 1}</span>
-                            <span class="lp-crest" style="background:${c.jerseyColor};"></span>
+                            <span class="lp-crest">${this._clubCrestHTML(c, 22)}</span>
                             <span class="lp-name">${c.clubName}</span>
                             <span class="lp-num">${c.played}</span>
                             <span class="lp-num">${c.wins}</span>
@@ -6290,6 +10724,11 @@ class FootballSimulator {
         id: "free-agent",
         label: "Building free-agent market",
         fn: () => this._initFreeAgents(ctx),
+      },
+      {
+        id: "staff",
+        label: "Hiring coaches, scouts & staff",
+        fn: () => this._initStaff(ctx),
       },
       {
         id: "fixtures",
@@ -6426,6 +10865,19 @@ class FootballSimulator {
       city: ctx.city.name,
       clubName: ctx.userClub?.clubName || `${ctx.city.name} FC`,
       createdAt: new Date().toISOString(),
+      history: {
+        version: 1,
+        seasons: [],
+        trophies: [],
+        awardLog: [],
+        awards: {},
+        summary: {
+          seasonsManaged: 0,
+          leagueTitles: 0,
+          topThreeFinishes: 0,
+          bestFinish: null,
+        },
+      },
     });
     this._setInitStepNote("save-mgr", ctx.name);
   }
@@ -6452,7 +10904,10 @@ class FootballSimulator {
       this._worldData = { rankings, cities, clubs };
 
       // Hydrate GLOBAL_NATIONS from FIFA rankings data
-      if (rankings && Array.isArray(rankings.countries || rankings.nations || rankings)) {
+      if (
+        rankings &&
+        Array.isArray(rankings.countries || rankings.nations || rankings)
+      ) {
         const nationsData = rankings.countries || rankings.nations || rankings;
         hydrateGlobalNations(nationsData);
       }
@@ -6586,7 +11041,11 @@ class FootballSimulator {
   _initSeedMinorNations(ctx) {
     const d = this._worldData || {};
     const fifa = d.rankings?.countries || [];
-    if (!fifa.length || typeof Team === "undefined" || !Team.createWorldClubRoster) {
+    if (
+      !fifa.length ||
+      typeof Team === "undefined" ||
+      !Team.createWorldClubRoster
+    ) {
       this._setInitStepNote("minor-nations", "skipped — no data");
       return;
     }
@@ -6595,14 +11054,15 @@ class FootballSimulator {
     // domestic league OR the world-clubs we just generated. We skip
     // those — clubs.json is the authority for established footballing
     // nations.
-    const existingWorld = typeof GameStorage !== "undefined"
-      ? GameStorage.loadWorldClubs() || []
-      : [];
+    const existingWorld =
+      typeof GameStorage !== "undefined"
+        ? GameStorage.loadWorldClubs() || []
+        : [];
     const covered = new Set();
     (ctx.league || []).forEach((c) => c.code && covered.add(c.country));
     existingWorld.forEach((c) => c.country && covered.add(c.country));
 
-    let idBase = 250000;   // disjoint from league / world / free-agent IDs
+    let idBase = 250000; // disjoint from league / world / free-agent IDs
     let clubsAdded = 0;
     let playersAdded = 0;
     const synthClubs = [];
@@ -6667,12 +11127,16 @@ class FootballSimulator {
     }
     this._setInitStepNote(
       "minor-nations",
-      `${clubsAdded} clubs · ${playersAdded} players across ${synthClubs.length / 2 | 0}+ minor nations`,
+      `${clubsAdded} clubs · ${playersAdded} players across ${(synthClubs.length / 2) | 0}+ minor nations`,
     );
   }
 
   _initStockYouth(ctx) {
-    if (typeof Team === "undefined" || !Team.generateYouthSquad || !ctx.league) {
+    if (
+      typeof Team === "undefined" ||
+      !Team.generateYouthSquad ||
+      !ctx.league
+    ) {
       this._setInitStepNote("youth", "skipped — no youth generator");
       return;
     }
@@ -6728,6 +11192,27 @@ class FootballSimulator {
     this._setInitStepNote("free-agent", `${pool?.length || 0} players`);
   }
 
+  // Seed the backroom staff at career start — a modest starting team
+  // (one of each role) plus a hire market of coaches, scouts, an
+  // assistant and physios for the user to upgrade into.
+  _initStaff() {
+    if (typeof Staff === "undefined" || typeof GameStorage === "undefined") {
+      this._setInitStepNote("staff", "skipped — no staff generator");
+      return;
+    }
+    const blob = {
+      roster: Staff.starterStaff(),
+      market: Staff.generateMarket(22),
+      reports: [],
+    };
+    GameStorage.saveStaff(blob);
+    this._staffBlob = blob;
+    this._setInitStepNote(
+      "staff",
+      `${blob.roster.length} hired (incl. coaches) · ${blob.market.length} on the market`,
+    );
+  }
+
   _initFixtures(ctx) {
     if (typeof LeagueGenerator === "undefined" || !ctx.league) return;
     const kickoff = LeagueGenerator.nextKickoffDate(ctx.nation, new Date());
@@ -6742,6 +11227,12 @@ class FootballSimulator {
         cur.setDate(cur.getDate() - 56);
         GameStorage.saveCurrentDate(cur.toISOString().slice(0, 10));
       }
+      GameStorage.saveSeasonState?.({
+        seasonNo: 1,
+        phase: "playing",
+        completedSeasonKey: null,
+        reviewSeen: false,
+      });
     }
     this._setInitStepNote("fixtures", `${fixtures?.length || 0} matches`);
   }
@@ -6812,9 +11303,9 @@ class FootballSimulator {
       );
     }
     this.playerTeam.regenerateRoster();
-    // regenerateRoster clears startingXI / bench / onField — re-pick
-    // the XI so Clubhouse squad view groups players correctly.
-    this.playerTeam.setupSquad(this.playerFormation);
+    // First Tactic View starts blank; the full squad is available
+    // from the bench/reserve list for manual selection or Auto-XI.
+    this.playerTeam.clearLineupToBench();
     this._setInitStepNote(
       "squad",
       `${(this.playerTeam.players || []).length} players`,
@@ -6885,6 +11376,7 @@ class FootballSimulator {
       day: "2-digit",
       month: "short",
       year: "numeric",
+      timeZone: "UTC",
     };
     return d.toLocaleDateString("en-GB", opts);
   }
@@ -6907,6 +11399,7 @@ class FootballSimulator {
     // Clear any leftover visiting state so re-entry lands on the
     // user's own clubhouse (full menu + own data).
     this._visitingClub = null;
+    this._processScheduledTransfers?.();
 
     // Header — club crest + name + sub-line
     this._refreshClubhouseHeader();
@@ -6914,7 +11407,7 @@ class FootballSimulator {
     this._wireDebugToggleTap("chBannerSub");
 
     // Stadium illustration (built once per render to reflect kit colour)
-    this._renderStadiumSVG(this.playerTeam?.jerseyColor || "#FFD700");
+    this._renderStadiumSVG(this.playerTeam?.jerseyColor || "#FFD700", this.playerTeam);
     // Three info cards below the illustration: Kits / City / Stadium.
     this._renderStadiumExtras();
     this._refreshClubhouseMenuVisibility();
@@ -6931,6 +11424,7 @@ class FootballSimulator {
         this._handleClubhouseAction(fresh.dataset.clubhouseAction);
       });
     });
+    this._wireClubhouseMenuGroups();
 
     // Wire the mobile app footer (menu toggle + back/fwd nav).
     this._wireClubhouseMobileFooter();
@@ -6957,6 +11451,7 @@ class FootballSimulator {
           // whichever club we're currently viewing.
           this._renderStadiumSVG(
             this._currentClubhouseClub()?.jerseyColor || "#FFD700",
+            this._currentClubhouseClub(),
           );
           this._renderStadiumExtras();
         });
@@ -6979,6 +11474,12 @@ class FootballSimulator {
           this._renderClubhouseTraining();
         });
         break;
+      case "staff":
+        this._navigateTo("🧰 Staff", () => {
+          this._setClubhouseView("staff");
+          this._renderClubhouseStaff();
+        });
+        break;
       case "tactics":
         this._navigateTo("📋 Tactics & XI", () =>
           this._openTacticsView("tactics"),
@@ -6986,6 +11487,9 @@ class FootballSimulator {
         break;
       case "play":
         this._dispatchNextEvent();
+        break;
+      case "bulletin":
+        this._openBulletinView();
         break;
       case "history":
         this._showHistoryModal();
@@ -7080,6 +11584,59 @@ class FootballSimulator {
           visiting && !allowedWhenVisiting.has(action) ? "none" : "";
       }
     });
+    document.querySelectorAll(".ch-menu-group").forEach((group) => {
+      const visibleItems = [...group.querySelectorAll(".ch-menu-item")].filter(
+        (btn) => btn.style.display !== "none",
+      );
+      group.style.display = visibleItems.length ? "" : "none";
+    });
+  }
+
+  _clubhouseMenuGroupDefaults() {
+    return { club: true, matchday: true, world: false };
+  }
+
+  _loadClubhouseMenuGroups() {
+    try {
+      const raw = window.localStorage?.getItem("fsim:1:clubhouseMenuGroups");
+      return { ...this._clubhouseMenuGroupDefaults(), ...(raw ? JSON.parse(raw) : {}) };
+    } catch (e) {
+      return this._clubhouseMenuGroupDefaults();
+    }
+  }
+
+  _saveClubhouseMenuGroups(state) {
+    try {
+      window.localStorage?.setItem(
+        "fsim:1:clubhouseMenuGroups",
+        JSON.stringify(state || this._clubhouseMenuGroupDefaults()),
+      );
+    } catch (e) {}
+  }
+
+  _applyClubhouseMenuGroups(state = this._loadClubhouseMenuGroups()) {
+    document.querySelectorAll(".ch-menu-group").forEach((group) => {
+      const key = group.dataset.menuGroup;
+      group.classList.toggle("open", !!state[key]);
+      const head = group.querySelector(".ch-menu-group-head");
+      head?.setAttribute("aria-expanded", String(!!state[key]));
+    });
+  }
+
+  _wireClubhouseMenuGroups() {
+    let state = this._loadClubhouseMenuGroups();
+    document.querySelectorAll(".ch-menu-group-head").forEach((btn) => {
+      const fresh = btn.cloneNode(true);
+      btn.parentNode.replaceChild(fresh, btn);
+      fresh.addEventListener("click", () => {
+        const key = fresh.dataset.menuGroupToggle;
+        state = this._loadClubhouseMenuGroups();
+        state[key] = !state[key];
+        this._saveClubhouseMenuGroups(state);
+        this._applyClubhouseMenuGroups(state);
+      });
+    });
+    this._applyClubhouseMenuGroups(state);
   }
 
   // Navigate to another club's clubhouse. Refuses while a match is
@@ -7098,7 +11655,7 @@ class FootballSimulator {
       this._setClubhouseView("stadium");
       this._refreshClubhouseHeader();
       this._refreshClubhouseMenuVisibility();
-      this._renderStadiumSVG(club.jerseyColor || "#FFD700");
+      this._renderStadiumSVG(club.jerseyColor || "#FFD700", club);
       this._renderStadiumExtras();
     });
   }
@@ -7109,7 +11666,7 @@ class FootballSimulator {
       this._setClubhouseView("stadium");
       this._refreshClubhouseHeader();
       this._refreshClubhouseMenuVisibility();
-      this._renderStadiumSVG(this.playerTeam?.jerseyColor || "#FFD700");
+      this._renderStadiumSVG(this.playerTeam?.jerseyColor || "#FFD700", this.playerTeam);
       this._renderStadiumExtras();
     });
   }
@@ -7130,6 +11687,18 @@ class FootballSimulator {
         if (!club) return;
         if (club.isUserClub) {
           if (this._visitingClub) this._returnFromVisitingClubhouse();
+          else {
+            this._navigateTo("🏟️ Stadium", () => {
+              this._setClubhouseView("stadium");
+              this._refreshClubhouseHeader();
+              this._refreshClubhouseMenuVisibility();
+              this._renderStadiumSVG(
+                this.playerTeam?.jerseyColor || "#FFD700",
+                this.playerTeam,
+              );
+              this._renderStadiumExtras();
+            });
+          }
         } else {
           this._enterVisitingClubhouse(club);
         }
@@ -7148,9 +11717,8 @@ class FootballSimulator {
   //   kind = 'free'   — unemployed (no club)
   _resolvePlayerClub(player) {
     if (!player) return null;
-    const idStr = String(player.id);
     const has = (arr) =>
-      Array.isArray(arr) && arr.some((p) => String(p?.id) === idStr);
+      Array.isArray(arr) && arr.some((p) => this._samePlayerRecord(p, player));
     if (this.playerTeam && has(this.playerTeam.players)) {
       return { name: this.playerTeam.clubName, kind: "user" };
     }
@@ -7181,6 +11749,35 @@ class FootballSimulator {
     const world = GameStorage.loadWorldClubs() || [];
     c = world.find((x) => (x.clubName || x.name) === name);
     return c || null;
+  }
+
+  _clubCrestHTML(clubOrName, size = 22) {
+    const club =
+      typeof clubOrName === "string"
+        ? this._lookupClubByName(clubOrName)
+        : clubOrName;
+    if (!club) return `<span class="club-mini-crest club-mini-crest-fallback"></span>`;
+    if (club.crestSeed && typeof CrestGenerator !== "undefined") {
+      return CrestGenerator.generateSVG(
+        club.crestSeed,
+        club.jerseyColor || club.homeColor || "#888888",
+        size,
+      );
+    }
+    return `<span class="club-mini-crest club-mini-crest-fallback" style="background:${club.jerseyColor || "#888888"};"></span>`;
+  }
+
+  _clubLabelHTML(clubOrName, opts = {}) {
+    const club =
+      typeof clubOrName === "string"
+        ? this._lookupClubByName(clubOrName) || { clubName: clubOrName }
+        : clubOrName || {};
+    const name = club.clubName || club.name || String(clubOrName || "");
+    const crest = this._clubCrestHTML(club, opts.size || 22);
+    const visitable = opts.visitable ?? !club.isUserClub;
+    const cls = `club-label${visitable ? " club-link" : ""}${opts.align === "right" ? " club-label-right" : ""}`;
+    const attrs = visitable ? ` data-club-name="${name}"` : "";
+    return `<span class="${cls}"${attrs}>${crest}<span class="club-label-name">${name}</span></span>`;
   }
 
   // ─── Player-name click → Player Details (generic) ───────────────
@@ -7256,6 +11853,14 @@ class FootballSimulator {
       }
     }
     return null;
+  }
+
+  _samePlayerRecord(a, b) {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    if (a.id == null || b.id == null) return false;
+    if (String(a.id) !== String(b.id)) return false;
+    return !a.name || !b.name || a.name === b.name;
   }
 
   // Open the clubhouse Player Detail view for any player. Used by
@@ -7393,8 +11998,8 @@ class FootballSimulator {
   // replacement, and executes the sub via _executeAutoSub.
 
   // Auto-pick the starting XI for the current formation by metric.
-  // 'score'  → highest overall per slot, weighted by _rolePenalty
-  // 'morale' → morale tier first, overall as tiebreaker
+  // 'score'  → Role OVR for each slot
+  // 'morale' → morale tier first, Role OVR as tiebreaker
   // Pre-match only — mid-match would silently bypass the 5-sub limit.
   autoSelectXI(metric) {
     if (!this.playerTeam) return;
@@ -7417,7 +12022,7 @@ class FootballSimulator {
 
     // By Score cycles through three states on repeated clicks:
     //   1st  → best XI for overall team strength (greedy by
-    //          overall × _rolePenalty)
+    //          Role OVR for each slot)
     //   2nd  → best player for each position regardless of
     //          team strength (strict natural fit per slot)
     //   3rd  → revert to the lineup that existed just before
@@ -7433,17 +12038,17 @@ class FootballSimulator {
       this._byScoreSnapshot = this._captureLineupSnapshot();
       this._applyAutoXIMode("teamStrength");
       this._byScoreState = 1;
+      this._syncAutoXIButtons();
     } else if (next === 2) {
       this._applyAutoXIMode("perPosition");
       this._byScoreState = 2;
+      this._syncAutoXIButtons();
     } else {
       // Third click — revert to the pre-cycle snapshot.
       const restored = this._restoreLineupSnapshot(this._byScoreSnapshot);
       this._byScoreSnapshot = null;
       this._byScoreState = 0;
-      if (typeof GameStorage !== "undefined") {
-        GameStorage.savePlayerTeam(this.playerTeam.serialize());
-      }
+      this._savePlayerTeam();
       this.renderManagementPanel();
       this._flashMgmtNotice?.(
         restored
@@ -7451,16 +12056,20 @@ class FootballSimulator {
           : "Auto-XI · nothing to revert",
         "ok",
       );
+      this._syncAutoXIButtons();
     }
   }
 
   // Shared body for one Auto-XI run. `mode` is one of:
-  //   'morale'        — greedy by morale tier (existing path)
-  //   'teamStrength'  — greedy by overall × _rolePenalty
+  //   'morale'        — greedy by morale tier, Role OVR tiebreak
+  //   'teamStrength'  — greedy by Role OVR
   //   'perPosition'   — strict natural-fit per slot
   _applyAutoXIMode(mode) {
+    // onField can carry null holes (setupSquadWithLineup keeps slot
+    // indexes when a saved XI references a sold/retired player), so
+    // every read below is null-guarded.
     const beforeOnField = this.playerTeam.onField || [];
-    const before = new Set(beforeOnField.map((p) => p.id));
+    const before = new Set(beforeOnField.filter(Boolean).map((p) => p.id));
 
     // customPos is slot-bound — a drag-to-CAM-pocket belongs to
     // whoever ends up occupying that slot, not to the specific
@@ -7469,28 +12078,26 @@ class FootballSimulator {
     // doesn't carry it into a different slot or onto the bench,
     // then re-apply by slot index after the picker runs.
     const slotCustomPos = beforeOnField.map((p) =>
-      p.customPos ? { ...p.customPos } : null,
+      p && p.customPos ? { ...p.customPos } : null,
     );
     ["onField", "bench", "players"].forEach((k) => {
       this.playerTeam?.[k]?.forEach((p) => {
-        if (p.customPos) delete p.customPos;
+        if (p && p.customPos) delete p.customPos;
       });
     });
 
     // Translate per-slot customPos into the role the slot is
-    // effectively playing. Without this, a slot the user dragged
-    // into the CAM pocket would still be picked as the formation's
-    // nominal CM — i.e. the auto-pick would not be "strongest for
-    // the position the slot is now in". Slots with no customPos
-    // keep the formation's nominal label.
+    // effectively playing. Position XI then fills slots from
+    // highest attacking role down to GK; duplicate role slots are
+    // randomized so two ST slots do not always resolve left-to-right.
     const formationSlots =
-      Team.SLOT_POSITIONS[this.playerFormation] ||
-      Team.SLOT_POSITIONS["442"];
+      Team.SLOT_POSITIONS[this.playerFormation] || Team.SLOT_POSITIONS["442"];
     const effectiveSlots = formationSlots.map((nominal, i) => {
       const cp = slotCustomPos[i];
       if (!cp) return nominal;
       return Team.roleAtPitchPos(cp.x, cp.y) || nominal;
     });
+    const slotPickOrder = Team.attackingSlotOrder(effectiveSlots);
 
     // excludeUnavailable: suspended / injured starters are pushed
     // into the bench (and beyond MAX_BENCH = the Reserve section).
@@ -7500,6 +12107,7 @@ class FootballSimulator {
       this.playerTeam.setupSquadByPositionPurity(this.playerFormation, {
         excludeUnavailable: true,
         slots: effectiveSlots,
+        slotOrder: slotPickOrder,
       });
     } else {
       this.playerTeam.setupSquad(this.playerFormation, {
@@ -7509,25 +12117,21 @@ class FootballSimulator {
       });
     }
 
-    // Re-apply the captured slot positions to the new occupants,
-    // propagating to every team-array (onField / bench / players)
-    // because the same player can appear as separate objects across
-    // them. Bench-bound demoted players stay without customPos
-    // (no slot → nothing to carry).
+    // Re-apply the captured slot positions to the new pitch occupants only.
+    // Bench-bound demoted players stay without customPos (no slot → nothing
+    // to carry).
     const newOnField = this.playerTeam.onField || [];
     const limit = Math.min(newOnField.length, slotCustomPos.length);
     for (let i = 0; i < limit; i++) {
       const cp = slotCustomPos[i];
       if (!cp) continue;
       const np = newOnField[i];
+      if (!np) continue;
       np.customPos = { ...cp };
-      ["bench", "players"].forEach((k) => {
-        const ref = this.playerTeam?.[k]?.find((pl) => pl.id === np.id);
-        if (ref && ref !== np) ref.customPos = { ...cp };
-      });
     }
+    this._clearNonPitchCustomPositions();
 
-    const after = new Set(newOnField.map((p) => p.id));
+    const after = new Set(newOnField.filter(Boolean).map((p) => p.id));
     let swapped = 0;
     after.forEach((id) => {
       if (!before.has(id)) swapped++;
@@ -7538,9 +12142,7 @@ class FootballSimulator {
     // player, not bound to a particular slot. (Custom positions
     // are slot-bound; see the per-slot re-apply above.)
 
-    if (typeof GameStorage !== "undefined") {
-      GameStorage.savePlayerTeam(this.playerTeam.serialize());
-    }
+    this._savePlayerTeam();
     this.renderManagementPanel();
     const label =
       mode === "morale"
@@ -7561,13 +12163,13 @@ class FootballSimulator {
   _captureLineupSnapshot() {
     if (!this.playerTeam) return null;
     const customPos = {};
-    (this.playerTeam.players || []).forEach((p) => {
-      if (p.customPos) customPos[p.id] = { ...p.customPos };
+    (this.playerTeam.onField || []).forEach((p) => {
+      if (p && p.customPos) customPos[p.id] = { ...p.customPos };
     });
     return {
       formation: this.playerFormation,
-      onFieldIds: (this.playerTeam.onField || []).map((p) => p.id),
-      benchIds: (this.playerTeam.bench || []).map((p) => p.id),
+      onFieldIds: (this.playerTeam.onField || []).map((p) => p?.id ?? null),
+      benchIds: (this.playerTeam.bench || []).map((p) => p?.id ?? null),
       customPos,
     };
   }
@@ -7579,23 +12181,24 @@ class FootballSimulator {
     if (!snap || !this.playerTeam) return false;
     // Reset every customPos first, then re-apply the snapshot's
     // entries so the pitch lays out exactly as it was.
-    (this.playerTeam.players || []).forEach((p) => {
-      if (p.customPos) delete p.customPos;
-      const sp = snap.customPos?.[p.id];
-      if (sp) p.customPos = { ...sp };
+    this._clearNonPitchCustomPositions();
+    this.playerTeam.setupSquadWithLineup(snap.formation, snap.onFieldIds, {
+      lineupCustomPos: (snap.onFieldIds || []).map((id) =>
+        id != null && snap.customPos?.[id] ? { ...snap.customPos[id] } : null,
+      ),
+      benchIds: snap.benchIds,
     });
-    this.playerTeam.setupSquadWithLineup(snap.formation, snap.onFieldIds);
     // Re-order the bench by the saved id sequence. setupSquadWithLineup
     // doesn't restore bench order, so a manual reorder keeps the
     // bench/reserve split visually identical to the snapshot.
     if (Array.isArray(snap.benchIds) && this.playerTeam.bench?.length) {
-      const byId = new Map(this.playerTeam.bench.map((p) => [p.id, p]));
+      const byId = new Map(this.playerTeam.bench.map((p) => [String(p.id), p]));
       const ordered = [];
       snap.benchIds.forEach((id) => {
-        const p = byId.get(id);
+        const p = byId.get(String(id));
         if (p) {
           ordered.push(p);
-          byId.delete(id);
+          byId.delete(String(id));
         }
       });
       byId.forEach((p) => ordered.push(p)); // any new bench members go to the tail
@@ -7610,6 +12213,44 @@ class FootballSimulator {
   _resetByScoreCycle() {
     this._byScoreState = 0;
     this._byScoreSnapshot = null;
+    this._syncAutoXIButtons();
+  }
+
+  _byScoreButtonMeta() {
+    const state = this._byScoreState || 0;
+    if (state === 1) {
+      return {
+        text: "📊 Strength XI",
+        title:
+          "Current Auto-XI mode: best overall team strength. Click again for best per position.",
+      };
+    }
+    if (state === 2) {
+      return {
+        text: "📊 Position XI",
+        title:
+          "Current Auto-XI mode: best natural fit per position. Click again to restore your previous XI.",
+      };
+    }
+    return {
+      text: "📊 By Score",
+      title:
+        "Auto-XI mode: By Score. Click to pick the strongest XI for the current formation.",
+    };
+  }
+
+  _syncAutoXIButtons(scope = null) {
+    const root =
+      scope ||
+      (typeof document !== "undefined" ? document : null);
+    if (!root?.querySelectorAll) return;
+    const meta = this._byScoreButtonMeta();
+    root
+      .querySelectorAll('.auto-xi-btn[data-auto-xi="score"]')
+      .forEach((b) => {
+        b.textContent = meta.text;
+        b.title = meta.title;
+      });
   }
 
   _setAutoSub(key, value) {
@@ -7689,7 +12330,7 @@ class FootballSimulator {
   }
 
   // Bench-replacement picker: same natural position first, then same
-  // position family, then best-overall non-GK fallback. Excludes GKs
+  // position family, then best Role OVR for the vacated slot. Excludes GKs
   // since we never auto-sub the keeper.
   _pickAutoSubReplacement(playerOut) {
     const bench = this.playerTeam?.bench || [];
@@ -7710,12 +12351,21 @@ class FootballSimulator {
       ST: "fwd",
       CF: "fwd",
     };
+    const role = playerOut.position || playerOut.naturalPosition;
     const bestBy = (pool) =>
       pool
         .slice()
-        .sort(
-          (a, b) => this.calculateOverall(b) - this.calculateOverall(a),
-        )[0] || null;
+        .sort((a, b) => {
+          const br =
+            typeof Team !== "undefined" && Team.formationRoleOverall
+              ? Team.formationRoleOverall(b, role)
+              : this.calculateOverall(b);
+          const ar =
+            typeof Team !== "undefined" && Team.formationRoleOverall
+              ? Team.formationRoleOverall(a, role)
+              : this.calculateOverall(a);
+          return br - ar;
+        })[0] || null;
 
     const sameNatural = bench.filter(
       (b) => b.naturalPosition === playerOut.naturalPosition,
@@ -7738,7 +12388,7 @@ class FootballSimulator {
   // bench so its stats survive intact.
   _executeAutoSub(playerOut, playerIn, reason, minute) {
     const outIndex = this.playerTeam.onField.findIndex(
-      (p) => p.id === playerOut.id,
+      (p) => p?.id === playerOut.id,
     );
     if (outIndex === -1) return;
     this.playerTeam.onField[outIndex] = { ...playerIn, isOnField: true };
@@ -7747,6 +12397,7 @@ class FootballSimulator {
     );
     if (inIndex !== -1) this.playerTeam.bench[inIndex] = playerOut;
     playerOut.position = playerOut.naturalPosition || playerOut.position;
+    this._clearStarterAdjustments(playerOut);
     this.playerTeam.assignSlotPositions(this.playerFormation);
 
     this.rules.recordSub("player");
@@ -7765,6 +12416,7 @@ class FootballSimulator {
     this._statSubOff(playerOut);
     this._statSubOn(playerIn);
     this._refreshMatchFlowPlayerInfo();
+    this._savePlayerTeam();
     this.renderManagementPanel();
     this._renderSubsStrip?.(); // instant chip update, don't wait a tick
   }
@@ -7786,6 +12438,12 @@ class FootballSimulator {
         const tb = e.target.closest(".tactic-btn");
         if (tb && tb.dataset.tactic) {
           this.setTactic(tb.dataset.tactic, tb.dataset.value);
+          return;
+        }
+        // Team Instructions shortcut — buttons carry data-team-instr and
+        // broadcast the value to every player in the squad.
+        if (tb && tb.dataset.teamInstr) {
+          this._setTeamInstruction(tb.dataset.teamInstr, tb.dataset.value);
           return;
         }
         // Auto-sub policy buttons share the .tactic-btn style
@@ -7837,10 +12495,43 @@ class FootballSimulator {
       // Embedded clubhouse view — no separate screen switch.
       this.switchScreen("clubhouseScreen");
       this._setClubhouseView("tactic");
+      // Never open the Tactic view on an empty pitch — if no starting
+      // XI has been picked yet, auto-fill it before the panel renders.
+      this._ensureStartingXI();
     } else {
       this.switchScreen("managementScreen");
     }
     this.renderManagementPanel();
+  }
+
+  // Ensure the player team has a COMPLETE starting XI before the Tactic
+  // view renders. onField may be empty, or carry null holes (a saved XI
+  // can reference a sold/retired player), or be short of the formation
+  // count — any of those breaks the panel and the auto-select button.
+  // In those cases, run the Position-XI auto-selection
+  // (setupSquadByPositionPurity — best natural fit per slot) and persist
+  // it, so the view always opens on a valid 11.
+  _ensureStartingXI() {
+    const team = this.playerTeam;
+    if (!team) return;
+    const slotCount = (
+      Team.SLOT_POSITIONS[this.playerFormation] || Team.SLOT_POSITIONS["442"]
+    ).length;
+    const valid = (team.onField || []).filter(Boolean);
+    // A complete, null-free XI — leave the user's chosen line-up alone.
+    if (valid.length >= slotCount) return;
+    if (typeof team.setupSquadByPositionPurity === "function") {
+      team.setupSquadByPositionPurity(this.playerFormation, {
+        excludeUnavailable: true,
+      });
+    } else if (typeof team.setupSquad === "function") {
+      team.setupSquad(this.playerFormation);
+    }
+    if (typeof GameStorage !== "undefined") {
+      try {
+        GameStorage.savePlayerTeam(team.serialize());
+      } catch (e) {}
+    }
   }
 
   // ─── Match-team isolation (Phase 1 architecture) ────────────────
@@ -7881,6 +12572,11 @@ class FootballSimulator {
     // setupSquad (which would re-pick the XI). We carry over the
     // canonical's on-field IDs verbatim so the user's chosen XI
     // is what kicks off.
+    const onFieldCustomPos = new Map(
+      (canonical.onField || [])
+        .filter((p) => p?.id != null && p.customPos)
+        .map((p) => [p.id, { ...p.customPos }]),
+    );
     const matchTeam = Object.create(Team.prototype);
     Object.assign(matchTeam, {
       teamName: canonical.teamName,
@@ -7898,13 +12594,18 @@ class FootballSimulator {
       onField: [],
       bench: [],
     });
-    const onFieldIds = (canonical.onField || []).map((p) => p.id);
+    const onFieldIds = (canonical.onField || [])
+      .filter(Boolean)
+      .map((p) => p.id);
     const benchIds = (canonical.bench || []).map((p) => p.id);
     matchTeam.startingXI = onFieldIds.map((id) => byId.get(id)).filter(Boolean);
-    matchTeam.onField = matchTeam.startingXI.map((p) => ({
-      ...p,
-      isOnField: true,
-    }));
+    matchTeam.onField = matchTeam.startingXI.map((p) => {
+      const cp = onFieldCustomPos.get(p.id);
+      const clone = { ...p, isOnField: true };
+      if (cp) clone.customPos = { ...cp };
+      else if (clone.customPos) delete clone.customPos;
+      return clone;
+    });
     matchTeam.bench = benchIds.map((id) => byId.get(id)).filter(Boolean);
     if (matchTeam.onField.length === 11) {
       matchTeam.assignSlotPositions(this.playerFormation);
@@ -7939,6 +12640,12 @@ class FootballSimulator {
       if (sp.morale) cp.morale = sp.morale;
       if (sp.injury) cp.injury = sp.injury;
       if (sp.suspension) cp.suspension = sp.suspension;
+      if (Array.isArray(sp.formRatings)) {
+        cp.formRatings = sp.formRatings
+          .filter((r) => Number.isFinite(Number(r)) && Number(r) > 0)
+          .map((r) => Math.round(Number(r) * 10) / 10)
+          .slice(-10);
+      }
       // Career/match stats live on shared `stats` objects so
       // canonical already sees the live values; no copy needed.
     });
@@ -7958,10 +12665,25 @@ class FootballSimulator {
     document.querySelectorAll(".ch-view").forEach((el) => {
       el.classList.toggle("active", el.dataset.view === viewName);
     });
-    const menuKey = viewName === "stadium" ? "home" : viewName;
+    const menuKey =
+      viewName === "stadium"
+        ? "home"
+        : viewName === "social-event"
+          ? "bulletin"
+          : viewName;
     document.querySelectorAll(".ch-menu-item").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.clubhouseAction === menuKey);
     });
+    const active = document.querySelector(
+      `.ch-menu-item[data-clubhouse-action="${menuKey}"]`,
+    );
+    const group = active?.closest(".ch-menu-group");
+    if (group?.dataset.menuGroup) {
+      const state = this._loadClubhouseMenuGroups();
+      state[group.dataset.menuGroup] = true;
+      this._saveClubhouseMenuGroups(state);
+      this._applyClubhouseMenuGroups(state);
+    }
   }
 
   // Renders the league table inline in the clubhouse right pane.
@@ -7970,6 +12692,9 @@ class FootballSimulator {
   _renderClubhouseLeague() {
     const body = document.getElementById("chLeagueBody");
     if (!body) return;
+    const title = document.getElementById("chLeagueTitle");
+    const competitionName = this._currentCompetitionName?.() || "League";
+    if (title) title.textContent = competitionName;
     const league =
       typeof GameStorage !== "undefined" ? GameStorage.loadLeague() : null;
     if (!league || !league.length) {
@@ -7980,9 +12705,30 @@ class FootballSimulator {
       typeof LeagueGenerator !== "undefined"
         ? LeagueGenerator.sortTable(league)
         : league.slice();
+    this._ensureSeasonReviewFromStoredSeason?.();
+    const seasonState =
+      typeof GameStorage !== "undefined" ? GameStorage.loadSeasonState?.() : null;
+    const showSeasonReview = seasonState?.phase === "season-review";
 
     const { topScorers, topAssists } = this._aggregateTopScorersAndAssists();
     const userClubName = ordered.find((c) => c.isUserClub)?.clubName;
+    const champion = ordered[0]?.clubName || "Champion";
+    const userClub = ordered.find((c) => c.isUserClub) || null;
+    const userRank = userClub
+      ? ordered.findIndex((c) => c.clubName === userClub.clubName) + 1
+      : 0;
+    const seasonReviewStrip = showSeasonReview
+      ? `
+        <div class="league-season-review">
+          <div>
+            <div class="lsr-kicker">Season ${seasonState?.seasonNo || 1} Complete</div>
+            <div class="lsr-title">${champion} crowned champions</div>
+            <div class="lsr-sub">${userClub ? `${userClub.clubName} finished ${userRank}/${ordered.length}.` : "Final table locked."}</div>
+          </div>
+          <button class="lsr-btn" id="chLeagueSeasonReviewBtn">Season Review</button>
+        </div>`
+      : "";
+    const competitionHistory = this._renderCompetitionHistoryPreview?.() || "";
 
     const statTable = (title, rows, statLabel) => {
       if (!rows.length) {
@@ -8004,8 +12750,8 @@ class FootballSimulator {
                             (r, i) => `
                             <div class="ch-stat-row ${r.clubName === userClubName ? "user-club" : ""}">
                                 <span class="cs-num">${i + 1}</span>
-                                <span class="cs-name${r.id != null ? " player-link" : ""}"${r.id != null ? ` data-player-id="${r.id}"` : ""}>${r.name}</span>
-                                <span class="cs-club"><span class="club-link" data-club-name="${r.clubName}">${r.clubName}</span></span>
+                                <span class="cs-name${r.id != null ? " player-link" : ""}"${r.id != null ? ` data-player-id="${r.id}" data-club-name="${r.clubName}"` : ""}>${r.name}</span>
+                                <span class="cs-club">${this._clubLabelHTML(r.clubName, { size: 18 })}</span>
                                 <span class="cs-num">${r.value}</span>
                             </div>
                         `,
@@ -8015,6 +12761,7 @@ class FootballSimulator {
     };
 
     body.innerHTML = `
+                    ${seasonReviewStrip}
                     <div class="league-preview" style="max-height:none;">
                         <div class="league-row header">
                             <span class="lp-num">#</span><span></span><span class="lp-name">Club</span>
@@ -8027,7 +12774,7 @@ class FootballSimulator {
                             return `
                             <div class="league-row ${c.isUserClub ? "user-club" : ""}">
                                 <span class="lp-num">${i + 1}</span>
-                                <span class="lp-crest" style="background:${c.jerseyColor};"></span>
+                                <span class="lp-crest">${this._clubCrestHTML(c, 22)}</span>
                                 <span class="lp-name ${visitable ? "club-link" : ""}"${visitable ? ` data-club-name="${c.clubName}"` : ""}>${c.clubName}</span>
                                 <span class="lp-num">${c.played}</span>
                                 <span class="lp-num">${c.wins}</span>
@@ -8042,9 +12789,68 @@ class FootballSimulator {
 
                     ${statTable("🥇 Top Scorers", topScorers, "G")}
                     ${statTable("🎯 Top Assists", topAssists, "A")}
+                    ${competitionHistory}
                 `;
+    document
+      .getElementById("chLeagueSeasonReviewBtn")
+      ?.addEventListener("click", () => {
+        this._setClubhouseView("season-review");
+        this._renderSeasonReviewView();
+      });
     this._wireClubLinks(body);
-    this._wirePlayerLinks(body);
+    this._wirePlayerLinks(
+      body,
+      (id, dataset = {}) => {
+        const clubName = dataset.clubName || "";
+        const club = this._lookupClubByName(clubName);
+        const roster = club?.isUserClub
+          ? GameStorage.loadPlayerTeam?.()?.players || this.playerTeam?.players || []
+          : club?.players || [];
+        const idStr = String(id);
+        return (roster || []).find((p) => String(p?.id) === idStr) || null;
+      },
+      {
+        resolveOptions: (_id, dataset = {}) => ({
+          clubName: dataset.clubName || "",
+        }),
+      },
+    );
+  }
+
+  _renderCompetitionHistoryPreview() {
+    if (typeof GameStorage === "undefined") return "";
+    const records = GameStorage.loadCompetitionHistory?.() || [];
+    if (!records.length) return "";
+    const esc = (v) =>
+      String(v ?? "").replace(/[&<>"']/g, (ch) =>
+        ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch],
+      );
+    const latest = records.slice().reverse().slice(0, 5);
+    return `<div class="ch-comp-history">
+              <div class="ch-comp-history-head">Competition History</div>
+              ${latest
+                .map((rec) => {
+                  const topThree = (rec.table || [])
+                    .slice(0, 3)
+                    .map((r) => `${r.rank}. ${r.clubName}`)
+                    .join(" · ");
+                  const userLine = rec.userFinish
+                    ? `${rec.userFinish.clubName}: ${rec.userFinish.rank}/${rec.size}`
+                    : "";
+                  return `<div class="ch-comp-history-row">
+                            <div class="ch-comp-season">
+                              <b>Season ${rec.seasonNo || "?"}</b>
+                              <span>${esc(rec.competition || "League")}</span>
+                            </div>
+                            <div class="ch-comp-summary">
+                              <span>Champions: ${this._clubLabelHTML(rec.champion, { size: 18, visitable: true })}</span>
+                              <em>${esc(userLine || rec.summary || "")}</em>
+                            </div>
+                            <div class="ch-comp-top">${esc(topThree)}</div>
+                          </div>`;
+                })
+                .join("")}
+            </div>`;
   }
 
   // Aggregates per-player career goals + assists across every club
@@ -8174,9 +12980,9 @@ class FootballSimulator {
                                 const homeVisit = m.home !== focusClubName;
                                 const awayVisit = m.away !== focusClubName;
                                 return `<div class="ch-fix-match ${isFocus ? "user-club" : ""} ${m.played ? "played" : ""}">
-                                    <span class="ch-fix-home ${homeVisit ? "club-link" : ""}"${homeVisit ? ` data-club-name="${m.home}"` : ""}>${m.home}</span>
+                                    <span class="ch-fix-home">${this._clubLabelHTML(m.home, { visitable: homeVisit, align: "right", size: 18 })}</span>
                                     <span class="ch-fix-vs">${vsLabel}</span>
-                                    <span class="ch-fix-away ${awayVisit ? "club-link" : ""}"${awayVisit ? ` data-club-name="${m.away}"` : ""}>${m.away}</span>
+                                    <span class="ch-fix-away">${this._clubLabelHTML(m.away, { visitable: awayVisit, size: 18 })}</span>
                                 </div>`;
                               })
                               .join("")}
@@ -8193,10 +12999,9 @@ class FootballSimulator {
   // ─── Pre-season helpers ─────────────────────────────────────────
   // The career calendar starts 8 weeks before round 1 so the user
   // has a window to scout / set tactics. During that pre-season
-  // period the "Skip to next match" shortcut is replaced with
-  // "Next week" — small calendar nudges that drain weekly
-  // bulletins + tick the world's between-match sims, but never
-  // jump straight to the first competitive fixture.
+  // period the match preview exposes a "Next week" calendar nudge.
+  // News is still handled by the normal Next Event queue, so the
+  // manager must read each bulletin before time advances.
 
   // Days from `currentDate` to the user's first unplayed fixture.
   // Returns null when no fixture or no current date is set.
@@ -8210,8 +13015,8 @@ class FootballSimulator {
   }
 
   // Pre-season window = > 7 days from the next fixture. Inside the
-  // 1-week window, the user gets the regular "Skip to next match"
-  // button back so the season can actually start.
+  // 1-week window, the normal match preview opens after the live
+  // news queue has been drained.
   _isPreSeason() {
     const d = this._daysUntilFirstMatch();
     return d != null && d > 7;
@@ -8231,42 +13036,59 @@ class FootballSimulator {
     end.setDate(end.getDate() + days);
     const endISO = end.toISOString().slice(0, 10);
     GameStorage.saveCurrentDate(endISO);
+    this._clearEventCycle();
+    this._processScheduledTransfers?.(endISO);
     this._simulateDueIntlFixtures?.(endISO);
     this._simulateFreeAgentMarket?.();
+    const league = GameStorage.loadLeague?.();
+    if (Array.isArray(league) && league.length) {
+      this._initialiseClubFinance?.(league);
+      this._applyTrainingProgressOverDays?.(league, days, endISO);
+      this._processCpuTransferListings?.(league);
+      this._simulateInterClubTransfers?.(league, { attempts: 12 });
+      GameStorage.saveLeague?.(league);
+    }
     this._recoverConditionOverDays?.(days);
     // Tick injuries + suspensions so a pre-season "Next Week"
     // jump actually heals players over the elapsed days.
     this._tickPlayerStatuses?.();
+    // Backroom staff: scouts file reports, the wage bill is drawn.
+    this._runScouting?.();
+    this._deductStaffWages?.(days);
     this._refreshDateLabel?.();
     return { startISO, endISO };
   }
 
-  // Pre-season equivalent of _skipToNextMatch. Drains any queued
-  // social events with the same flash overlay, advances the
-  // calendar by a week (or less if a pending contract offer is
-  // due sooner — the manager must address those before more
-  // days pass), then re-queues a fresh week's events and either
-  // intercepts onto the due offer or dispatches a new bulletin.
+  // Pre-season week advance. If there is unread news in the live
+  // queue, dispatch that first instead of advancing the calendar.
+  // Once the queue is clear, advances by a week (or less if a
+  // pending contract offer is due sooner), then re-queues a fresh
+  // week's events and dispatches the next required item.
   _advanceOneWeek() {
     // Re-entry guard. Double-clicking Next Week used to stack
     // two advance runs whose setTimeout chains finished out of
     // order, leaving the overlay stuck visible.
     if (this._advanceWeekBusy) return;
     this._advanceWeekBusy = true;
-    this._ensureEventQueue();
+    if (!this.eventQueue?.length) {
+      this.eventQueue = this._loadStoredEventQueue();
+    }
+
+    if (this.eventQueue.some((q) => q.type === "social")) {
+      this._advanceWeekBusy = false;
+      this._dispatchNextEvent();
+      return;
+    }
+
     // Cap the advance at the soonest pending-offer response so
     // the user can't sleepwalk past a deadline. If no offers
     // are pending (or none are within 7 days), full 7-day jump.
     const advanceDays = this._daysToFirstDueOffer(7);
 
-    // Pull both leading socials AND the trailing match marker —
-    // the match isn't happening this week.
-    const socials = [];
-    while (this.eventQueue.length && this.eventQueue[0].type === "social") {
-      socials.push(this.eventQueue.shift().event);
-    }
+    // Pull the trailing match marker — the match isn't happening this week.
     if (this.eventQueue.length && this.eventQueue[0].type === "match") {
       this.eventQueue.shift();
+      this._saveEventQueue();
     }
 
     const overlay = document.getElementById("bsOverlay");
@@ -8285,16 +13107,18 @@ class FootballSimulator {
       this._advanceWeekBusy = false;
     };
 
-    // Watchdog — if anything below throws or hangs (e.g. a malformed
-    // bulletin in SocialEvents.pickWeek, a corrupt free-agent record),
-    // forcibly release the busy lock after ~6s of wall time per
-    // expected bulletin (plus a 4s floor) so the next click works.
+    // Watchdog — if anything below throws or hangs, forcibly release
+    // the busy lock after a short wall-time floor so the next click works.
     // Without this, a single exception in _advanceCalendar leaves
     // _advanceWeekBusy=true and every future "Next Week" is a no-op.
-    const watchdogMs = 4000 + (socials.length || 0) * 1500;
+    const watchdogMs = 4000;
     const watchdog = setTimeout(() => {
       if (this._advanceWeekBusy) {
-        console.warn("[NextWeek] watchdog forced cleanup after", watchdogMs, "ms");
+        console.warn(
+          "[NextWeek] watchdog forced cleanup after",
+          watchdogMs,
+          "ms",
+        );
         cleanup();
       }
     }, watchdogMs);
@@ -8318,6 +13142,7 @@ class FootballSimulator {
               q.event?.id?.startsWith?.("xfer_")),
         );
         this.eventQueue = carry;
+        this._saveEventQueue();
       } catch (err) {
         // A throw inside calendar tick used to strand the
         // overlay + busy flag — the next click became a no-op
@@ -8355,51 +13180,12 @@ class FootballSimulator {
     overlay?.setAttribute("aria-hidden", "false");
     if (statusEl)
       statusEl.textContent =
-        `Advancing ${advLabel}` +
-        (socials.length
-          ? ` · ${socials.length} bulletin${socials.length === 1 ? "" : "s"}`
-          : "") +
-        (advanceDays < 7 ? " · offer response due" : "");
-    if (!socials.length) {
-      if (iconEl) iconEl.textContent = "⏭️";
-      if (catEl) catEl.textContent = "";
-      if (headEl) headEl.textContent = `Advancing ${advLabel}…`;
-      if (fillEl) fillEl.style.width = "100%";
-      // Small fixed wait so the user registers the overlay
-      // even when there are no bulletins to flash.
-      setTimeout(finish, 350);
-      return;
-    }
-
-    // Snappier flash (was 550ms) — 300ms still lets the headline
-    // register without making 3-4 bulletins feel like a stall.
-    const PER_EVENT = 300;
-    let idx = 0;
-    const showNext = () => {
-      if (idx >= socials.length) {
-        setTimeout(finish, 200);
-        return;
-      }
-      // Wrap each bulletin render in its own try so one malformed
-      // event can't break the chain and leave the overlay stuck.
-      // Pre-fix, an exception here meant `setTimeout(showNext)` was
-      // never scheduled — so the overlay sat at e.g. 25% forever.
-      try {
-        const ev = socials[idx];
-        this._applyBulletinEffects(ev);
-        this._appendBulletinHistory(ev);
-        if (iconEl) iconEl.textContent = ev.icon || "📰";
-        if (catEl) catEl.textContent = (ev.category || "").toUpperCase();
-        if (headEl) headEl.textContent = ev.headline;
-        if (fillEl)
-          fillEl.style.width = `${((idx + 1) / socials.length) * 100}%`;
-      } catch (err) {
-        console.error("[NextWeek] bulletin render failed:", err);
-      }
-      idx++;
-      setTimeout(showNext, PER_EVENT);
-    };
-    showNext();
+        `Advancing ${advLabel}` + (advanceDays < 7 ? " · offer response due" : "");
+    if (iconEl) iconEl.textContent = "⏭️";
+    if (catEl) catEl.textContent = "";
+    if (headEl) headEl.textContent = `Advancing ${advLabel}…`;
+    if (fillEl) fillEl.style.width = "100%";
+    setTimeout(finish, 350);
   }
 
   // Days from `currentDate` to the soonest pending-offer response.
@@ -8466,7 +13252,25 @@ class FootballSimulator {
     if (!body) return;
     const next = this._findNextUserFixture();
     if (!next) {
-      body.innerHTML = `<div class="ch-nm-empty">No more fixtures this season. Reset career to start a new season.</div>`;
+      this._ensureSeasonReviewFromStoredSeason?.();
+      const state = GameStorage.loadSeasonState?.();
+      if (state?.phase === "season-review") {
+        body.innerHTML = `
+          <div class="ch-nm-empty">
+            Season complete. Review the campaign before starting the next one.
+            <div class="ch-nm-play-row">
+              <button class="ch-nm-play-btn" id="chOpenSeasonReviewBtn">🏆 Season Review</button>
+            </div>
+          </div>`;
+        document
+          .getElementById("chOpenSeasonReviewBtn")
+          ?.addEventListener("click", () => {
+            this._setClubhouseView("season-review");
+            this._renderSeasonReviewView();
+          });
+      } else {
+        body.innerHTML = `<div class="ch-nm-empty">No more fixtures this season.</div>`;
+      }
       return;
     }
     const { round, date, match, league, userClub } = next;
@@ -8544,6 +13348,134 @@ class FootballSimulator {
     btn?.addEventListener("click", () => this._fastForwardToMatch(next));
   }
 
+  _renderSeasonReviewView() {
+    const body = document.getElementById("chSeasonReviewBody");
+    if (!body || typeof GameStorage === "undefined") return;
+    const league = GameStorage.loadLeague?.() || [];
+    const sorted =
+      typeof LeagueGenerator !== "undefined"
+        ? LeagueGenerator.sortTable(league)
+        : league.slice().sort((a, b) => (b.points || 0) - (a.points || 0));
+    const userClub = sorted.find((c) => c.isUserClub) || null;
+    const userRank = userClub
+      ? sorted.findIndex((c) => c.clubName === userClub.clubName) + 1
+      : 0;
+    const state = GameStorage.loadSeasonState?.() || {};
+    const hof = GameStorage.loadHallOfFame?.() || [];
+    const latestSeason =
+      hof
+        .filter((e) => (e.type || "season") === "season")
+        .slice()
+        .reverse()
+        .find((e) => !state.completedSeasonKey || e.seasonKey === state.completedSeasonKey) ||
+      hof
+        .filter((e) => (e.type || "season") === "season")
+        .slice()
+        .reverse()[0] ||
+      null;
+    const esc = (v) =>
+      String(v ?? "").replace(/[&<>"']/g, (ch) =>
+        ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch],
+      );
+    const clubLink = (name, fallback = "") => {
+      const label = String(name || fallback || "").trim();
+      if (!label) return "";
+      const club = this._lookupClubByName?.(label);
+      const cls = club ? "club-link" : "";
+      const attrs = club ? ` data-club-name="${esc(label)}"` : "";
+      return `<span class="${cls}"${attrs}>${esc(label)}</span>`;
+    };
+    const playerLink = (award) => {
+      const name = award?.name || award?.winner || "";
+      if (!name) return "";
+      if (!award?.name && award?.winner) return clubLink(name, name);
+      return `<span class="player-link" data-player-id="${esc(award.playerId)}" data-player-name="${esc(name)}">${esc(name)}</span>`;
+    };
+    const money = (n) => "£" + this._fmtMoney(Math.round(n || 0));
+    const financeRows = (userClub?.finance?.history || []).filter(
+      (r) =>
+        (!latestSeason?.date || r.date === latestSeason.date) &&
+        (r.type === "prize" || r.type === "tv"),
+    );
+    const unreadNews = (this._loadStoredEventQueue?.() || []).filter(
+      (item) => item?.type === "social",
+    ).length;
+    const payout = financeRows.reduce((sum, r) => sum + Math.max(0, r.amount || 0), 0);
+    const tableRows = sorted
+      .slice(0, Math.min(5, sorted.length))
+      .map(
+        (c, i) => `
+          <div class="sr-table-row ${c.isUserClub ? "user-club" : ""}">
+            <span>${i + 1}</span>
+            <span>${this._clubCrestHTML(c, 20)}</span>
+            <span>${clubLink(c.clubName)}</span>
+            <span>${c.played || 0}</span>
+            <span>${(c.goalsFor || 0) - (c.goalsAgainst || 0)}</span>
+            <span>${c.points || 0}</span>
+          </div>`,
+      )
+      .join("");
+    const awardRows = (awards) =>
+      (awards || [])
+        .map((a) => {
+          const winner = playerLink(a);
+          const note = a.note ? esc(a.note) : "";
+          const club = a.clubName ? clubLink(a.clubName) : "";
+          const meta = [note, club].filter(Boolean).join(" · ");
+          return `
+            <div class="sr-award-row">
+              <span>${esc(a.award)}</span>
+              <b>${winner}</b>
+              <em>${meta}</em>
+            </div>`;
+        })
+        .join("") || `<div class="sr-empty">No awards recorded.</div>`;
+
+    body.innerHTML = `
+      <div class="season-review">
+        <div class="sr-hero">
+          <div>
+            <div class="sr-kicker">Season ${state.seasonNo || 1} Complete</div>
+            <div class="sr-title">${clubLink(sorted[0]?.clubName || "Champion")} crowned champions</div>
+            <div class="sr-sub">${userClub ? `${clubLink(userClub.clubName)} finished ${userRank}/${sorted.length} with ${userClub.points || 0} points.` : "Final table locked."}</div>
+          </div>
+          <button class="ch-nm-play-btn sr-start-btn" id="chStartNextSeasonBtn">${unreadNews ? `Read ${unreadNews} Bulletin${unreadNews === 1 ? "" : "s"}` : "Start New Season"}</button>
+        </div>
+        <div class="sr-grid">
+          <div class="sr-card">
+            <div class="sr-card-head">Final Table</div>
+            <div class="sr-table-row header"><span>#</span><span></span><span>Club</span><span>P</span><span>GD</span><span>Pts</span></div>
+            ${tableRows}
+          </div>
+          <div class="sr-card">
+            <div class="sr-card-head">Finance</div>
+            <div class="sr-money">${money(payout)}</div>
+            <div class="sr-sub">${financeRows.length ? "Prize + TV revenue booked." : "No season payout recorded for your club."}</div>
+          </div>
+          <div class="sr-card">
+            <div class="sr-card-head">Tournament Awards</div>
+            ${awardRows(latestSeason?.tournamentAwards)}
+          </div>
+          <div class="sr-card">
+            <div class="sr-card-head">Club Awards</div>
+            ${awardRows(latestSeason?.clubAwards)}
+          </div>
+        </div>
+      </div>`;
+    document
+      .getElementById("chStartNextSeasonBtn")
+      ?.addEventListener("click", () => {
+        if (unreadNews) this._dispatchNextEvent();
+        else this._startNextSeason();
+      });
+    this._wirePlayerLinks(body, (id, dataset = {}) => {
+      const player = this._lookupPlayerById?.(id);
+      if (player) return player;
+      return this._findAwardPlayer?.(id, dataset.playerName, league) || null;
+    });
+    this._wireClubLinks(body);
+  }
+
   _currentCompetitionName() {
     const mgr =
       typeof GameStorage !== "undefined" ? GameStorage.loadManager() : null;
@@ -8557,29 +13489,169 @@ class FootballSimulator {
     return Array.isArray(fixtures) ? fixtures.length : 0;
   }
 
+  _loadStoredEventQueue() {
+    if (typeof GameStorage === "undefined") return [];
+    const saved = GameStorage.loadEventQueue?.();
+    return Array.isArray(saved)
+      ? saved.filter((q) => q && q.type).map((q) => this._rehydrateQueuedEvent(q))
+      : [];
+  }
+
+  _rehydrateQueuedEvent(item) {
+    if (item?.type !== "social" || !item.event) return item;
+    const ev = item.event;
+    const playerId = ev.player?.id ?? ev.playerId ?? null;
+    const playerName = ev.player?.name || ev.playerName || null;
+    let livePlayer = playerId != null ? this._lookupPlayerById?.(playerId) : null;
+    if (!livePlayer && playerName) {
+      const pools = [this.playerTeam?.players || [], this.playerTeam?.youthPlayers || []];
+      if (typeof GameStorage !== "undefined") {
+        const league = GameStorage.loadLeague?.() || [];
+        league.forEach((c) => {
+          pools.push(c.players || []);
+          pools.push(c.youthPlayers || []);
+        });
+        (GameStorage.loadWorldClubs?.() || []).forEach((c) =>
+          pools.push(c.players || []),
+        );
+        pools.push(GameStorage.loadFreeAgents?.() || []);
+      }
+      for (const pool of pools) {
+        livePlayer = (pool || []).find((p) => p?.name === playerName);
+        if (livePlayer) break;
+      }
+    }
+    if (livePlayer) {
+      ev.player = livePlayer;
+      ev.playerId = livePlayer.id;
+      ev.playerName = livePlayer.name;
+    }
+    return { ...item, event: ev };
+  }
+
+  _saveEventQueue() {
+    if (typeof GameStorage === "undefined") return;
+    GameStorage.saveEventQueue?.(this.eventQueue || []);
+  }
+
+  _clearEventQueue() {
+    this.eventQueue = [];
+    if (typeof GameStorage === "undefined") return;
+    GameStorage.clearEventQueue?.();
+  }
+
+  _eventCycleKey() {
+    const today =
+      typeof GameStorage !== "undefined" ? GameStorage.loadCurrentDate?.() : null;
+    const next = this._findNextUserFixture?.();
+    return `${today || "no-date"}::${next?.round || "no-round"}::${next?.date || "no-fixture"}`;
+  }
+
+  _loadEventCycle() {
+    if (typeof GameStorage === "undefined") return null;
+    return GameStorage.loadEventCycle?.();
+  }
+
+  _latestBulletinGameDate() {
+    const hist = this._loadBulletinHistory?.() || [];
+    for (let i = hist.length - 1; i >= 0; i--) {
+      if (hist[i]?.gameDate) return hist[i].gameDate;
+    }
+    return null;
+  }
+
+  _markEventCycleGenerated() {
+    if (typeof GameStorage === "undefined") return;
+    GameStorage.saveEventCycle?.({
+      key: this._eventCycleKey(),
+      generatedAt: Date.now(),
+    });
+  }
+
+  _clearEventCycle() {
+    if (typeof GameStorage === "undefined") return;
+    GameStorage.clearEventCycle?.();
+  }
+
+  _queueSocialEvent(event) {
+    if (!event) return;
+    if (!this.eventQueue?.length) {
+      this.eventQueue = this._loadStoredEventQueue();
+    }
+    this.eventQueue.push({ type: "social", event });
+    this._saveEventQueue();
+  }
+
+  _openBulletinView() {
+    this._ensureEventQueue();
+    const next = this.eventQueue?.[0] || null;
+    this._navigateTo("📰 Bulletin", () => {
+      this._setClubhouseView("social-event");
+      if (next?.type === "social") {
+        this.eventQueue.shift();
+        this._saveEventQueue();
+        this._renderSocialEventView(next.event);
+      } else {
+        this._renderBulletinLandingView();
+      }
+    });
+  }
+
+  _renderBulletinLandingView() {
+    const view = document.querySelector(".ch-view-social-event");
+    const header = document.getElementById("chSocialEventTitle");
+    const icon = document.getElementById("chSocialEventIcon");
+    const chip = document.getElementById("chSocialEventCategoryChip");
+    const body = document.getElementById("chSocialEventBody");
+    if (view) view.style.backgroundImage = "";
+    if (header) header.textContent = "Bulletin";
+    if (icon) icon.textContent = "📰";
+    if (chip) chip.textContent = "";
+    if (!body) return;
+    const hist = this._loadBulletinHistory();
+    body.innerHTML = `
+                    <article class="social-event-card">
+                        <div class="se-kicker">News desk</div>
+                        <h2 class="se-headline">No unread bulletins</h2>
+                        <div class="se-byline">${this._socialEventByline({ category: "media" })}</div>
+                        <p class="se-body">The latest stories are filed below. Use Next Event when you are ready to continue the calendar flow.</p>
+                    </article>
+                    <section class="se-history-section">
+                        <div class="se-history-head">
+                            <span>Bulletin History</span>
+                            <span class="se-history-count">${hist.length}</span>
+                        </div>
+                        <div class="se-history-list" id="chSocialEventHistoryBody"></div>
+                    </section>`;
+    this._renderBulletinHistoryList(
+      document.getElementById("chSocialEventHistoryBody"),
+      hist,
+    );
+    this._wirePlayerLinks(body);
+    this._wireClubLinks(body);
+  }
+
   // ─── Next Event queue + dispatcher ─────────────────────────────
   // The "Next Event" menu button drains a queue of social-event +
   // match-marker items. On empty, the queue is refilled with 2–4
   // SocialEvents.pickWeek items followed by a single match marker —
   // so a typical "week" plays out as a handful of news headlines and
-  // then the fixture. The queue is in-memory only (no persistence
-  // across reloads); a fresh load just re-seeds the week.
+  // then the fixture. The unread queue is persisted so reloads resume
+  // the same news instead of rolling a fresh week.
   _ensureEventQueue() {
-    if (!this.eventQueue) this.eventQueue = [];
+    if (!this.eventQueue?.length) {
+      this.eventQueue = this._loadStoredEventQueue();
+    }
     if (this.eventQueue.length === 0) {
-      // If the calendar has already reached (or passed) the
-      // next user fixture, the match takes priority — skip
-      // the weekly bulletins. Without this guard a reload
-      // on match-day would re-queue 2-4 socials and the
-      // "Next Event" button would feed bulletins instead of
-      // opening the Play Match view.
+      const nextFixture = this._findNextUserFixture?.();
+      if (!nextFixture) return;
+      const cycleKey = this._eventCycleKey();
+      const cycle = this._loadEventCycle();
+      if (cycle?.key === cycleKey) return;
       const today =
-        typeof GameStorage !== "undefined"
-          ? GameStorage.loadCurrentDate?.()
-          : null;
-      const next = this._findNextUserFixture?.();
-      if (today && next?.date && next.date <= today) {
-        this.eventQueue.push({ type: "match" });
+        typeof GameStorage !== "undefined" ? GameStorage.loadCurrentDate?.() : null;
+      if (!cycle && today && this._latestBulletinGameDate() === today) {
+        this._markEventCycleGenerated();
         return;
       }
       const n = 2 + Math.floor(Math.random() * 3); // 2..4
@@ -8589,10 +13661,83 @@ class FootballSimulator {
           : [];
       events.forEach((e) => this.eventQueue.push({ type: "social", event: e }));
       this.eventQueue.push({ type: "match" });
+      this._markEventCycleGenerated();
+      this._saveEventQueue();
+    }
+  }
+
+  _advanceToNextEventOrMatch() {
+    if (this._advanceEventBusy) return;
+    this._advanceEventBusy = true;
+    try {
+      const fixture = this._findNextUserFixture?.();
+      const today =
+        typeof GameStorage !== "undefined" ? GameStorage.loadCurrentDate?.() : null;
+      if (!fixture?.date || !today) {
+        if (this._seasonReviewPending?.()) {
+          this._navigateTo("🏆 Season Review", () => {
+            this._setClubhouseView("season-review");
+            this._renderSeasonReviewView();
+          });
+          return;
+        }
+        this._renderBulletinLandingView?.();
+        return;
+      }
+
+      const daysBetween = (fromISO, toISO) =>
+        Math.ceil((new Date(toISO) - new Date(fromISO)) / 86400000);
+      let current = today;
+
+      for (let i = 0; i < 16; i++) {
+        const daysToMatch = daysBetween(current, fixture.date);
+        if (daysToMatch <= 0) {
+          this.eventQueue = [{ type: "match" }];
+          this._saveEventQueue();
+          this._dispatchNextEvent();
+          return;
+        }
+
+        const dueCap = this._daysToFirstDueOffer?.(daysToMatch) || daysToMatch;
+        const advanceDays = Math.max(1, Math.min(7, daysToMatch, dueCap));
+        this._advanceCalendar(advanceDays);
+
+        const dueOffer = this._firstDueOffer?.();
+        if (dueOffer) {
+          const player = this._lookupPlayerById?.(dueOffer.playerId);
+          if (player && this._openContractOfferView) {
+            this._openContractOfferView(player);
+            return;
+          }
+        }
+
+        current =
+          typeof GameStorage !== "undefined"
+            ? GameStorage.loadCurrentDate?.()
+            : current;
+        if (daysBetween(current, fixture.date) <= 0) {
+          this.eventQueue = [{ type: "match" }];
+          this._saveEventQueue();
+          this._dispatchNextEvent();
+          return;
+        }
+
+        this.eventQueue = this._loadStoredEventQueue();
+        if (!this.eventQueue.length) this._ensureEventQueue();
+        if (this.eventQueue.length) {
+          this._dispatchNextEvent();
+          return;
+        }
+      }
+
+      this._renderBulletinLandingView?.();
+    } finally {
+      this._advanceEventBusy = false;
     }
   }
 
   _dispatchNextEvent() {
+    this._ensureSeasonReviewFromStoredSeason?.();
     // Required-action intercept: a contract offer whose response
     // date has passed needs the user's accept/sign/walk decision
     // before anything else. Without this, Next Event would shift
@@ -8610,7 +13755,19 @@ class FootballSimulator {
     }
 
     this._ensureEventQueue();
+    if (!this.eventQueue?.length) {
+      if (this._seasonReviewPending?.()) {
+        this._navigateTo("🏆 Season Review", () => {
+          this._setClubhouseView("season-review");
+          this._renderSeasonReviewView();
+        });
+        return;
+      }
+      this._advanceToNextEventOrMatch();
+      return;
+    }
     const next = this.eventQueue.shift();
+    this._saveEventQueue();
     if (!next) return;
     if (next.type === "social") {
       this._navigateTo("📰 Bulletin · " + next.event.icon, () => {
@@ -8641,32 +13798,29 @@ class FootballSimulator {
     }
   }
 
-  // Show / hide the movement-engine badge on the pitch view.
-  // Visible only in DEBUG mode. Clicking cycles V1 → V2 → V3 → V4 live —
-  // MatchFlow reschedules its drift interval immediately and the
-  // choice persists in localStorage (fsim_engine).
+  // Show / hide the match-engine badge on the pitch view.
+  // Visible only in DEBUG mode. Reflects the *match* engine — V5 walker
+  // is the only event engine now, so the badge reads V5 whenever
+  // runMatchV5 is wired. Falls back to the legacy V1-V4 movement label
+  // only if the walker entry point is missing.
   _refreshEngineVersionBadge() {
     const el = document.getElementById("engineVersionBadge");
     if (!el) return;
     const debug = this._isDebug();
     el.style.display = debug ? "block" : "none";
     if (!debug) return;
-    const ver = this.matchFlow?.engineVersion || "V2";
+    const v5Active = !!this._useV5Walker && typeof V5Walker === "function";
+    const ver = v5Active ? "V5" : (this.matchFlow?.engineVersion || "V1");
     el.textContent = ver;
     el.setAttribute("data-ver", ver);
     if (!el._engineToggleWired) {
       el._engineToggleWired = true;
       el.addEventListener("click", () => {
-        // Cycle V1 → V2 → V3 → V4 → V1.
-        const cur = this.matchFlow?.engineVersion || "V4";
+        if (v5Active) return;   // walker owns movement — nothing to cycle
+        const cur = this.matchFlow?.engineVersion || "V1";
         const next =
-          cur === "V1"
-            ? "V2"
-            : cur === "V2"
-              ? "V3"
-              : cur === "V3"
-                ? "V4"
-                : "V1";
+          cur === "V1" ? "V2" :
+          cur === "V2" ? "V3" : "V1";
         this.matchFlow?.setEngineVersion?.(next);
         this._refreshEngineVersionBadge();
       });
@@ -8754,7 +13908,6 @@ class FootballSimulator {
     const header = document.getElementById("chSocialEventTitle");
     const icon = document.getElementById("chSocialEventIcon");
     const chip = document.getElementById("chSocialEventCategoryChip");
-    const histBtn = document.getElementById("chBulletinHistoryBtn");
     const body = document.getElementById("chSocialEventBody");
     if (view && socialEvent.category) {
       view.style.backgroundImage = `url('resources/event-bg/${socialEvent.category}.jpg')`;
@@ -8763,10 +13916,6 @@ class FootballSimulator {
       header.textContent = readOnly ? "Bulletin · Archived" : "Bulletin";
     if (icon) icon.textContent = socialEvent.icon || "📰";
     if (chip) chip.textContent = socialEvent.category.toUpperCase();
-    if (histBtn && !histBtn._wired) {
-      histBtn._wired = true;
-      histBtn.addEventListener("click", () => this._showBulletinHistory());
-    }
     if (!body) return;
 
     const debug = this._isDebug();
@@ -8871,23 +14020,6 @@ class FootballSimulator {
                         <button class="se-nav-btn" data-step="+1" ${canNext ? "" : "disabled"}>Next ›</button>
                     </div>`;
 
-    // Skip-to-next-match button — only on live bulletins, not
-    // archived re-opens. Hidden once the queue is on the match
-    // marker (nothing left to skip past). During pre-season
-    // (> 1 week to first fixture) the same button advances the
-    // calendar one week instead of jumping straight to the
-    // match, so the user has to play through the build-up.
-    const preSeason = this._isPreSeason?.();
-    const skipLabel = preSeason ? `⏭️ Next week` : `⏭️ Skip to next match`;
-    const skipTitle = preSeason
-      ? `Pre-season — fast-forwarding past the first match is disabled. Advances the calendar by 7 days.`
-      : `Skip remaining bulletins and head to the next match preview.`;
-    const skipHTML = !readOnly
-      ? `<div class="se-skip-row">
-                          <button class="se-skip-btn" id="seSkipBtn" title="${skipTitle}">${skipLabel}</button>
-                       </div>`
-      : "";
-
     body.innerHTML = `
                     <article class="social-event-card">
                         <div class="se-kicker">${socialEvent.category}</div>
@@ -8897,20 +14029,18 @@ class FootballSimulator {
                         ${debugPanel}
                         ${navHTML}
                     </article>
-                    ${skipHTML}`;
+                    <section class="se-history-section">
+                        <div class="se-history-head">
+                            <span>Bulletin History</span>
+                            <span class="se-history-count">${hist.length}</span>
+                        </div>
+                        <div class="se-history-list" id="chSocialEventHistoryBody"></div>
+                    </section>`;
 
-    // Wire skip button (only present on live bulletins). Routes
-    // to _advanceOneWeek during pre-season, _skipToNextMatch
-    // otherwise. The choice is re-evaluated each render so the
-    // button updates as the calendar approaches the first
-    // fixture.
-    const skipBtn = document.getElementById("seSkipBtn");
-    if (skipBtn) {
-      skipBtn.addEventListener("click", () => {
-        if (this._isPreSeason?.()) this._advanceOneWeek();
-        else this._skipToNextMatch();
-      });
-    }
+    this._renderBulletinHistoryList(
+      document.getElementById("chSocialEventHistoryBody"),
+      hist,
+    );
 
     // Wire the Previous / Next history-step buttons. Previous
     // steps to the older bulletin; Next steps to the newer one
@@ -8991,14 +14121,18 @@ class FootballSimulator {
     if (!player?.avatar || typeof AvatarGenerator === "undefined") return "";
     const clubInfo = this._resolvePlayerClub(player);
     const club = clubInfo?.name ? this._lookupClubByName(clubInfo.name) : null;
-    const jersey = club?.jerseyColor || this.playerTeam?.jerseyColor || "#888888";
-    return AvatarGenerator.createSVG(player.avatar, 76, this._jerseyFor(player, jersey));
+    const jersey =
+      club?.jerseyColor || this.playerTeam?.jerseyColor || "#888888";
+    return AvatarGenerator.createSVG(
+      player.avatar,
+      76,
+      this._jerseyFor(player, jersey),
+    );
   }
 
   // Apply a bulletin's morale effects to its scoped player(s) and
   // persist the team. Returns the list of { player, delta } so the
-  // caller can surface deltas in the debug panel. Used by both the
-  // normal render and the Skip-to-Next-Match flash-through.
+  // caller can surface deltas in the debug panel.
   _applyBulletinEffects(event) {
     const affected = [];
     if (!event) return affected;
@@ -9006,6 +14140,7 @@ class FootballSimulator {
       if (!p) return;
       const before = p.moraleScore;
       this._applyPersonality(p, event.eventType);
+      this._applyBulletinCustomEffects(event, p);
       affected.push({ player: p, delta: (p.moraleScore || 0) - (before || 0) });
     };
     if (event.scope === "player") record(event.player);
@@ -9019,75 +14154,62 @@ class FootballSimulator {
     return affected;
   }
 
-  // Skip-to-Next-Match: drain the queued social events one by one,
-  // flashing each headline briefly on a full-screen overlay, then
-  // land on the Next Match preview. Each skipped bulletin still
-  // applies its morale effect + logs into history — the user just
-  // doesn't read each story in full.
-  _skipToNextMatch() {
-    this._ensureEventQueue();
-    if (!this.eventQueue.length) return;
+  _applyBulletinCustomEffects(event, player) {
+    if (!event || !player) return;
+    const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
+    const effects = event.effects || {};
 
-    // Pull all leading social events; the next match marker (if
-    // any) stays in the queue so the user lands on it at the end.
-    const socials = [];
-    while (this.eventQueue.length && this.eventQueue[0].type === "social") {
-      socials.push(this.eventQueue.shift().event);
+    if (Number.isFinite(effects.reputationDelta)) {
+      player.reputationModifier = clamp(
+        Number(player.reputationModifier || 0) + effects.reputationDelta,
+        -12,
+        12,
+      );
+    }
+    if (Number.isFinite(effects.commercialDelta)) {
+      player.commercialAppeal = clamp(
+        Number(player.commercialAppeal ?? 50) + effects.commercialDelta,
+        0,
+        100,
+      );
+    }
+    if (Number.isFinite(effects.mediaPressureDelta)) {
+      player.mediaPressure = clamp(
+        Number(player.mediaPressure || 0) + effects.mediaPressureDelta,
+        0,
+        100,
+      );
+    }
+    if (
+      Number.isFinite(effects.professionalismDelta) &&
+      player.personality?.traits &&
+      Number.isFinite(player.personality.traits.professionalism)
+    ) {
+      player.personality.traits.professionalism = clamp(
+        player.personality.traits.professionalism +
+          effects.professionalismDelta,
+        0,
+        100,
+      );
     }
 
-    const overlay = document.getElementById("bsOverlay");
-    const iconEl = document.getElementById("bsIcon");
-    const catEl = document.getElementById("bsCategory");
-    const headEl = document.getElementById("bsHeadline");
-    const fillEl = document.getElementById("bsProgressFill");
-    const statusEl = document.getElementById("bsStatus");
-
-    const finish = () => {
-      overlay?.classList.remove("active");
-      overlay?.setAttribute("aria-hidden", "true");
-      // Now consume the match marker (if there is one) and land on the preview.
-      const next = this.eventQueue.shift();
-      if (next && next.type === "match") {
-        this._navigateTo("⚽ Next Match", () => {
-          this._setClubhouseView("next-match");
-          this._renderNextMatchView();
-        });
-      }
-    };
-
-    if (!socials.length) {
-      finish();
-      return;
+    if (
+      event.absence &&
+      !(player.absence && (player.absence.matchesRemaining || 0) > 0) &&
+      !(player.injury && (player.injury.daysRemaining || 0) > 0) &&
+      !(player.suspension && (player.suspension.matchesRemaining || 0) > 0)
+    ) {
+      const matches = Math.max(1, Math.round(event.absence.matches || 1));
+      player.absence = {
+        matchesRemaining: matches,
+        reason: event.absence.reason || event.headline || "unavailable",
+        category: event.absence.category || "personal",
+        headline: event.headline || "",
+      };
     }
-
-    overlay?.classList.add("active");
-    overlay?.setAttribute("aria-hidden", "false");
-    if (statusEl)
-      statusEl.textContent = `Advancing to next match · ${socials.length} bulletin${socials.length === 1 ? "" : "s"}`;
-
-    const PER_EVENT = 550; // ms each bulletin flashes
-    let idx = 0;
-    const showNext = () => {
-      if (idx >= socials.length) {
-        setTimeout(finish, 250);
-        return;
-      }
-      const ev = socials[idx];
-      this._applyBulletinEffects(ev);
-      this._appendBulletinHistory(ev);
-
-      if (iconEl) iconEl.textContent = ev.icon || "📰";
-      if (catEl) catEl.textContent = (ev.category || "").toUpperCase();
-      if (headEl) headEl.textContent = ev.headline;
-      if (fillEl) fillEl.style.width = `${((idx + 1) / socials.length) * 100}%`;
-
-      idx++;
-      setTimeout(showNext, PER_EVENT);
-    };
-    showNext();
   }
 
-  // ── Bulletin history (persistent, last 50) ─────────────────────
+  // ── Bulletin history (persistent, last 100) ────────────────────
   _loadBulletinHistory() {
     try {
       const raw = window.localStorage?.getItem("fsim:1:bulletins");
@@ -9100,7 +14222,7 @@ class FootballSimulator {
     try {
       window.localStorage?.setItem(
         "fsim:1:bulletins",
-        JSON.stringify(arr.slice(-50)),
+        JSON.stringify(arr.slice(-100)),
       );
     } catch (e) {}
   }
@@ -9171,10 +14293,11 @@ class FootballSimulator {
         (today == null || inj.startDate === today)
       ) {
         const sev = inj.severity || "minor";
+        const daysText = this._injuryDaysText(inj);
         const flavor =
           sev === "minor"
             ? `Still available, but carrying a ${inj.description?.toLowerCase() || "knock"}.`
-            : `Out for ${inj.daysRemaining} day${inj.daysRemaining === 1 ? "" : "s"}.`;
+            : `Out for ${daysText}.`;
         this._appendBulletinHistory({
           id: `injury:${p.id}:${inj.startDate || ""}`,
           category: "medical",
@@ -9301,7 +14424,7 @@ class FootballSimulator {
       for (const player of club.players) {
         if (!player || player.isGhost) continue;
         if (player.transferListed?.status !== "listed") continue;
-        const key = `${club.clubName || ""}:${player.id}`;
+        const key = `${this._clubTransferName(club)}:${player.id}`;
         if (pending.has(key)) continue;
         out.push({ player, club, scope });
       }
@@ -9313,6 +14436,27 @@ class FootballSimulator {
     return out;
   }
 
+  // Split a candidate pool so league AND non-league (world) clubs are
+  // both represented on the transfer list. Without this, the listing
+  // score (which rewards low overall) lets the user's lower-tier league
+  // crowd out the higher-rated world clubs entirely. Alternates league /
+  // world picks, each side taken in descending score order, with
+  // automatic spillover when one side has fewer candidates.
+  _pickTransferListingMix(candidates, limit) {
+    const byScore = (a, b) => b.score - a.score;
+    const lg = candidates.filter((c) => c.scope !== "world").sort(byScore);
+    const wd = candidates.filter((c) => c.scope === "world").sort(byScore);
+    const picks = [];
+    let li = 0,
+      wi = 0;
+    while (picks.length < limit && (li < lg.length || wi < wd.length)) {
+      if (li < lg.length) picks.push(lg[li++]);
+      if (picks.length >= limit) break;
+      if (wi < wd.length) picks.push(wd[wi++]);
+    }
+    return picks;
+  }
+
   _seedTransferListedMarket(limit = 12) {
     if (typeof GameStorage === "undefined") return [];
     const league = GameStorage.loadLeague() || [];
@@ -9320,15 +14464,24 @@ class FootballSimulator {
     const candidates = [];
     const pushClub = (club, scope) => {
       if (!club || club.isUserClub || !Array.isArray(club.players)) return;
+      if (!this._isTransferWindowOpen(null, club)) return;
       const existing = club.players.filter(
         (p) => p?.transferListed?.status === "listed",
       ).length;
       if (existing >= 2 || club.players.length <= 16) return;
       club.players
-        .filter((p) => p && !p.isGhost && !p.transferListed)
+        .filter(
+          (p) =>
+            p &&
+            !p.isGhost &&
+            !p.transferListed &&
+            !this._playerTransferCooldownInfo(p).blocked,
+        )
         .forEach((player) => {
           const age = player.age || 24;
-          const ovr = Math.round(player.overall || this.calculateOverall(player) || 60);
+          const ovr = Math.round(
+            player.overall || this.calculateOverall(player) || 60,
+          );
           const wage = player.contract?.wage || 0;
           const score =
             (age >= 29 ? 22 : age >= 26 ? 10 : 0) +
@@ -9339,11 +14492,10 @@ class FootballSimulator {
         });
     };
     league.forEach((club) => pushClub(club, "league"));
-    world.slice(0, 80).forEach((club) => pushClub(club, "world"));
-    candidates.sort((a, b) => b.score - a.score);
+    world.forEach((club) => pushClub(club, "world"));
     let changedLeague = false;
     let changedWorld = false;
-    for (const rec of candidates.slice(0, limit)) {
+    for (const rec of this._pickTransferListingMix(candidates, limit)) {
       const value = this._estimatePlayerValue(rec.player);
       const askMult = 0.85 + Math.random() * 0.35;
       rec.player.transferListed = {
@@ -9361,7 +14513,8 @@ class FootballSimulator {
       else changedLeague = true;
     }
     if (changedLeague) GameStorage.saveLeague(league);
-    if (changedWorld && GameStorage.saveWorldClubs) GameStorage.saveWorldClubs(world);
+    if (changedWorld && GameStorage.saveWorldClubs)
+      GameStorage.saveWorldClubs(world);
     return this._collectTransferListedPlayers();
   }
 
@@ -9388,15 +14541,24 @@ class FootballSimulator {
     const candidates = [];
     const pushClub = (club, scope) => {
       if (!club || club.isUserClub || !Array.isArray(club.players)) return;
+      if (!this._isTransferWindowOpen(null, club)) return;
       const listed = club.players.filter(
         (p) => p?.transferListed?.status === "listed",
       ).length;
       if (listed >= 2 || club.players.length <= 16) return;
       club.players
-        .filter((p) => p && !p.isGhost && !p.transferListed)
+        .filter(
+          (p) =>
+            p &&
+            !p.isGhost &&
+            !p.transferListed &&
+            !this._playerTransferCooldownInfo(p).blocked,
+        )
         .forEach((player) => {
           const age = player.age || 24;
-          const ovr = Math.round(player.overall || this.calculateOverall(player) || 60);
+          const ovr = Math.round(
+            player.overall || this.calculateOverall(player) || 60,
+          );
           const wage = player.contract?.wage || 0;
           candidates.push({
             club,
@@ -9411,10 +14573,9 @@ class FootballSimulator {
         });
     };
     (league || []).forEach((club) => pushClub(club, "league"));
-    world.slice(0, 80).forEach((club) => pushClub(club, "world"));
-    candidates.sort((a, b) => b.score - a.score);
+    world.forEach((club) => pushClub(club, "world"));
     let changedWorld = false;
-    for (const rec of candidates.slice(0, addCount)) {
+    for (const rec of this._pickTransferListingMix(candidates, addCount)) {
       const value = this._estimatePlayerValue(rec.player);
       const askMult = 0.85 + Math.random() * 0.35;
       rec.player.transferListed = {
@@ -9430,71 +14591,198 @@ class FootballSimulator {
       };
       if (rec.scope === "world") changedWorld = true;
     }
-    if (changedWorld && GameStorage.saveWorldClubs) GameStorage.saveWorldClubs(world);
+    if (changedWorld && GameStorage.saveWorldClubs)
+      GameStorage.saveWorldClubs(world);
   }
 
-  // Search → Players — full CM-style attribute grid, matching the
-  // Squad view's Attributes tab. Supports all/free/listed market
-  // modes while carrying seller context for transfer-listed rows.
-  _renderSearchPlayers(body) {
-    const mode = this._searchPlayersMode || "all";
-    let listedRecords = [];
-    let freePool =
-      mode === "listed"
-        ? []
-        : typeof GameStorage !== "undefined"
-          ? GameStorage.loadFreeAgents()
-          : [];
-    if (mode === "listed" || mode === "all") {
-      listedRecords = this._ensureTransferListedMarket();
-    }
+  // Every named, non-ghost player at every club except the user's.
+  // Records: { player (canonical), club, scope }.
+  _collectAllPlayers() {
+    if (typeof GameStorage === "undefined") return [];
+    const out = [];
+    const seen = new Set();
+    const pushClub = (club, scope) => {
+      if (!club || club.isUserClub || !Array.isArray(club.players)) return;
+      for (const player of club.players) {
+        if (!player || player.isGhost || player.id == null) continue;
+        if (seen.has(player.id)) continue;
+        seen.add(player.id);
+        out.push({ player, club, scope });
+      }
+    };
+    (GameStorage.loadLeague() || []).forEach((c) => pushClub(c, "league"));
+    (GameStorage.loadWorldClubs?.() || []).forEach((c) => pushClub(c, "world"));
+    return out;
+  }
+
+  // Free-agent pool — generated + cached on first use.
+  _searchFreeAgentPool() {
+    if (typeof GameStorage === "undefined") return [];
+    let pool = GameStorage.loadFreeAgents() || [];
     if (
-      mode !== "listed" &&
-      (!freePool || !freePool.length) &&
+      (!pool || !pool.length) &&
       typeof Team !== "undefined" &&
       Team.createFreeAgentsPool
     ) {
-      const mgr =
-        typeof GameStorage !== "undefined" ? GameStorage.loadManager() : null;
-      const nation = mgr?.nation ? getNationByCode(mgr.nation) : null;
-      freePool = Team.createFreeAgentsPool(nation, 60);
-      if (typeof GameStorage !== "undefined") GameStorage.saveFreeAgents(freePool);
+      const mgr = GameStorage.loadManager?.() || null;
+      const nation =
+        mgr?.nation && typeof getNationByCode === "function"
+          ? getNationByCode(mgr.nation)
+          : null;
+      pool = Team.createFreeAgentsPool(nation, 60);
+      GameStorage.saveFreeAgents(pool);
     }
-    const listedPool = listedRecords.map((rec) => ({
-      ...rec.player,
-      _marketType: "listed",
-      _sellingClubName: rec.club?.clubName || "",
-      _sellingClubScope: rec.scope || "league",
-      _askingPrice:
-        rec.player.transferListed?.askingPrice ||
-        this._estimatePlayerValue(rec.player),
-    }));
-    const freeDisplayPool = (freePool || []).map((p) => ({
-      ...p,
-      _marketType: "free",
-    }));
-    const pool =
-      mode === "listed"
-        ? listedPool
-        : mode === "all"
-          ? freeDisplayPool.concat(listedPool)
-          : freeDisplayPool;
-    if (!pool || !pool.length) {
-      body.innerHTML = `
-        <div class="ch-search-player-filter ch-squad-tabs">
-          <button class="ch-squad-tab ${mode === "all" ? "active" : ""}" data-player-filter="all">All</button>
-          <button class="ch-squad-tab ${mode === "free" ? "active" : ""}" data-player-filter="free">Free Agents</button>
-          <button class="ch-squad-tab ${mode === "listed" ? "active" : ""}" data-player-filter="listed">Transfer Listed</button>
-        </div>
-        <div class="tm-hist-empty">${mode === "listed" ? "No transfer-listed players available." : mode === "all" ? "No market players available." : "No free agents available."}</div>`;
-      body.querySelectorAll("[data-player-filter]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          this._searchPlayersMode = btn.dataset.playerFilter || "free";
-          this._renderSearchPlayers(body);
-        });
+    return pool || [];
+  }
+
+  // True when a display-record player passes the active filter bar.
+  _matchesSearchFilter(p, F) {
+    if (!F) return true;
+    if (
+      F.name &&
+      !String(p.name || "").toLowerCase().includes(F.name.toLowerCase())
+    )
+      return false;
+    if (F.pos && (p.naturalPosition || p.position) !== F.pos) return false;
+    if (F.minOvr) {
+      const ovr = Math.round(p.overall || this.calculateOverall(p) || 60);
+      if (ovr < F.minOvr) return false;
+    }
+    if (F.minAge && (p.age || 0) < F.minAge) return false;
+    if (F.maxAge && (p.age || 0) > F.maxAge) return false;
+    if (
+      F.nation &&
+      !String(p.nationality || "")
+        .toLowerCase()
+        .includes(F.nation.toLowerCase())
+    )
+      return false;
+    if (F.maxValueM && (p._estValue || 0) > F.maxValueM * 1_000_000)
+      return false;
+    return true;
+  }
+
+  // The filter-bar markup. Inputs carry data-pf="<field>".
+  _searchFilterBarHTML(F) {
+    const POS = ["GK","CB","LB","RB","LWB","RWB","CDM","CM","CAM","LM","RM","LW","RW","ST","CF"];
+    const esc = (v) => (v == null ? "" : String(v).replace(/"/g, "&quot;"));
+    const posOpts =
+      `<option value="">Any position</option>` +
+      POS.map(
+        (x) =>
+          `<option value="${x}"${F.pos === x ? " selected" : ""}>${x}</option>`,
+      ).join("");
+    return `
+      <div class="ch-pf-bar">
+        <input class="ch-pf-in ch-pf-name" data-pf="name" type="text"
+               placeholder="Search name" value="${esc(F.name)}">
+        <select class="ch-pf-in ch-pf-sel" data-pf="pos">${posOpts}</select>
+        <input class="ch-pf-in ch-pf-num" data-pf="minOvr" type="number"
+               min="1" max="99" placeholder="Min OVR" value="${esc(F.minOvr)}">
+        <input class="ch-pf-in ch-pf-num" data-pf="minAge" type="number"
+               min="14" max="45" placeholder="Min age" value="${esc(F.minAge)}">
+        <input class="ch-pf-in ch-pf-num" data-pf="maxAge" type="number"
+               min="14" max="45" placeholder="Max age" value="${esc(F.maxAge)}">
+        <input class="ch-pf-in ch-pf-nat" data-pf="nation" type="text"
+               placeholder="Nationality" value="${esc(F.nation)}">
+        <input class="ch-pf-in ch-pf-num" data-pf="maxValueM" type="number"
+               min="0" step="0.5" placeholder="Max £m" value="${esc(F.maxValueM)}">
+        <button class="ch-pf-clear" type="button">Clear</button>
+      </div>`;
+  }
+
+  // Search → Players — full CM-style attribute grid with a filter bar.
+  // Modes: all (every non-user club player + free agents, paginated),
+  // free (free agents), listed (transfer-listed). Renders the static
+  // shell (tabs + filter bar) once; the results list re-renders on its
+  // own so typing in the filter bar never loses input focus.
+  _renderSearchPlayers(body) {
+    const mode = this._searchPlayersMode || "all";
+    if (!this._searchFilters) this._searchFilters = {};
+    this._searchPlayersBody = body;
+    this._searchDisplayCache = null; // fresh pool on (re-)entry / tab switch
+
+    body.innerHTML =
+      `<div class="ch-search-player-filter ch-squad-tabs">
+         <button class="ch-squad-tab ${mode === "all" ? "active" : ""}" data-player-filter="all">All</button>
+         <button class="ch-squad-tab ${mode === "free" ? "active" : ""}" data-player-filter="free">Free Agents</button>
+         <button class="ch-squad-tab ${mode === "listed" ? "active" : ""}" data-player-filter="listed">Transfer Listed</button>
+       </div>` +
+      this._searchFilterBarHTML(this._searchFilters) +
+      `<div class="ch-pf-results"></div>`;
+
+    body.querySelectorAll("[data-player-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._searchPlayersMode = btn.dataset.playerFilter || "free";
+        this._searchPlayersPage = 0;
+        this._renderSearchPlayers(body);
       });
-      return;
+    });
+    body.querySelectorAll("[data-pf]").forEach((el) => {
+      const evt = el.tagName === "SELECT" ? "change" : "input";
+      el.addEventListener(evt, () => {
+        const k = el.dataset.pf;
+        const raw = el.value.trim();
+        if (k === "name" || k === "pos" || k === "nation") {
+          this._searchFilters[k] = raw;
+        } else {
+          this._searchFilters[k] = raw === "" ? null : Number(raw);
+        }
+        this._searchPlayersPage = 0;
+        this._renderSearchPlayerList();
+      });
+    });
+    body.querySelector(".ch-pf-clear")?.addEventListener("click", () => {
+      this._searchFilters = {};
+      this._searchPlayersPage = 0;
+      this._renderSearchPlayers(body);
+    });
+
+    this._renderSearchPlayerList();
+  }
+
+  // Re-renders only the results block (count + grid + pager).
+  _renderSearchPlayerList() {
+    const body = this._searchPlayersBody;
+    const container = body && body.querySelector(".ch-pf-results");
+    if (!container) return;
+    const mode = this._searchPlayersMode || "all";
+    const F = this._searchFilters || {};
+    const PAGE_SIZE = 50;
+
+    // Build (and cache, per mode) the display-record pool.
+    if (!this._searchDisplayCache || this._searchDisplayCache.mode !== mode) {
+      const records = [];
+      if (mode === "listed") {
+        this._ensureTransferListedMarket().forEach((r) => records.push(r));
+      } else {
+        if (mode === "all") {
+          this._collectAllPlayers().forEach((r) => records.push(r));
+        }
+        this._searchFreeAgentPool().forEach((p) =>
+          records.push({ player: p, club: null, scope: "free" }),
+        );
+      }
+      const rows = records.map((r) => {
+        const p = r.player;
+        const listed = p.transferListed?.status === "listed";
+        const est = this._estimatePlayerValue(p);
+        return {
+          ...p,
+          _player: p,
+          _marketType: r.club ? (listed ? "listed" : "club") : "free",
+          _club: r.club || null,
+          _sellingClubName: r.club ? this._clubTransferName(r.club) : "",
+          _sellingClubScope: r.scope || (r.club ? "league" : "free"),
+          _askingPrice: listed ? p.transferListed.askingPrice || est : 0,
+          _estValue: est,
+        };
+      });
+      this._searchDisplayCache = { mode, rows };
     }
+    const allDisplay = this._searchDisplayCache.rows;
+    const filtered = allDisplay.filter((p) => this._matchesSearchFilter(p, F));
+
     // Match the Squad-view Attributes column set so cells align
     // perfectly with the existing .ch-squad-list grid template.
     const COLS = [
@@ -9551,10 +14839,12 @@ class FootballSimulator {
         if (key === "name") {
           const flag = p.flag ? `<span class="csc-flag">${p.flag}</span>` : "";
           const status = this._playerStatusIcons(p);
-          const club = p._marketType === "listed" && p._sellingClubName
-            ? `<span class="csc-sub">${p._sellingClubName} · Asking £${this._fmtMoney(p._askingPrice || 0)}</span>`
-            : "";
-          return `<span class="csc-name player-link" data-player-id="${p.id}" data-market-type="${p._marketType || "free"}" data-club-name="${p._sellingClubName || ""}" data-club-scope="${p._sellingClubScope || ""}">${flag}${p.name}${status}${club}</span>`;
+          let sub = "";
+          if (p._marketType === "listed" && p._sellingClubName)
+            sub = `<span class="csc-sub">${p._sellingClubName} · Asking £${this._fmtMoney(p._askingPrice || 0)}</span>`;
+          else if (p._marketType === "club" && p._sellingClubName)
+            sub = `<span class="csc-sub">${p._sellingClubName} · Est £${this._fmtMoney(p._estValue || 0)}</span>`;
+          return `<span class="csc-name player-link" data-player-id="${p.id}" data-market-type="${p._marketType || "free"}" data-club-name="${p._sellingClubName || ""}" data-club-scope="${p._sellingClubScope || ""}">${flag}${p.name}${status}${sub}</span>`;
         }
         if (key === "pos")
           return `<span class="csc-pos">${this._positionDisplay(p)}</span>`;
@@ -9566,17 +14856,15 @@ class FootballSimulator {
         return `<span class="csc-att csc-ovr ${attTone(ovr)}">${ovr}</span>`;
       }
       if (group === "form") {
-        if (p._marketType === "listed") {
+        if (p._marketType === "listed")
           return `<span class="csc-att csc-form att-good" title="Asking price">£${this._fmtMoney(p._askingPrice || 0)}</span>`;
-        }
-        // Free agents have no match history; show "-" until
-        // (one day) we track scout reports / trial matches.
+        if (p._marketType === "club")
+          return `<span class="csc-att csc-form att-ok" title="Estimated value">£${this._fmtMoney(p._estValue || 0)}</span>`;
         const list = Array.isArray(p.formRatings)
           ? p.formRatings.slice(-5)
           : [];
-        if (!list.length) {
+        if (!list.length)
           return `<span class="csc-att csc-form att-na" title="No match data">-</span>`;
-        }
         const display = list.map((r) => Math.round(r)).join("-");
         const latest = list[list.length - 1];
         const avg = this._averageForm(p);
@@ -9585,8 +14873,7 @@ class FootballSimulator {
       }
       const v = typeof p[key] === "number" ? Math.round(p[key]) : null;
       const dim = group === "gk" && p.position !== "GK" ? " csc-dim" : "";
-      const display = v == null ? "-" : v;
-      return `<span class="csc-att ${attTone(v)}${dim}">${display}</span>`;
+      return `<span class="csc-att ${attTone(v)}${dim}">${v == null ? "-" : v}</span>`;
     };
 
     // Sort state — persists across re-renders. Default: OVR desc.
@@ -9594,24 +14881,23 @@ class FootballSimulator {
       this._searchPlayersSort = { key: "ovr", dir: "desc" };
     const sortKey = this._searchPlayersSort.key;
     const sortDir = this._searchPlayersSort.dir;
-    // Map sort key → comparable value. Strings get string compare;
-    // numbers (and form's latest rating) numeric compare.
     const sortVal = (p) => {
       if (sortKey === "name") return (p.name || "").toLowerCase();
       if (sortKey === "pos") return this._positionDisplay(p) || "";
-      if (sortKey === "num") return p.number ?? Infinity; // unsigned → bottom
+      if (sortKey === "num") return p.number ?? Infinity;
       if (sortKey === "age") return p.age ?? -Infinity;
       if (sortKey === "ovr")
         return Math.round(p.overall || this.calculateOverall(p) || 60);
       if (sortKey === "form") {
         if (p._marketType === "listed") return p._askingPrice || -Infinity;
+        if (p._marketType === "club") return p._estValue || -Infinity;
         const list = Array.isArray(p.formRatings) ? p.formRatings : [];
         return list.length ? list[list.length - 1] : -Infinity;
       }
       const v = p[sortKey];
       return typeof v === "number" ? v : -Infinity;
     };
-    const sorted = pool.slice().sort((a, b) => {
+    const sorted = filtered.slice().sort((a, b) => {
       const va = sortVal(a),
         vb = sortVal(b);
       if (va === vb) return 0;
@@ -9619,6 +14905,21 @@ class FootballSimulator {
         typeof va === "string" ? va.localeCompare(vb) : va < vb ? -1 : 1;
       return sortDir === "asc" ? cmp : -cmp;
     });
+
+    // Paginate.
+    const totalPages = Math.max(1, Math.ceil(sorted.length / PAGE_SIZE));
+    const page = Math.min(
+      Math.max(0, this._searchPlayersPage || 0),
+      totalPages - 1,
+    );
+    this._searchPlayersPage = page;
+    const pageRows = sorted.slice(
+      page * PAGE_SIZE,
+      page * PAGE_SIZE + PAGE_SIZE,
+    );
+
+    // id → display-record lookup for the player-link resolver.
+    this._searchRecById = new Map(sorted.map((p) => [String(p.id), p]));
 
     const headerHtml =
       `<div class="ch-squad-head">` +
@@ -9637,24 +14938,22 @@ class FootballSimulator {
       );
     };
 
-    body.innerHTML = `
-      <div class="ch-search-player-filter ch-squad-tabs">
-        <button class="ch-squad-tab ${mode === "all" ? "active" : ""}" data-player-filter="all">All</button>
-        <button class="ch-squad-tab ${mode === "free" ? "active" : ""}" data-player-filter="free">Free Agents</button>
-        <button class="ch-squad-tab ${mode === "listed" ? "active" : ""}" data-player-filter="listed">Transfer Listed</button>
-      </div>
-      <div class="ch-squad-list">${headerHtml}${sorted.map(rowHtml).join("")}</div>`;
+    const countLine = `<div class="ch-pf-count">${sorted.length} player${sorted.length === 1 ? "" : "s"}${sorted.length !== allDisplay.length ? ` of ${allDisplay.length}` : ""}</div>`;
+    const listHtml = pageRows.length
+      ? `<div class="ch-squad-list">${headerHtml}${pageRows.map(rowHtml).join("")}</div>`
+      : `<div class="tm-hist-empty">${allDisplay.length ? "No players match your filters." : "No players available."}</div>`;
+    const pagerHtml =
+      totalPages > 1
+        ? `<div class="ch-pf-pager">
+             <button class="ch-pf-prev" type="button" ${page === 0 ? "disabled" : ""}>‹ Prev</button>
+             <span>Page ${page + 1} / ${totalPages}</span>
+             <button class="ch-pf-next" type="button" ${page >= totalPages - 1 ? "disabled" : ""}>Next ›</button>
+           </div>`
+        : "";
+    container.innerHTML = countLine + listHtml + pagerHtml;
 
-    body.querySelectorAll("[data-player-filter]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        this._searchPlayersMode = btn.dataset.playerFilter || "free";
-        this._renderSearchPlayers(body);
-      });
-    });
-
-    // Wire column-header click → toggle sort. First click on a new
-    // column starts ascending; clicking the active column flips.
-    body.querySelectorAll(".csh-sortable").forEach((el) => {
+    // Wire column-header click → toggle sort.
+    container.querySelectorAll(".csh-sortable").forEach((el) => {
       el.addEventListener("click", () => {
         const k = el.dataset.sortKey;
         if (this._searchPlayersSort.key === k) {
@@ -9663,42 +14962,40 @@ class FootballSimulator {
         } else {
           this._searchPlayersSort = { key: k, dir: "asc" };
         }
-        this._renderSearchPlayers(body);
+        this._renderSearchPlayerList();
       });
     });
 
-    // Wire player-name click → open Player Details. Free agents
-    // get the Offer Contract footer; their lookup is the search
-    // pool so the right object reference (with contract state)
-    // is opened.
+    // Wire pagination.
+    container.querySelector(".ch-pf-prev")?.addEventListener("click", () => {
+      this._searchPlayersPage = Math.max(0, (this._searchPlayersPage || 0) - 1);
+      this._renderSearchPlayerList();
+    });
+    container.querySelector(".ch-pf-next")?.addEventListener("click", () => {
+      this._searchPlayersPage = (this._searchPlayersPage || 0) + 1;
+      this._renderSearchPlayerList();
+    });
+
+    // Wire player-name click → Player Details. Free agents get the
+    // Offer Contract footer; club players (listed or not) get the
+    // Make Bid action with their club as the seller.
     this._wirePlayerLinks(
-      body,
-      (id, dataset) => {
-        const idStr = String(id);
-        if (dataset.marketType === "listed") {
-          const rec = listedRecords.find(
-            (x) =>
-              String(x.player.id) === idStr &&
-              (x.club?.clubName || "") === (dataset.clubName || ""),
-          );
-          return rec?.player || null;
-        }
-        return (freePool || []).find((x) => String(x.id) === idStr) || null;
+      container,
+      (id) => {
+        const rec = this._searchRecById.get(String(id));
+        return rec ? rec._player : null;
       },
       {
-        canOfferContract: mode === "free",
-        resolveOptions: (_id, dataset) => {
-          if (dataset.marketType !== "listed") {
-            return { canOfferContract: true };
-          }
-          const rec = listedRecords.find(
-            (x) =>
-              String(x.player.id) === String(_id) &&
-              (x.club?.clubName || "") === (dataset.clubName || ""),
-          );
-          return rec
-            ? { sellingClub: rec.club, sellingClubScope: rec.scope || "league" }
-            : {};
+        resolveOptions: (id) => {
+          const rec = this._searchRecById.get(String(id));
+          if (!rec) return {};
+          if (rec._marketType === "free") return { canOfferContract: true };
+          if (rec._club)
+            return {
+              sellingClub: rec._club,
+              sellingClubScope: rec._sellingClubScope || "league",
+            };
+          return {};
         },
       },
     );
@@ -9722,7 +15019,7 @@ class FootballSimulator {
     const footer = document.getElementById("chPlayerDetailFooter");
     if (!body) return;
     if (titleEl) titleEl.textContent = player.name;
-    body.innerHTML = this._buildPlayerDetailHTML(player);
+    body.innerHTML = this._buildPlayerDetailHTML(player, opts);
     this._wirePerformancePagination(player);
 
     // Show / hide Offer Contract button + wire it.
@@ -9737,7 +15034,10 @@ class FootballSimulator {
         this._openContractOfferView(player),
       );
     }
-    if (!opts.canOfferContract && !opts.sellingClub) {
+    const isOwnSeniorPlayer = (this.playerTeam?.players || []).some((p) =>
+      this._samePlayerRecord(p, player),
+    );
+    if (!opts.canOfferContract && !opts.sellingClub && isOwnSeniorPlayer) {
       this._appendOwnSeniorPlayerActions(body, player, {
         onTransferList: () => {
           this._renderPlayerDetailView(player, opts);
@@ -9765,7 +15065,8 @@ class FootballSimulator {
 
   _appendTransferBidAction(body, player, sellingClub, opts = {}) {
     if (!body || !player || !sellingClub) return;
-    const asking = player.transferListed?.askingPrice || this._estimatePlayerValue(player);
+    const asking =
+      player.transferListed?.askingPrice || this._estimatePlayerValue(player);
     const actionBar = document.createElement("div");
     actionBar.className = "ch-contract-actions";
     actionBar.innerHTML = `
@@ -9773,9 +15074,30 @@ class FootballSimulator {
         Make Bid · £${this._fmtMoney(asking)}
       </button>`;
     body.appendChild(actionBar);
-    actionBar.querySelector("#chTransferBidBtn")?.addEventListener("click", () => {
-      this._openTransferBidView(player, sellingClub, opts.sellingClubScope || "league");
-    });
+    actionBar
+      .querySelector("#chTransferBidBtn")
+      ?.addEventListener("click", () => {
+        this._openTransferBidView(
+          player,
+          sellingClub,
+          opts.sellingClubScope || "league",
+        );
+      });
+  }
+
+  _injuryDaysDisplay(injuryOrDays) {
+    const raw =
+      typeof injuryOrDays === "number"
+        ? injuryOrDays
+        : injuryOrDays?.daysRemaining;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return Math.max(1, Math.ceil(n));
+  }
+
+  _injuryDaysText(injuryOrDays) {
+    const d = this._injuryDaysDisplay(injuryOrDays);
+    return `${d} day${d === 1 ? "" : "s"}`;
   }
 
   // Tiny inline status badges shown at the end of a player's name
@@ -9786,13 +15108,14 @@ class FootballSimulator {
     const parts = [];
     if (p.injury && p.injury.daysRemaining > 0) {
       const inj = p.injury;
+      const days = this._injuryDaysDisplay(inj);
       const isMinor = inj.severity === "minor";
       const tip =
         (inj.description || "Injury") +
-        ` · ${inj.daysRemaining}d` +
+        ` · ${days}d` +
         (isMinor ? " (still available)" : " remaining");
       parts.push(
-        `<span class="csc-stat stat-injury${isMinor ? " stat-injury-minor" : ""}" title="${tip}">🤕 ${inj.daysRemaining}d</span>`,
+        `<span class="csc-stat stat-injury${isMinor ? " stat-injury-minor" : ""}" title="${tip}">🤕 ${days}d</span>`,
       );
     }
     if (p.suspension && p.suspension.matchesRemaining > 0) {
@@ -9801,8 +15124,16 @@ class FootballSimulator {
         `<span class="csc-stat stat-suspended" title="Suspended · ${m} match${m === 1 ? "" : "es"}">🟥 ${m}m</span>`,
       );
     }
+    if (p.absence && p.absence.matchesRemaining > 0) {
+      const m = p.absence.matchesRemaining;
+      const reason = p.absence.reason || "Unavailable";
+      parts.push(
+        `<span class="csc-stat stat-warn" title="${reason} · ${m} match${m === 1 ? "" : "es"}">🗓️ ${m}m</span>`,
+      );
+    }
     if (p.transferListed?.status === "listed") {
-      const asking = p.transferListed.askingPrice || this._estimatePlayerValue(p);
+      const asking =
+        p.transferListed.askingPrice || this._estimatePlayerValue(p);
       parts.push(
         `<span class="csc-stat stat-warn" title="Transfer listed · £${this._fmtMoney(asking)}">TL</span>`,
       );
@@ -9824,6 +15155,7 @@ class FootballSimulator {
     if (!p) return "";
     if (p.suspension && p.suspension.matchesRemaining > 0)
       return "is-suspended";
+    if (p.absence && p.absence.matchesRemaining > 0) return "is-suspended";
     if (p.injury && p.injury.daysRemaining > 0 && p.injury.severity !== "minor")
       return "is-injured";
     if (p.injury && p.injury.daysRemaining > 0) return "is-injured-minor";
@@ -9836,6 +15168,7 @@ class FootballSimulator {
   //   (minor injuries are "carrying a knock — still available")
   _isPlayerUnavailable(p) {
     if (!p) return false;
+    if (p.absence && (p.absence.matchesRemaining || 0) > 0) return true;
     if (p.suspension && (p.suspension.matchesRemaining || 0) > 0) return true;
     if (
       p.injury &&
@@ -9858,8 +15191,11 @@ class FootballSimulator {
       if (p.suspension?.matchesRemaining > 0) {
         const m = p.suspension.matchesRemaining;
         reason = `suspended (${m} match${m === 1 ? "" : "es"})`;
+      } else if (p.absence?.matchesRemaining > 0) {
+        const m = p.absence.matchesRemaining;
+        reason = `${p.absence.reason || "unavailable"} (${m} match${m === 1 ? "" : "es"})`;
       } else if (p.injury?.daysRemaining > 0) {
-        reason = `injured (${p.injury.daysRemaining}d)`;
+        reason = `injured (${this._injuryDaysDisplay(p.injury)}d)`;
       }
       out.push({ player: p, reason });
     }
@@ -9877,10 +15213,11 @@ class FootballSimulator {
     const team = this.playerTeam;
     if (!team) return [{ rule: "no-team", message: "No squad loaded." }];
 
-    const xi = team.onField || [];
+    const lineup = team.onField || [];
+    const xi = lineup.filter(Boolean);
 
     // 1. Exactly 11 in the Starting XI.
-    if (xi.length !== 11) {
+    if (lineup.length !== 11 || xi.length !== 11) {
       errors.push({
         rule: "xi-count",
         message: `Starting 11 has ${xi.length} player${xi.length === 1 ? "" : "s"} — must be exactly 11.`,
@@ -9941,7 +15278,7 @@ class FootballSimulator {
   // Returns the inner HTML for a player detail card — extracted
   // from _renderSquadDetail so both the squad overlay and the
   // dedicated player-detail view can render the same content.
-  _buildPlayerDetailHTML(player) {
+  _buildPlayerDetailHTML(player, opts = {}) {
     const ovr = Math.round(player.overall || 60);
     const ovrCls =
       ovr >= 90
@@ -9990,22 +15327,13 @@ class FootballSimulator {
     ];
     const attrLabel = (k) =>
       k.replace(/([A-Z])/g, " $1").replace(/^./, (s) => s.toUpperCase());
-    const attrColor = (v) =>
-      v >= 85
-        ? "#16A34A"
-        : v >= 70
-          ? "#86EFAC"
-          : v >= 55
-            ? "#A0A0A0"
-            : v >= 40
-              ? "#FACC15"
-              : "#EF4444";
     const attrRow = (k) => {
       const v = Math.round(player[k] || 0);
+      const trendTitle = this._attributeTrendTitle(player, k);
       return `<div class="ch-attr-row">
                         <span>${attrLabel(k)}</span>
-                        <span class="ch-attr-bar"><div style="width:${v}%;background:${attrColor(v)};"></div></span>
-                        <span class="ch-attr-val">${v}</span>
+                        <span class="ch-attr-bar" title="${trendTitle}"><div style="width:${v}%;background:${this._attributeTrendColor(player, k)};"></div></span>
+                        <span class="ch-attr-val ${this._attributeTrendClass(player, k)}" title="${trendTitle}">${v}</span>
                     </div>`;
     };
     const groupSection = (g) => `
@@ -10037,7 +15365,7 @@ class FootballSimulator {
 
     const statusChips = [];
     if (player.injury && player.injury.daysRemaining > 0) {
-      const d = player.injury.daysRemaining;
+      const d = this._injuryDaysDisplay(player.injury);
       const desc = player.injury.description || "Injury";
       const isMinorInjury = player.injury.severity === "minor";
       const cls = isMinorInjury ? "cdc-pill cdc-warn" : "cdc-pill cdc-injured";
@@ -10052,6 +15380,13 @@ class FootballSimulator {
       const m = player.suspension.matchesRemaining;
       statusChips.push(
         `<span class="cdc-pill cdc-suspended" title="${player.suspension.reason || "sent off"}">🟥 ${m}m</span>`,
+      );
+    }
+    if (player.absence && player.absence.matchesRemaining > 0) {
+      const m = player.absence.matchesRemaining;
+      const reason = player.absence.reason || "Unavailable";
+      statusChips.push(
+        `<span class="cdc-pill cdc-warn" title="${reason}">🗓️ ${m}m</span>`,
       );
     }
     if (!statusChips.length) {
@@ -10111,12 +15446,14 @@ class FootballSimulator {
     // any known roster (user squad / league / world clubs).
     // Free agents render a neutral chip; unresolved players just
     // skip the line entirely so the layout doesn't break.
-    const clubInfo = this._resolvePlayerClub(player);
+    const clubInfo = opts.clubName
+      ? { name: opts.clubName, kind: opts.clubKind || "league" }
+      : this._resolvePlayerClub(player);
     let clubLine = "";
     if (clubInfo?.kind === "free") {
       clubLine = `<div class="ch-detail-bio" style="margin-top:6px;">Plays for <span style="color:#888;">Free agent</span></div>`;
     } else if (clubInfo?.name) {
-      clubLine = `<div class="ch-detail-bio" style="margin-top:6px;">Plays for <span class="club-link" data-club-name="${clubInfo.name}">${clubInfo.name}</span></div>`;
+      clubLine = `<div class="ch-detail-bio" style="margin-top:6px;">Plays for ${this._clubLabelHTML(clubInfo.name, { size: 18 })}</div>`;
     }
 
     return `
@@ -10139,54 +15476,283 @@ class FootballSimulator {
                 `;
   }
 
-  // Walk GameStorage.loadHistory() for matches this player featured
-  // in. Returns rows newest-first with opponent / score / line stats.
-  // Only the user's matches are stored (history doesn't snapshot
-  // CPU-vs-CPU lineups), so this is empty for non-user-club players.
+  // Walk stored match rows for matches this player featured in.
+  // Senior rows come from the user's match history; academy rows come
+  // from each youth player's own lightweight youthMatchHistory.
   _getPlayerMatchHistory(player) {
     if (!player || typeof GameStorage === "undefined") return [];
     const history = GameStorage.loadHistory() || [];
     const out = [];
-    for (const h of history) {
-      const inP = h.playerLineup?.lineup?.find((l) => l.name === player.name);
-      const inC = h.cpuLineup?.lineup?.find((l) => l.name === player.name);
-      const lineup = inP || inC;
-      if (!lineup) continue;
-      const opponent = inP ? h.cpuTeam : h.playerTeam;
-      const myScore = inP ? h.playerScore : h.cpuScore;
-      const oppScore = inP ? h.cpuScore : h.playerScore;
-      out.push({
-        date: h.date,
-        opponent: opponent || "—",
-        myScore,
-        oppScore,
-        position: lineup.position,
-        minutes: lineup.minutes,
-        goals: lineup.goals,
-        assists: lineup.assists,
-        yellow: lineup.yellowCards,
-        red: lineup.redCards,
-        rating: lineup.rating,
-      });
+    const isCurrentYouth = (this.playerTeam?.youthPlayers || []).some(
+      (p) =>
+        p === player ||
+        (String(p?.id) === String(player.id) && p?.name === player.name),
+    );
+    const hasSeniorCareer = (player.career?.appearances || 0) > 0;
+    if (!isCurrentYouth || hasSeniorCareer) {
+      for (let i = history.length - 1; i >= 0; i -= 1) {
+        const h = history[i];
+        const matchesPlayer = (l) =>
+          l && (l.id === player.id || (!l.id && l.name === player.name));
+        const inP = h.playerLineup?.lineup?.find(matchesPlayer);
+        const inC = h.cpuLineup?.lineup?.find(matchesPlayer);
+        const lineup = inP || inC;
+        if (!lineup) continue;
+        // The club the player turned out for in this match — from the
+        // line-up snapshot, so a mid-season transfer is reflected.
+        const club = inP
+          ? h.playerLineup?.clubName || h.playerTeam || "—"
+          : h.cpuLineup?.clubName || h.cpuTeam || "—";
+        out.push({
+          date: h.date,
+          gameDate: h.gameDate || null,
+          seasonNo: h.seasonNo,
+          competition: h.competition || "League",
+          club,
+          position: lineup.position,
+          minutes: lineup.minutes,
+          rating: lineup.rating,
+          goals: lineup.goals,
+          assists: lineup.assists,
+          shots: lineup.shots,
+          shotsOnTarget: lineup.shotsOnTarget,
+          keyPasses: lineup.keyPasses,
+          passes: lineup.passes,
+          passesCompleted: lineup.passesCompleted,
+          crosses: lineup.crosses,
+          crossesCompleted: lineup.crossesCompleted,
+          dribbles: lineup.dribbles,
+          dribblesAttempted: lineup.dribblesAttempted,
+          tackles: lineup.tackles,
+          tacklesAttempted: lineup.tacklesAttempted,
+          interceptions: lineup.interceptions,
+          clearances: lineup.clearances,
+          aerialDuelsWon: lineup.aerialDuelsWon,
+          fouls: lineup.fouls,
+          foulsSuffered: lineup.foulsSuffered,
+          freeKicksTaken: lineup.freeKicksTaken,
+          cornersTaken: lineup.cornersTaken,
+          saves: lineup.saves,
+          distanceCovered: lineup.distanceCovered,
+          yellow: lineup.yellowCards,
+          red: lineup.redCards,
+        });
+      }
     }
-    return out.reverse();
+    (player.youthMatchHistory || []).forEach((y) => {
+      out.push({
+        date: y.date || y.gameDate || "",
+        gameDate: y.gameDate || y.date || "",
+        seasonNo: y.seasonNo,
+        competition: y.competition || "Youth League",
+        club: y.club || this._resolvePlayerClub(player)?.name || "Youth",
+        position: y.position || player.position,
+        minutes: y.minutes || 0,
+        rating: y.rating || 0,
+        goals: y.goals || 0,
+        assists: y.assists || 0,
+        shots: y.shots || 0,
+        shotsOnTarget: y.shotsOnTarget || 0,
+        keyPasses: y.keyPasses || 0,
+        passes: y.passes || 0,
+        passesCompleted: y.passesCompleted || 0,
+        crosses: y.crosses || 0,
+        crossesCompleted: y.crossesCompleted || 0,
+        dribbles: y.dribbles || 0,
+        dribblesAttempted: y.dribblesAttempted || 0,
+        tackles: y.tackles || 0,
+        tacklesAttempted: y.tacklesAttempted || 0,
+        interceptions: y.interceptions || 0,
+        clearances: y.clearances || 0,
+        aerialDuelsWon: y.aerialDuelsWon || 0,
+        fouls: y.fouls || 0,
+        foulsSuffered: y.foulsSuffered || 0,
+        freeKicksTaken: y.freeKicksTaken || 0,
+        cornersTaken: y.cornersTaken || 0,
+        saves: y.saves || 0,
+        distanceCovered: y.distanceCovered || 0,
+        yellow: y.yellow || 0,
+        red: y.red || 0,
+      });
+    });
+    return out.sort((a, b) => {
+      const bd = Date.parse(b.gameDate || b.date || "") || 0;
+      const ad = Date.parse(a.gameDate || a.date || "") || 0;
+      return bd - ad;
+    });
   }
 
-  // Build the Performance section HTML — paginated 5 rows per page.
-  // Resets to page 0 when switching to a different player.
+  // Season bucket key for a match-history row. Prefers the stamped
+  // seasonNo. Legacy entries (saved before seasonNo existed) are placed
+  // by their in-game date against the game's real recorded season-end
+  // dates — country-agnostic, so it never assumes a calendar-year
+  // boundary (season windows differ from nation to nation).
+  _matchSeasonKey(m, windows, currentSeasonNo) {
+    if (Number.isFinite(m?.seasonNo)) return "S" + m.seasonNo;
+    const t = Date.parse(String(m?.gameDate || m?.date || ""));
+    if (!t) return "S?";
+    for (const w of windows || []) {
+      if (t <= w.end) return "S" + w.seasonNo;
+    }
+    return currentSeasonNo != null ? "S" + currentSeasonNo : "S?";
+  }
+
+  // Human label for a season bucket key.
+  _seasonLabel(key) {
+    if (key && key !== "S?" && key[0] === "S" && key.length > 1) {
+      return "Season " + key.slice(1);
+    }
+    return "Season —";
+  }
+
+  // Build the Performance section HTML — one row per SEASON, every
+  // recorded match stat as a column. Goals, assists and cards are
+  // accumulated season totals; all other stats are per-match averages.
+  // The table scrolls horizontally. Paginated 5 seasons per page;
+  // resets to page 0 on a new player.
   _buildPerformanceSectionHTML(player) {
-    const rows = this._getPlayerMatchHistory(player);
+    const matches = this._getPlayerMatchHistory(player);
     if (this._perfPagePlayerId !== player.id) {
       this._perfPage = 0;
       this._perfPagePlayerId = player.id;
     }
-    if (!rows.length) {
+    if (!matches.length) {
       return `
                         <div class="ch-detail-section ch-detail-performance">
                             <div class="ch-detail-section-head">Performance</div>
                             <div class="ch-perf-empty">No matches recorded yet — play a few games to populate this.</div>
                         </div>`;
     }
+
+    // Every recorded match stat, in display order. Each entry is
+    // [rowKey, short label, tooltip, kind] where kind drives aggregation:
+    //   'min'    — average minutes per match (rounded)
+    //   'rating' — average match rating (2dp, colour-toned)
+    //   'total'  — accumulated season total
+    //   'avg'    — per-match average (1dp)
+    const COLS = [
+      ["minutes", "Min", "Minutes played — per-match average", "min"],
+      ["rating", "Rtg", "Match rating — season average", "rating"],
+      ["goals", "G", "Goals — season total", "total"],
+      ["assists", "A", "Assists — season total", "total"],
+      ["shots", "Sh", "Shots — per-match average", "avg"],
+      ["shotsOnTarget", "SoT", "Shots on target — per-match average", "avg"],
+      ["keyPasses", "KP", "Key passes — per-match average", "avg"],
+      ["passes", "Pas", "Passes — per-match average", "avg"],
+      ["passesCompleted", "PsC", "Passes completed — per-match average", "avg"],
+      ["crosses", "Crs", "Crosses — per-match average", "avg"],
+      ["crossesCompleted", "CrC", "Crosses completed — per-match average", "avg"],
+      ["dribbles", "Drb", "Dribbles past opponents — per-match average", "avg"],
+      ["dribblesAttempted", "DrA", "Dribbles attempted — per-match average", "avg"],
+      ["tackles", "Tck", "Tackles won — per-match average", "avg"],
+      ["tacklesAttempted", "TkA", "Tackles attempted — per-match average", "avg"],
+      ["interceptions", "Int", "Interceptions — per-match average", "avg"],
+      ["clearances", "Clr", "Clearances — per-match average", "avg"],
+      ["aerialDuelsWon", "Aer", "Aerial duels won — per-match average", "avg"],
+      ["fouls", "Fls", "Fouls committed — per-match average", "avg"],
+      ["foulsSuffered", "FlW", "Fouls suffered (won) — per-match average", "avg"],
+      ["freeKicksTaken", "FK", "Free kicks taken — per-match average", "avg"],
+      ["cornersTaken", "Cor", "Corners taken — per-match average", "avg"],
+      ["saves", "Sv", "Saves — per-match average", "avg"],
+      ["distanceCovered", "Dst", "Distance covered in km — per-match average", "avg"],
+      ["yellow", "Y", "Yellow cards — season total", "total"],
+      ["red", "R", "Red cards — season total", "total"],
+    ];
+
+    // Real season-end dates from competition history — used only to
+    // place legacy matches that predate the stamped seasonNo.
+    const seasonState =
+      (typeof GameStorage !== "undefined" && GameStorage.loadSeasonState?.()) ||
+      {};
+    const windows = (
+      (typeof GameStorage !== "undefined" &&
+        GameStorage.loadCompetitionHistory?.()) ||
+      []
+    )
+      .filter((r) => r && Number.isFinite(r.seasonNo) && r.date)
+      .map((r) => ({ seasonNo: r.seasonNo, end: Date.parse(r.date) || 0 }))
+      .filter((r) => r.end > 0)
+      .sort((a, b) => a.end - b.end);
+    const currentSeasonNo = Number.isFinite(seasonState.seasonNo)
+      ? seasonState.seasonNo
+      : null;
+    const competition = this._currentCompetitionName?.() || "League";
+    const esc = (v) =>
+      String(v ?? "").replace(
+        /[&<>"]/g,
+        (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch],
+      );
+
+    // Year span per season — the calendar years its matches fall
+    // across — so the label matches the nation's real season window
+    // ("26/27" for an autumn-spring league, "2026" for a calendar one).
+    const seasonYears = new Map();
+    for (const m of matches) {
+      const sKey = this._matchSeasonKey(m, windows, currentSeasonNo);
+      const d = new Date(String(m.gameDate || m.date || ""));
+      if (isNaN(d.getTime())) continue;
+      const y = d.getFullYear();
+      const e = seasonYears.get(sKey);
+      if (!e) seasonYears.set(sKey, { min: y, max: y });
+      else {
+        if (y < e.min) e.min = y;
+        if (y > e.max) e.max = y;
+      }
+    }
+    const seasonTitle = (sKey, comp = competition) => {
+      const e = seasonYears.get(sKey);
+      if (!e) return `${comp} · ${this._seasonLabel(sKey)}`;
+      const yr =
+        e.min === e.max
+          ? String(e.min)
+          : String(e.min % 100).padStart(2, "0") +
+            "/" +
+            String(e.max % 100).padStart(2, "0");
+      return `${comp} ${yr}`;
+    };
+
+    // One row per (season, club): a mid-season transfer yields two
+    // rows for that season — one per club the player turned out for.
+    const groups = new Map();
+    for (const m of matches) {
+      const sKey = this._matchSeasonKey(m, windows, currentSeasonNo);
+      const club = m.club || "—";
+      const comp = m.competition || competition;
+      const gKey = sKey + "" + comp + "" + club;
+      if (!groups.has(gKey)) {
+        groups.set(gKey, { sKey, competition: comp, club, ms: [] });
+      }
+      groups.get(gKey).ms.push(m);
+    }
+    const rows = [];
+    for (const g of groups.values()) {
+      const ms = g.ms;
+      const n = ms.length;
+      const posCount = {};
+      let latest = 0;
+      const sums = {};
+      COLS.forEach((c) => (sums[c[0]] = 0));
+      ms.forEach((x) => {
+        if (x.position) posCount[x.position] = (posCount[x.position] || 0) + 1;
+        const t = Date.parse(x.gameDate || x.date || "") || 0;
+        if (t > latest) latest = t;
+        COLS.forEach((c) => (sums[c[0]] += Number(x[c[0]]) || 0));
+      });
+      const pos =
+        Object.keys(posCount).sort((a, b) => posCount[b] - posCount[a])[0] ||
+        "—";
+      rows.push({
+        season: seasonTitle(g.sKey, g.competition),
+        club: g.club,
+        apps: n,
+        pos,
+        sums,
+        latest,
+      });
+    }
+    // Most recent first; the rows of one season stay adjacent.
+    rows.sort((a, b) => b.latest - a.latest);
+
     const PAGE_SIZE = 5;
     const totalPages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
     const safePage = Math.min(Math.max(0, this._perfPage || 0), totalPages - 1);
@@ -10196,13 +15762,6 @@ class FootballSimulator {
       safePage * PAGE_SIZE + PAGE_SIZE,
     );
 
-    const fmtDate = (d) => {
-      try {
-        return this._formatDate(typeof d === "string" ? d.slice(0, 10) : d);
-      } catch (e) {
-        return "";
-      }
-    };
     const ratingTone = (v) =>
       v >= 7.5
         ? "#86EFAC"
@@ -10214,49 +15773,51 @@ class FootballSimulator {
               ? "#FACC15"
               : "#EF4444";
 
-    const rowHtml = (r) => {
-      const score = `${r.myScore}-${r.oppScore}`;
-      const result =
-        r.myScore > r.oppScore
-          ? "win"
-          : r.myScore < r.oppScore
-            ? "loss"
-            : "draw";
-      return `<div class="ch-perf-row">
-                        <span class="cp-date">${fmtDate(r.date)}</span>
-                        <span class="cp-opp">${r.opponent}</span>
-                        <span class="cp-score result-${result}">${score}</span>
-                        <span class="cp-pos">${r.position || "—"}</span>
-                        <span class="cp-min">${r.minutes || 0}'</span>
-                        <span class="cp-g">${r.goals || 0}</span>
-                        <span class="cp-a">${r.assists || 0}</span>
-                        <span class="cp-y">${r.yellow || 0}</span>
-                        <span class="cp-r">${r.red || 0}</span>
-                        <span class="cp-rtg" style="color:${ratingTone(r.rating || 0)};">${(r.rating || 0).toFixed(1)}</span>
-                    </div>`;
+    // One <td> for a stat column, formatted by its kind.
+    const cellHtml = (s, col) => {
+      const [key, , , kind] = col;
+      const raw = s.sums[key] || 0;
+      if (kind === "total") {
+        const cls = key === "yellow" ? "cp-y" : key === "red" ? "cp-r" : "";
+        return `<td class="${cls}">${raw}</td>`;
+      }
+      const avg = s.apps ? raw / s.apps : 0;
+      if (kind === "min") return `<td>${Math.round(avg)}</td>`;
+      if (kind === "rating")
+        return `<td class="cp-rtg" style="color:${ratingTone(avg)};">${avg.toFixed(2)}</td>`;
+      return `<td>${avg.toFixed(1)}</td>`;
     };
+
+    // The sticky first cell stacks competition+season over the club.
+    const rowHtml = (s) =>
+      `<tr><td class="cp-season">` +
+      `<span class="cp-comp" title="${esc(s.season)}">${esc(s.season)}</span>` +
+      `<span class="cp-club" title="${esc(s.club)}">${esc(s.club)}</span>` +
+      `</td>` +
+      `<td>${s.apps}</td>` +
+      `<td class="cp-pos">${s.pos}</td>` +
+      COLS.map((c) => cellHtml(s, c)).join("") +
+      `</tr>`;
+
+    const thead =
+      `<th class="cp-season" title="Competition, season &amp; the club played for">Season / Club</th>` +
+      `<th title="Appearances — matches played">Apps</th>` +
+      `<th title="Most-played position">Pos</th>` +
+      COLS.map((c) => `<th title="${c[2]}">${c[1]}</th>`).join("");
 
     return `
                     <div class="ch-detail-section ch-detail-performance">
                         <div class="ch-detail-section-head">Performance</div>
-                        <div class="ch-perf-table">
-                            <div class="ch-perf-row header">
-                                <span class="cp-date">Date</span>
-                                <span class="cp-opp">Opponent</span>
-                                <span class="cp-score">Score</span>
-                                <span class="cp-pos">Pos</span>
-                                <span class="cp-min">Min</span>
-                                <span class="cp-g">G</span>
-                                <span class="cp-a">A</span>
-                                <span class="cp-y">Y</span>
-                                <span class="cp-r">R</span>
-                                <span class="cp-rtg">Rtg</span>
-                            </div>
-                            ${slice.map(rowHtml).join("")}
+                        <div class="ch-perf-note">One row per season &amp; club · goals, assists &amp; cards are season totals · all other stats are per-match averages · scroll sideways for more →</div>
+                        <div class="ch-perf-scroll">
+                            <table class="ch-perf-table">
+                                <thead><tr>${thead}</tr></thead>
+                                <tbody>${slice.map(rowHtml).join("")}</tbody>
+                            </table>
                         </div>
                         <div class="ch-perf-paginate">
                             <button class="ch-perf-prev" type="button" ${safePage === 0 ? "disabled" : ""}>‹</button>
-                            <span class="ch-perf-page">Page ${safePage + 1} / ${totalPages} · ${rows.length} match${rows.length === 1 ? "" : "es"}</span>
+                            <span class="ch-perf-page">Page ${safePage + 1} / ${totalPages} · ${rows.length} row${rows.length === 1 ? "" : "s"}</span>
                             <button class="ch-perf-next" type="button" ${safePage >= totalPages - 1 ? "disabled" : ""}>›</button>
                         </div>
                     </div>`;
@@ -10337,6 +15898,32 @@ class FootballSimulator {
     const sellingClub = opts.sellingClub || null;
     const isInterClub = !!sellingClub;
     const sellingClubScope = opts.sellingClubScope || "league";
+    const sellingClubName = this._clubTransferName(sellingClub);
+    if (isInterClub) {
+      const cooldown = this._playerTransferCooldownInfo(player);
+      if (cooldown.blocked) {
+        body.innerHTML = `
+                        <div class="ch-contract-form">
+                            <div class="ch-contract-meta">
+                                <div>
+                                    <div class="cm-name player-link" data-player-id="${player.id}">${player.flag ? player.flag + " " : ""}${player.name}</div>
+                                    <div class="cm-sub">${this._positionDisplay(player)} · ${sellingClubName}</div>
+                                </div>
+                            </div>
+                            <div class="ch-contract-response rejected">
+                                <div class="cr-head">Recently transferred</div>
+                                <div class="cr-body">${player.name} changed clubs recently. Wait ${cooldown.remaining} more day${cooldown.remaining === 1 ? "" : "s"} before they can move again.</div>
+                            </div>
+                            <div class="ch-contract-actions">
+                                <button id="chContractUnavailableBackBtn" class="ch-cta-btn ch-cta-secondary">← Back</button>
+                            </div>
+                        </div>`;
+        document
+          .getElementById("chContractUnavailableBackBtn")
+          ?.addEventListener("click", () => this._navBack());
+        return;
+      }
+    }
 
     // Guard: free-agent bids require the player to still be a free
     // agent. Inter-club bids require the player to still be on the
@@ -10345,14 +15932,13 @@ class FootballSimulator {
     if (isInterClub) {
       stillAvailable =
         Array.isArray(sellingClub.players) &&
-        sellingClub.players.some((p) => p.id === player.id);
+        sellingClub.players.some((p) => this._samePlayerRecord(p, player));
     } else {
       const freeAgents =
-        typeof GameStorage !== "undefined"
-          ? GameStorage.loadFreeAgents()
-          : [];
+        typeof GameStorage !== "undefined" ? GameStorage.loadFreeAgents() : [];
       stillAvailable =
-        Array.isArray(freeAgents) && freeAgents.some((p) => p.id === player.id);
+        Array.isArray(freeAgents) &&
+        freeAgents.some((p) => this._samePlayerRecord(p, player));
     }
     if (!stillAvailable) {
       body.innerHTML = `
@@ -10365,7 +15951,7 @@ class FootballSimulator {
                             </div>
                             <div class="ch-contract-response rejected">
                                 <div class="cr-head">✗ No longer available</div>
-                                <div class="cr-body">${isInterClub ? `${player.name} is no longer at ${sellingClub.clubName}.` : `${player.name} is not in the free-agent pool — they've signed elsewhere or are already on a roster.`} No offer can be made.</div>
+                                <div class="cr-body">${isInterClub ? `${player.name} is no longer at ${sellingClubName}.` : `${player.name} is not in the free-agent pool — they've signed elsewhere or are already on a roster.`} No offer can be made.</div>
                             </div>
                             <div class="ch-contract-actions">
                                 <button id="chContractUnavailableBackBtn" class="ch-cta-btn ch-cta-secondary">← Back</button>
@@ -10407,9 +15993,13 @@ class FootballSimulator {
         ? Math.round(opts.startingFee)
         : listedAsk || estValue;
     const feeMax = isInterClub
-      ? Math.max(1_000_000, Math.ceil((Math.max(estValue, listedAsk) * 2.5) / 100_000) * 100_000)
+      ? Math.max(
+          1_000_000,
+          Math.ceil((Math.max(estValue, listedAsk) * 2.5) / 100_000) * 100_000,
+        )
       : 0;
-    const feeStep = feeMax > 20_000_000 ? 250_000 : feeMax > 5_000_000 ? 100_000 : 25_000;
+    const feeStep =
+      feeMax > 20_000_000 ? 250_000 : feeMax > 5_000_000 ? 100_000 : 25_000;
 
     const jersey = club?.jerseyColor || "#888";
     const av =
@@ -10431,14 +16021,14 @@ class FootballSimulator {
                 : "ovr-40";
 
     const interClubMetaLine = isInterClub
-      ? `<div class="cm-sub" style="margin-top:4px;">Currently at <b>${sellingClub.clubName}</b> · ${listedAsk ? `Asking <b style="color:#FFD700;">£${this._fmtMoney(listedAsk)}</b> · ` : ""}Est. value <b style="color:#FFD700;">£${this._fmtMoney(estValue)}</b></div>`
+      ? `<div class="cm-sub" style="margin-top:4px;">Currently at <b>${sellingClubName}</b> · ${listedAsk ? `Asking <b style="color:#FFD700;">£${this._fmtMoney(listedAsk)}</b> · ` : ""}Est. value <b style="color:#FFD700;">£${this._fmtMoney(estValue)}</b></div>`
       : "";
 
     const feeRow = isInterClub
       ? `<div class="ch-contract-row">
             <div>
                 <div class="cl-lbl">Transfer fee</div>
-                <div class="cl-hint">Paid to ${sellingClub.clubName}</div>
+                <div class="cl-hint">Paid to ${sellingClubName}</div>
             </div>
             <input type="range" id="coFee"
                 min="0" max="${feeMax}" step="${feeStep}" value="${startingFee}">
@@ -10539,7 +16129,8 @@ class FootballSimulator {
       if (!banner) return;
       const terms = {
         wage: parseInt(document.getElementById("coWage").value, 10) || 0,
-        lengthYears: parseInt(document.getElementById("coLength").value, 10) || 1,
+        lengthYears:
+          parseInt(document.getElementById("coLength").value, 10) || 1,
         signOnFee: parseInt(document.getElementById("coSignOn").value, 10) || 0,
         yearlyRise: parseInt(document.getElementById("coRise").value, 10) || 0,
       };
@@ -10594,7 +16185,9 @@ class FootballSimulator {
       }
     };
     ["coWage", "coLength", "coSignOn", "coRise", "coFee"].forEach((id) => {
-      document.getElementById(id)?.addEventListener("input", updateAffordability);
+      document
+        .getElementById(id)
+        ?.addEventListener("input", updateAffordability);
     });
     updateAffordability();
 
@@ -10656,8 +16249,7 @@ class FootballSimulator {
       if (banner) {
         banner.classList.remove("ok");
         banner.classList.add("bad");
-        banner.innerHTML =
-          `<b>✗ Board refuses to release the offer.</b><br>${afford.reason}`;
+        banner.innerHTML = `<b>✗ Board refuses to release the offer.</b><br>${afford.reason}`;
       }
       return;
     }
@@ -10721,7 +16313,28 @@ class FootballSimulator {
   // The offer is then stored exactly like a free-agent offer with an
   // added `bidType: 'inter-club'`, `sellingClubName`, `fee` so the
   // pending-offer renderer and Sign Player handler can dispatch.
-  _submitTransferBid(player, sellingClub, sellingClubScope, fee, terms, demandedWage) {
+  _submitTransferBid(
+    player,
+    sellingClub,
+    sellingClubScope,
+    fee,
+    terms,
+    demandedWage,
+  ) {
+    const sellingClubName = this._clubTransferName(sellingClub);
+    const cooldown = this._playerTransferCooldownInfo(player);
+    if (cooldown.blocked) {
+      const banner = document
+        .getElementById("chContractOfferBody")
+        ?.querySelector(".ch-contract-affordability");
+      if (banner) {
+        banner.classList.remove("ok");
+        banner.classList.add("bad");
+        banner.innerHTML =
+          `<b>Recently transferred.</b><br>${player.name} cannot move again for ${cooldown.remaining} more day${cooldown.remaining === 1 ? "" : "s"}.`;
+      }
+      return;
+    }
     // Affordability gate — Phase 1 logic, but the fee is folded into
     // the sign-on portion since both are upfront cash outflows.
     const checkTerms = { ...terms, signOnFee: terms.signOnFee + fee };
@@ -10768,14 +16381,14 @@ class FootballSimulator {
         counterFee = asking;
         headline = "… Selling club counter";
         body =
-          `${sellingClub.clubName} have rejected your £${this._fmtMoney(fee)} bid for ${player.name}. ` +
+          `${sellingClubName} have rejected your £${this._fmtMoney(fee)} bid for ${player.name}. ` +
           `They've valued him at <b>£${this._fmtMoney(asking)}</b>. ` +
           `Improve the offer to keep the deal alive.`;
       } else {
         outcome = "rejected";
         headline = "✗ Bid rejected";
         body =
-          `${sellingClub.clubName} have rejected your £${this._fmtMoney(fee)} bid for ${player.name} ` +
+          `${sellingClubName} have rejected your £${this._fmtMoney(fee)} bid for ${player.name} ` +
           `outright — the figure was a long way short of their valuation.`;
       }
     } else {
@@ -10789,24 +16402,28 @@ class FootballSimulator {
       if (evalRes.outcome === "accepted") {
         outcome = "accepted";
         headline = "✓ Deal Agreed";
+        const windowOpen = this._isTransferWindowOpen(null, this.playerTeam);
+        const registrationNote = windowOpen
+          ? `Click <b>Sign Player</b> to finalise.`
+          : `Click <b>Agree Deal</b> to complete registration when the next window opens (${this._nextTransferWindowLabel(null, this.playerTeam)}).`;
         body =
-          `${sellingClub.clubName} accept your £${this._fmtMoney(fee)} bid AND ` +
+          `${sellingClubName} accept your £${this._fmtMoney(fee)} bid AND ` +
           `${player.name} has agreed personal terms ` +
           `(<b>£${terms.wage.toLocaleString()}/wk</b> over <b>${terms.lengthYears} yr</b>). ` +
-          `Click <b>Sign Player</b> to finalise.`;
+          registrationNote;
       } else if (evalRes.outcome === "counter") {
         outcome = "player-counter";
         counterWage = evalRes.counterWage;
         headline = "… Personal terms counter";
         body =
-          `${sellingClub.clubName} accept your £${this._fmtMoney(fee)} bid, but ` +
+          `${sellingClubName} accept your £${this._fmtMoney(fee)} bid, but ` +
           `${player.name} wants <b>£${(counterWage || 0).toLocaleString()}/wk</b>. ` +
           `Improve the wage and re-submit (the fee will still hold).`;
       } else {
         outcome = "player-rejected";
         headline = "✗ Player refuses";
         body =
-          `${sellingClub.clubName} accept your £${this._fmtMoney(fee)} bid, but ` +
+          `${sellingClubName} accept your £${this._fmtMoney(fee)} bid, but ` +
           `${player.name} has refused personal terms. ` +
           (evalRes.response?.body || "");
       }
@@ -10831,7 +16448,7 @@ class FootballSimulator {
     const offer = {
       id: "icbid_" + Date.now() + "_" + Math.floor(Math.random() * 1000),
       bidType: "inter-club",
-      sellingClubName: sellingClub.clubName,
+      sellingClubName,
       sellingClubScope: sellingClubScope || "league",
       fee,
       playerId: player.id,
@@ -10925,12 +16542,12 @@ class FootballSimulator {
   _getPendingOfferFor(playerId) {
     if (typeof GameStorage === "undefined") return null;
     const list = GameStorage.loadPendingOffers();
-    return list.find((o) => o.playerId === playerId) || null;
+    return list.find((o) => String(o.playerId) === String(playerId)) || null;
   }
   _addPendingOffer(offer) {
     if (typeof GameStorage === "undefined") return;
     const list = GameStorage.loadPendingOffers().filter(
-      (o) => o.playerId !== offer.playerId,
+      (o) => String(o.playerId) !== String(offer.playerId),
     ); // replace any existing offer
     list.push(offer);
     GameStorage.savePendingOffers(list);
@@ -10938,7 +16555,7 @@ class FootballSimulator {
   _clearPendingOffer(playerId) {
     if (typeof GameStorage === "undefined") return;
     const list = GameStorage.loadPendingOffers().filter(
-      (o) => o.playerId !== playerId,
+      (o) => String(o.playerId) !== String(playerId),
     );
     GameStorage.savePendingOffers(list);
   }
@@ -10967,7 +16584,15 @@ class FootballSimulator {
         initialCash: Math.round(budgetM * 1_000_000 * startMult),
         history: club.isUserClub ? [] : null, // history only on user club to keep storage bounded
         lastTickDate: today,
-        totals: { tickets: 0, sponsorship: 0, wages: 0, operations: 0, prize: 0, tv: 0, sales: 0 },
+        totals: {
+          tickets: 0,
+          sponsorship: 0,
+          wages: 0,
+          operations: 0,
+          prize: 0,
+          tv: 0,
+          sales: 0,
+        },
       };
     }
   }
@@ -11001,10 +16626,57 @@ class FootballSimulator {
   // newly-generated CPU clubs both get academies on first use.
   _ensureYouthSquad(club) {
     if (!club) return;
-    if (Array.isArray(club.youthPlayers) && club.youthPlayers.length) return;
+    if (Array.isArray(club.youthPlayers) && club.youthPlayers.length) {
+      this._repairYouthPlayerIds(club);
+      return;
+    }
     club.youthPlayers = Team.generateYouthSquad(club, {
       homeNation: club.homeNation,
     });
+  }
+
+  _nextYouthPlayerId(club, extraPlayers = []) {
+    const used = new Set();
+    const add = (p) => {
+      const id = Number(p?.id);
+      if (Number.isFinite(id)) used.add(id);
+    };
+    (club?.players || []).forEach(add);
+    (club?.youthPlayers || []).forEach(add);
+    (extraPlayers || []).forEach(add);
+
+    let next = Math.max(1000, ...used, 999) + 1;
+    while (used.has(next)) next += 1;
+    return next;
+  }
+
+  _repairYouthPlayerIds(club) {
+    if (!club || !Array.isArray(club.youthPlayers)) return false;
+    const seniorIds = new Set(
+      (club.players || [])
+        .map((p) => Number(p?.id))
+        .filter((id) => Number.isFinite(id)),
+    );
+    const seenYouth = new Set();
+    let changed = false;
+    let next = this._nextYouthPlayerId(club);
+
+    for (const p of club.youthPlayers) {
+      const id = Number(p?.id);
+      const bad =
+        !Number.isFinite(id) ||
+        id < 1000 ||
+        seniorIds.has(id) ||
+        seenYouth.has(id);
+      if (bad) {
+        while (seniorIds.has(next) || seenYouth.has(next)) next += 1;
+        p.id = next;
+        changed = true;
+        next += 1;
+      }
+      seenYouth.add(Number(p.id));
+    }
+    return changed;
   }
 
   _ensureLeagueYouthSquads(league, homeNation = null) {
@@ -11023,6 +16695,7 @@ class FootballSimulator {
         ? club.youthPlayers.length
         : 0;
       this._ensureYouthSquad(club);
+      if (this._repairYouthPlayerIds(club)) result.changed = true;
       const after = Array.isArray(club.youthPlayers)
         ? club.youthPlayers.length
         : 0;
@@ -11040,7 +16713,13 @@ class FootballSimulator {
     const current = Array.isArray(this.playerTeam.youthPlayers)
       ? this.playerTeam.youthPlayers
       : [];
-    if (current.length) return;
+    if (current.length) {
+      if (this._repairYouthPlayerIds(this.playerTeam)) {
+        GameStorage.savePlayerTeam?.(this.playerTeam.serialize());
+        this._syncUserClubInLeague?.();
+      }
+      return;
+    }
 
     const league = GameStorage.loadLeague?.();
     if (!Array.isArray(league) || !league.length) return;
@@ -11117,8 +16796,7 @@ class FootballSimulator {
     const years = Math.max(1, terms?.lengthYears || 1);
     const annual = this._clubProjectedAnnualCashflow(club);
     const projected = cash + annual * years;
-    const lifetime =
-      (terms?.signOnFee || 0) + (terms?.wage || 0) * 52 * years;
+    const lifetime = (terms?.signOnFee || 0) + (terms?.wage || 0) * 52 * years;
     const ok = projected >= lifetime * 0.9;
     let reason = null;
     if (!ok) {
@@ -11154,6 +16832,9 @@ class FootballSimulator {
     else if (ovr >= 60) rep = 2;
     else rep = 1;
     if ((player.intlCaps || 0) >= 50 && rep < 5) rep += 1;
+    const modifier = Number(player.reputationModifier || 0);
+    if (modifier) rep += Math.trunc(modifier / 4);
+    rep = Math.max(1, Math.min(5, rep));
     return rep;
   }
 
@@ -11245,6 +16926,12 @@ class FootballSimulator {
     // `youthPlayers`) and emit a bulletin for the user's youth
     // result so the manager learns who scored in the U-19 game.
     this._simulateYouthRoundForLeague(lastRound, league, today);
+    if (this.playerTeam && Array.isArray(user.youthPlayers)) {
+      this.playerTeam.youthPlayers = user.youthPlayers;
+      try {
+        GameStorage.savePlayerTeam?.(this.playerTeam.serialize());
+      } catch (e) {}
+    }
 
     // Tick every club whose match appeared in this round — they
     // collect (or lose) match-day income alongside their share of
@@ -11285,19 +16972,16 @@ class FootballSimulator {
     // Adds news/movement so the world feels alive rather than the
     // free-agent pool being the only source of player churn.
     this._processCpuTransferListings(league);
-    this._simulateInterClubTransfers(league);
+    this._simulateInterClubTransfers(league, { attempts: 20 });
+    this._recordMonthlyAwards(league, sorted, today);
+    this._queueMonthlyTrainingReport(league, today);
 
     // If this was the final round of the season, distribute prize
     // money + TV money to every club by final standings, then run
     // the year-end progression tick — every player ages a year,
     // youngsters grow toward potential, veterans decline.
     if (this._isSeasonComplete()) {
-      this._distributeSeasonEndMoney(league, sorted, today);
-      this._runSeasonProgression(league, today);
-      // Academy rollover: promote ready-to-graduate 19yos into the
-      // senior squad, push a fresh intake of 15-16yos, and surface
-      // a bulletin summarising promotions + recruits for the user.
-      this._runYouthSeasonRollover(league);
+      this._finalizeSeasonIfComplete(league, sorted, today);
     }
 
     GameStorage.saveLeague(league);
@@ -11308,20 +16992,338 @@ class FootballSimulator {
   // Team.applySeasonProgression to each player. Surfaces a single
   // user-club summary bulletin so the manager learns who grew, who
   // declined, and who retired without scrolling through every name.
+  _syncUserTrainingToLeagueRoster(userClub) {
+    if (!userClub?.players?.length) return;
+    const saved =
+      this.playerTeam?.players ||
+      (typeof GameStorage !== "undefined"
+        ? GameStorage.loadPlayerTeam?.()?.players || []
+        : []);
+    const byId = new Map((saved || []).map((p) => [p.id, p]));
+    for (const p of userClub.players || []) {
+      const src = byId.get(p.id);
+      if (src?.training) p.training = { ...src.training };
+    }
+  }
+
+  _trainingAttributeGroups() {
+    return {
+      physical: [
+        "pace",
+        "acceleration",
+        "agility",
+        "stamina",
+        "jumping",
+        "balance",
+        "strength",
+        "naturalFitness",
+      ],
+      technical: [
+        "passing",
+        "shooting",
+        "finishing",
+        "longShots",
+        "dribbling",
+        "crossing",
+        "firstTouch",
+        "technique",
+        "heading",
+        "tackling",
+        "marking",
+      ],
+      mental: [
+        "positioning",
+        "anticipation",
+        "composure",
+        "decisions",
+        "concentration",
+        "leadership",
+        "vision",
+        "teamwork",
+        "determination",
+        "workRate",
+        "creativity",
+        "offTheBall",
+      ],
+      goalkeeping: ["reflexes", "handling"],
+    };
+  }
+
+  _clearTrainingAttributeChanges(player) {
+    if (!player?.attributeChanges) return;
+    const preserved = Object.fromEntries(
+      Object.entries(player.attributeChanges).filter(
+        ([, meta]) => meta?.source !== "training",
+      ),
+    );
+    player.attributeChanges = preserved;
+  }
+
+  _applyTrainingProgressOverDays(league, days = 0, today = null) {
+    if (!Array.isArray(league) || days < 1) return { changed: 0 };
+    const userClub = league.find((c) => c.isUserClub) || null;
+    this._syncUserTrainingToLeagueRoster(userClub);
+
+    const weeks = days / 7;
+    if (weeks < 0.5) return { changed: 0 };
+
+    const groups = this._trainingAttributeGroups();
+    const allKeys = [
+      ...groups.physical,
+      ...groups.technical,
+      ...groups.mental,
+      ...groups.goalkeeping,
+    ];
+    const intensityMult = { light: 0.65, standard: 1.0, heavy: 1.35 };
+    const attemptsByIntensity = { light: 1, standard: 2, heavy: 3 };
+    let changedPlayers = 0;
+
+    const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+    // Coaching multiplier — applied only to the user club's players
+    // (CPU clubs develop at the baseline 1.0×).
+    const coachMult = this._coachDevMult();
+    const trainPlayer = (player, devMult = 1) => {
+      if (!player || player.isGhost) return;
+      this._clearTrainingAttributeChanges(player);
+
+      const training = player.training || {
+        focus: "general",
+        intensity: "standard",
+      };
+      const focus =
+        training.focus === "general" ? null : groups[training.focus] || null;
+      const pool = focus || allKeys;
+      const oldOverall = Math.round(player.overall || 60);
+      const before = {};
+      allKeys.concat("overall").forEach((key) => {
+        if (typeof player[key] === "number") before[key] = Math.round(player[key]);
+      });
+
+      const age = player.age || 25;
+      const gap = Math.max(0, (player.potential || player.overall || 60) - (player.overall || 60));
+      const ageBoost = age <= 20 ? 0.08 : age <= 23 ? 0.05 : age <= 26 ? 0.025 : 0;
+      const mult = intensityMult[training.intensity] || 1.0;
+      const attempts = Math.max(
+        1,
+        Math.round((attemptsByIntensity[training.intensity] || 2) * weeks),
+      );
+      const improveChance = Math.min(
+        0.7,
+        (0.06 + gap * 0.012 + ageBoost) * weeks * mult * devMult,
+      );
+
+      for (let i = 0; i < attempts; i++) {
+        const key = pick(pool);
+        if (typeof player[key] !== "number") continue;
+        const focusBonus = focus && focus.includes(key) ? 0.08 : 0;
+        if (Math.random() < improveChance + focusBonus) {
+          player[key] = Math.min(99, Math.round(player[key]) + 1);
+        }
+      }
+
+      const declinePool =
+        age >= 30 || training.intensity === "heavy" ? groups.physical : [];
+      const declineChance =
+        ((age >= 34 ? 0.12 : age >= 31 ? 0.07 : 0.02) +
+          (training.intensity === "heavy" ? 0.04 : 0)) *
+        weeks;
+      if (declinePool.length && Math.random() < declineChance) {
+        const key = pick(declinePool);
+        if (typeof player[key] === "number") {
+          player[key] = Math.max(1, Math.round(player[key]) - 1);
+        }
+      }
+
+      if (player.position && typeof Team.computeOverall === "function") {
+        player.overall = Math.round(Team.computeOverall(player.position, player));
+      }
+
+      const attrChanges = {};
+      for (const [key, oldVal] of Object.entries(before)) {
+        const nextVal = player[key];
+        if (typeof nextVal !== "number") continue;
+        const delta = Math.round(nextVal) - oldVal;
+        if (!delta) continue;
+        attrChanges[key] = {
+          delta,
+          source: "training",
+          focus: training.focus || "general",
+          intensity: training.intensity || "standard",
+        };
+      }
+
+      if (!Object.keys(attrChanges).length) return;
+      player.attributeChanges = {
+        ...(player.attributeChanges || {}),
+        ...attrChanges,
+      };
+      player.lastTrainingResult = {
+        date: today,
+        focus: training.focus || "general",
+        intensity: training.intensity || "standard",
+        oldOverall,
+        newOverall: player.overall,
+        delta: Math.round(player.overall || oldOverall) - oldOverall,
+        attrChanges,
+        injury: null,
+      };
+      changedPlayers++;
+    };
+
+    for (const club of league) {
+      const dm = club.isUserClub ? coachMult : 1;
+      (club.players || []).forEach((p) => trainPlayer(p, dm));
+    }
+
+    if (userClub?.players?.length && this.playerTeam?.players?.length) {
+      const byId = new Map(userClub.players.map((p) => [p.id, p]));
+      for (const p of this.playerTeam.players || []) {
+        const src = byId.get(p.id);
+        if (src) Object.assign(p, src);
+      }
+      try {
+        GameStorage.savePlayerTeam?.(this.playerTeam.serialize());
+      } catch (e) {}
+    }
+
+    return { changed: changedPlayers };
+  }
+
+  _queueMonthlyTrainingReport(league, today) {
+    if (!this.playerTeam?.players?.length || !today) return;
+    const monthKey = String(today).slice(0, 7);
+    if (!monthKey) return;
+    const storageKey =
+      typeof GameStorage !== "undefined"
+        ? GameStorage.KEY_PREFIX + GameStorage.KEYS.lastTrainingReportMonth
+        : "fsim:1:lastTrainingReportMonth";
+    try {
+      if (window.localStorage?.getItem(storageKey) === monthKey) return;
+    } catch (e) {}
+    const players = this.playerTeam.players || [];
+    const trained = players;
+    if (!trained.length) return;
+    const formAvg = (p) => {
+      const list = Array.isArray(p.formRatings) ? p.formRatings.slice(-3) : [];
+      if (!list.length) return 6;
+      return list.reduce((s, v) => s + v, 0) / list.length;
+    };
+    const score = (p) => {
+      const t = p.training || {};
+      const gap = Math.max(0, (p.potential || p.overall || 60) - (p.overall || 60));
+      const ageBoost = (p.age || 25) <= 21 ? 2 : (p.age || 25) <= 24 ? 1 : 0;
+      const intensity = { light: -0.5, standard: 0, heavy: 1 }[t.intensity] || 0;
+      return gap * 0.25 + formAvg(p) + ageBoost + intensity;
+    };
+    const best = trained.slice().sort((a, b) => score(b) - score(a)).slice(0, 3);
+    const stagnating = trained
+      .filter((p) => (p.potential || p.overall || 60) <= (p.overall || 60) + 1)
+      .slice()
+      .sort((a, b) => (b.overall || 0) - (a.overall || 0))
+      .slice(0, 3);
+    const heavy = trained.filter((p) => p.training?.intensity === "heavy");
+    const focusCounts = trained.reduce((acc, p) => {
+      const f = p.training?.focus || "general";
+      acc[f] = (acc[f] || 0) + 1;
+      return acc;
+    }, {});
+    const focusLine = Object.entries(focusCounts)
+      .sort((a, b) => b[1] - a[1])
+      .map(([k, v]) => `${k} ${v}`)
+      .join(" · ");
+    const lines = [];
+    lines.push(`<b>Focus mix:</b> ${focusLine || "general"}`);
+    if (best.length) {
+      lines.push(
+        `<b>Responding well:</b> ${best
+          .map((p) => {
+            const t = p.training || { focus: "general", intensity: "standard" };
+            return `${p.flag || ""} ${p.name} (${t.focus}/${t.intensity})`;
+          })
+          .join(" · ")}`,
+      );
+    }
+    if (stagnating.length) {
+      lines.push(
+        `<b>Needs review:</b> ${stagnating
+          .map((p) => `${p.flag || ""} ${p.name} (${p.overall || "?"}/${p.potential || "?"})`)
+          .join(" · ")}`,
+      );
+    }
+    if (heavy.length) {
+      lines.push(`<b>Heavy load:</b> ${heavy.length} player${heavy.length === 1 ? "" : "s"} on elevated intensity.`);
+    }
+    const bulletin = {
+      id: `training_report_${monthKey}`,
+      category: "training",
+      icon: "🏋️",
+      scope: "info",
+      eventType: "trainingReport",
+      player: null,
+      headline: `Training report · ${this._monthLabel?.(monthKey) || monthKey}`,
+      body: lines.join("<br>"),
+    };
+    this._queueSocialEvent(bulletin);
+    try {
+      window.localStorage?.setItem(storageKey, monthKey);
+    } catch (e) {}
+  }
+
+  _summariseTrainingResult(result) {
+    const changes = Object.entries(result?.attrChanges || {});
+    let up = 0;
+    let down = 0;
+    for (const [, ch] of changes) {
+      if ((ch.delta || 0) > 0) up++;
+      else if ((ch.delta || 0) < 0) down++;
+    }
+    return { changed: changes.length, up, down };
+  }
+
   _runSeasonProgression(league, today) {
     const userClub = league?.find?.((c) => c.isUserClub) || null;
+    this._syncUserTrainingToLeagueRoster(userClub);
     const grew = []; // { name, flag, oldOvr, newOvr, delta }
     const declined = [];
     const retired = []; // { name, flag, age, oldOvr }
+    const trainingImpact = [];
+    const trainingInjuries = [];
 
     const tickRoster = (players, club) => {
       if (!Array.isArray(players)) return players;
       const survivors = [];
+      const devMult = club && club.isUserClub ? this._coachDevMult() : 1;
       for (const p of players) {
         const oldOvr = Math.round(p.overall || 60);
         const oldAge = p.age || 25;
-        const result = Team.applySeasonProgression(p);
+        const result = Team.applySeasonProgression(p, { devMult });
+        if (result && today && p.lastTrainingResult) {
+          p.lastTrainingResult.date = today;
+        }
         const isUser = club && club.isUserClub;
+        if (isUser) {
+          const sum = this._summariseTrainingResult(result);
+          if (sum.changed || result.delta !== 0) {
+            trainingImpact.push({
+              name: p.name,
+              flag: p.flag,
+              focus: result.focus || p.training?.focus || "general",
+              intensity: result.intensity || p.training?.intensity || "standard",
+              oldOvr: result.oldOverall,
+              newOvr: result.newOverall,
+              delta: result.delta,
+              ...sum,
+            });
+          }
+          if (result.injury) {
+            trainingInjuries.push({
+              name: p.name,
+              flag: p.flag,
+              days: result.injury.daysRemaining || 0,
+              description: result.injury.description || "training knock",
+            });
+          }
+        }
         // Retire ageing players who've fallen below the floor.
         // ≥34 and OVR < 50 → hangs up the boots. Frees the roster
         // slot and shows up in the user's season report.
@@ -11336,7 +17338,7 @@ class FootballSimulator {
           }
           continue; // skip — removed from roster
         }
-        if (isUser && Math.abs(result.delta) >= 3) {
+        if (isUser && result.delta !== 0) {
           (result.delta > 0 ? grew : declined).push({
             name: p.name,
             flag: p.flag,
@@ -11398,8 +17400,31 @@ class FootballSimulator {
     }
 
     // Build a single Bulletin summarising the user's squad changes.
-    if (userClub && (grew.length || declined.length || retired.length)) {
+    if (
+      userClub &&
+      (grew.length ||
+        declined.length ||
+        retired.length ||
+        trainingImpact.length ||
+        trainingInjuries.length)
+    ) {
       const lines = [];
+      if (trainingImpact.length) {
+        const sample = trainingImpact
+          .sort(
+            (a, b) =>
+              b.delta - a.delta ||
+              b.up - a.up ||
+              b.changed - a.changed,
+          )
+          .slice(0, 6)
+          .map((t) => {
+            const sign = t.delta > 0 ? "+" : "";
+            return `${t.flag || ""} ${t.name} ${t.focus}/${t.intensity} · ${sign}${t.delta} OVR · ${t.up}↑ ${t.down}↓`;
+          })
+          .join(" · ");
+        lines.push(`<b>Training impact (${trainingImpact.length}):</b> ${sample}`);
+      }
       if (grew.length) {
         const sample = grew
           .sort((a, b) => b.delta - a.delta)
@@ -11428,6 +17453,15 @@ class FootballSimulator {
           .join(" · ");
         lines.push(`<b>Retired (${retired.length}):</b> ${sample}`);
       }
+      if (trainingInjuries.length) {
+        const sample = trainingInjuries
+          .map(
+            (r) =>
+              `${r.flag || ""} ${r.name} (${r.description}, ${r.days}d)`,
+          )
+          .join(" · ");
+        lines.push(`<b>Training knocks (${trainingInjuries.length}):</b> ${sample}`);
+      }
       const bulletin = {
         id: "season_report_" + Date.now(),
         category: "media",
@@ -11438,8 +17472,7 @@ class FootballSimulator {
         headline: "Season report · player progression",
         body: lines.join("<br>"),
       };
-      if (!this.eventQueue) this.eventQueue = [];
-      this.eventQueue.push({ type: "social", event: bulletin });
+      this._queueSocialEvent(bulletin);
     }
   }
 
@@ -11463,7 +17496,13 @@ class FootballSimulator {
       if (!home || !away) continue;
       this._ensureYouthSquad(home);
       this._ensureYouthSquad(away);
-      const result = this._simulateYouthMatch(home, away);
+      const result = this._simulateYouthMatch(home, away, {
+        date: youthDate,
+        seasonNo:
+          typeof GameStorage !== "undefined"
+            ? (GameStorage.loadSeasonState?.() || {}).seasonNo || null
+            : null,
+      });
       // Persist the youth result onto the senior match record so
       // it's queryable later (e.g. for a future Youth Fixtures
       // view). Idempotent — skips if already simulated.
@@ -11507,8 +17546,7 @@ class FootballSimulator {
           `${usScore}-${themScore}.` +
           (ourScorers ? `<br><b>Scorers:</b> ${ourScorers}` : ""),
       };
-      if (!this.eventQueue) this.eventQueue = [];
-      this.eventQueue.push({ type: "social", event: bulletin });
+      this._queueSocialEvent(bulletin);
     }
   }
 
@@ -11517,7 +17555,7 @@ class FootballSimulator {
   // budget) — academy strength differs from senior budget. Picks
   // scorers via _pickYouthScorer and stamps each goal with a
   // minute for the bulletin. Mutates youth player goals/assists.
-  _simulateYouthMatch(home, away) {
+  _simulateYouthMatch(home, away, meta = {}) {
     const homeOvr = this._avgYouthOverall(home);
     const awayOvr = this._avgYouthOverall(away);
     // Map OVR delta (-30..+30) onto goal expectations roughly
@@ -11536,15 +17574,27 @@ class FootballSimulator {
         ? LeagueGenerator._poisson(awayExp)
         : Math.floor(awayExp + Math.random());
 
+    const pickLineup = (club) =>
+      (club.youthPlayers || [])
+        .slice()
+        .sort(() => Math.random() - 0.5)
+        .slice(0, 11);
+    const lineups = new Map([
+      [home, pickLineup(home)],
+      [away, pickLineup(away)],
+    ]);
+
+    const scorerGoals = new Map();
     const scorers = [];
     const attribute = (club, n) => {
       for (let i = 0; i < n; i++) {
-        const s = this._pickYouthScorer(club);
+        const s = this._pickYouthScorer(club, lineups.get(club));
         if (!s) continue;
         s.goals = (s.goals || 0) + 1;
-        s.appearances = (s.appearances || 0) + 0; // appearances bumped below
+        scorerGoals.set(s, (scorerGoals.get(s) || 0) + 1);
         scorers.push({
           clubName: club.clubName,
+          playerId: s.id,
           name: s.name,
           flag: s.flag,
           minute: 1 + Math.floor(Math.random() * 89),
@@ -11553,17 +17603,33 @@ class FootballSimulator {
     };
     attribute(home, homeScore);
     attribute(away, awayScore);
-    // Bump appearances for every youth player (assume rotation —
-    // half the squad plays). Cheap proxy so the academy roster
-    // tracks meaningful season totals without a full XI sim.
+    // Bump appearances and store a lightweight match row for every
+    // youth player used. The Player Detail Performance table can then
+    // show real academy season rows instead of matching senior history
+    // by a coincidental player id.
     for (const club of [home, away]) {
-      const yp = club.youthPlayers || [];
-      const playing = yp
-        .slice()
-        .sort(() => Math.random() - 0.5)
-        .slice(0, 11);
+      const playing = lineups.get(club) || [];
       playing.forEach((p) => {
+        const goals = scorerGoals.get(p) || 0;
         p.appearances = (p.appearances || 0) + 1;
+        if (!Array.isArray(p.youthMatchHistory)) p.youthMatchHistory = [];
+        p.youthMatchHistory.push({
+          date: meta.date || "",
+          gameDate: meta.date || "",
+          seasonNo: meta.seasonNo,
+          competition: "Youth League",
+          club: club.clubName,
+          position: p.position,
+          minutes: 90,
+          rating: goals ? 7.0 + Math.min(2, goals * 0.7) : 6.4,
+          goals,
+          assists: 0,
+          yellow: 0,
+          red: 0,
+        });
+        if (p.youthMatchHistory.length > 80) {
+          p.youthMatchHistory = p.youthMatchHistory.slice(-80);
+        }
       });
     }
     return { homeScore, awayScore, scorers };
@@ -11576,8 +17642,8 @@ class FootballSimulator {
     return sum / yp.length;
   }
 
-  _pickYouthScorer(club) {
-    const pool = (club?.youthPlayers || []).filter(
+  _pickYouthScorer(club, candidates = null) {
+    const pool = (candidates || club?.youthPlayers || []).filter(
       (p) => p.position !== "GK",
     );
     if (!pool.length) return null;
@@ -11685,12 +17751,16 @@ class FootballSimulator {
         const seedLevel = clubSeeds[seedKey] || "professional";
         const sq =
           Team.SEED_QUALITY[seedLevel] || Team.SEED_QUALITY.professional;
-        const fresh = Team.createYouthPlayer(stayers.length + i, club.jerseyColor || "#888888", {
-          position: pos,
-          nation: club.homeNation,
-          qualityShift: sq.median,
-          age: 15 + Math.floor(Math.random() * 2),
-        });
+        const fresh = Team.createYouthPlayer(
+          this._nextYouthPlayerId(club, stayers),
+          club.jerseyColor || "#888888",
+          {
+            position: pos,
+            nation: club.homeNation,
+            qualityShift: sq.median,
+            age: 15 + Math.floor(Math.random() * 2),
+          },
+        );
         stayers.push(fresh);
         if (club.isUserClub) {
           intake.push({
@@ -11731,8 +17801,7 @@ class FootballSimulator {
         headline: "Academy report · season summary",
         body: lines.join("<br>"),
       };
-      if (!this.eventQueue) this.eventQueue = [];
-      this.eventQueue.push({ type: "social", event: bulletin });
+      this._queueSocialEvent(bulletin);
     }
   }
 
@@ -11742,24 +17811,54 @@ class FootballSimulator {
   _promoteFromYouth(playerId) {
     if (!this.playerTeam) return false;
     const yp = this.playerTeam.youthPlayers || [];
-    const idx = yp.findIndex((p) => p.id === playerId);
+    const idStr = String(playerId);
+    const idx = yp.findIndex((p) => String(p.id) === idStr);
     if (idx < 0) return false;
     const [player] = yp.splice(idx, 1);
     this.playerTeam.players = this.playerTeam.players || [];
-    player.number = this._pickAvailableSquadNumber(player, this.playerTeam.players);
+    this._ensureUniqueSeniorPlayerId(player);
+    player.number = this._pickAvailableSquadNumber(
+      player,
+      this.playerTeam.players,
+    );
     this.playerTeam.players.push(player);
+    const promotedId = String(player.id);
     this.playerTeam.bench = (this.playerTeam.bench || []).filter(
-      (p) => p.id !== player.id,
+      (p) => String(p.id) !== promotedId,
     );
     this.playerTeam.bench.push(player);
     // New contract on promotion — fresh senior terms.
     this._ensureSquadContracts(this.playerTeam);
     // Persist to both stores.
-    try {
-      GameStorage.savePlayerTeam?.(this.playerTeam.serialize());
-    } catch (e) {}
+    this._savePlayerTeam();
     this._syncUserClubInLeague();
     return true;
+  }
+
+  _ensureUniqueSeniorPlayerId(player) {
+    if (!player || !this.playerTeam) return;
+    const used = new Set();
+    const add = (p) => {
+      if (!p || p === player || p.id == null) return;
+      used.add(String(p.id));
+    };
+    [
+      this.playerTeam.players,
+      this.playerTeam.startingXI,
+      this.playerTeam.onField,
+      this.playerTeam.bench,
+      this.playerTeam.youthPlayers,
+    ].forEach((list) => (list || []).forEach(add));
+    if (!used.has(String(player.id))) return;
+
+    let next = 0;
+    used.forEach((id) => {
+      const n = Number(id);
+      if (Number.isFinite(n)) next = Math.max(next, n + 1);
+    });
+    next = Math.max(next, 1000);
+    while (used.has(String(next))) next += 1;
+    player.id = next;
   }
 
   // Move a senior player into the youth pool. The user spec
@@ -11768,24 +17867,27 @@ class FootballSimulator {
   _demoteToYouth(playerId) {
     if (!this.playerTeam) return false;
     const players = this.playerTeam.players || [];
-    const idx = players.findIndex((p) => p.id === playerId);
+    const idStr = String(playerId);
+    const idx = players.findIndex((p) => String(p.id) === idStr);
     if (idx < 0) return false;
     const [player] = players.splice(idx, 1);
     delete player.contract;
     delete player.transferListed;
+    if (player.customPos) delete player.customPos;
     player.number = null;
     // Remove from onField/bench if present so the formation re-picks.
     this.playerTeam.onField = (this.playerTeam.onField || []).filter(
-      (p) => p.id !== playerId,
+      (p) => String(p.id) !== idStr,
     );
     this.playerTeam.bench = (this.playerTeam.bench || []).filter(
-      (p) => p.id !== playerId,
+      (p) => String(p.id) !== idStr,
+    );
+    this.playerTeam.startingXI = (this.playerTeam.startingXI || []).filter(
+      (p) => String(p.id) !== idStr,
     );
     this.playerTeam.youthPlayers = this.playerTeam.youthPlayers || [];
     this.playerTeam.youthPlayers.push(player);
-    try {
-      GameStorage.savePlayerTeam?.(this.playerTeam.serialize());
-    } catch (e) {}
+    this._savePlayerTeam();
     this._syncUserClubInLeague();
     return true;
   }
@@ -11814,8 +17916,13 @@ class FootballSimulator {
 
   _applySeniorTransferListed(playerId, fee) {
     if (!this.playerTeam || typeof GameStorage === "undefined") return false;
-    const player = (this.playerTeam.players || []).find((p) => p.id === playerId);
+    if (!this._isTransferWindowOpen(null, this.playerTeam)) return false;
+    const idStr = String(playerId);
+    const player = (this.playerTeam.players || []).find(
+      (p) => String(p.id) === idStr,
+    );
     if (!player) return false;
+    if (this._playerTransferCooldownInfo(player).blocked) return false;
     if (!Number.isFinite(fee) || fee <= 0) {
       return false;
     }
@@ -11823,7 +17930,8 @@ class FootballSimulator {
       status: "listed",
       askingPrice: Math.max(100_000, Math.round(fee / 25_000) * 25_000),
       listedDate:
-        GameStorage.loadCurrentDate?.() || new Date().toISOString().slice(0, 10),
+        GameStorage.loadCurrentDate?.() ||
+        new Date().toISOString().slice(0, 10),
       reason: "manager-listed",
     };
     try {
@@ -11835,8 +17943,24 @@ class FootballSimulator {
 
   _openTransferListDialog(playerId, onDone = null) {
     if (!this.playerTeam || typeof GameStorage === "undefined") return;
-    const player = (this.playerTeam.players || []).find((p) => p.id === playerId);
+    const idStr = String(playerId);
+    const player = (this.playerTeam.players || []).find(
+      (p) => String(p.id) === idStr,
+    );
     if (!player) return;
+    if (!this._isTransferWindowOpen(null, this.playerTeam)) {
+      alert(
+        `The transfer window is closed. You can list players again from ${this._nextTransferWindowLabel(null, this.playerTeam)}.`,
+      );
+      return;
+    }
+    const cooldown = this._playerTransferCooldownInfo(player);
+    if (cooldown.blocked) {
+      alert(
+        `${player.name} only moved recently. Wait ${cooldown.remaining} more day${cooldown.remaining === 1 ? "" : "s"} before listing them again.`,
+      );
+      return;
+    }
     const estimate = this._estimatePlayerValue(player);
     const current = player.transferListed?.askingPrice || estimate;
     let modal = document.getElementById("transferListModal");
@@ -11846,7 +17970,9 @@ class FootballSimulator {
       modal.className = "modal-overlay";
       document.body.appendChild(modal);
     }
-    const ovr = Math.round(player.overall || this.calculateOverall(player) || 60);
+    const ovr = Math.round(
+      player.overall || this.calculateOverall(player) || 60,
+    );
     modal.innerHTML = `
       <div class="modal-card tl-dialog" role="dialog" aria-modal="true" aria-labelledby="tlDialogTitle">
         <div class="modal-head">
@@ -11916,7 +18042,10 @@ class FootballSimulator {
 
   _clearSeniorTransferListed(playerId) {
     if (!this.playerTeam) return false;
-    const player = (this.playerTeam.players || []).find((p) => p.id === playerId);
+    const idStr = String(playerId);
+    const player = (this.playerTeam.players || []).find(
+      (p) => String(p.id) === idStr,
+    );
     if (!player?.transferListed) return false;
     delete player.transferListed;
     try {
@@ -11953,31 +18082,26 @@ class FootballSimulator {
     if (this.isRunning || this._inMatch) return false;
     if (!this.playerTeam || typeof GameStorage === "undefined") return false;
     const players = this.playerTeam.players || [];
-    if (players.length <= 16) {
-      alert("You need at least 16 senior players before releasing anyone.");
-      return false;
-    }
-    const idx = players.findIndex((p) => p.id === playerId);
+    if (players.length <= 16) return false;
+    const idStr = String(playerId);
+    const idx = players.findIndex((p) => String(p.id) === idStr);
     if (idx < 0) return false;
     const player = players[idx];
     const severance = this._releaseSeverance(player);
-    const ok = confirm(
-      `Release ${player.name} from contract?\n\nSeverance: £${this._fmtMoney(severance)}\nThey will become a free agent.`,
-    );
-    if (!ok) return false;
 
     players.splice(idx, 1);
     this.playerTeam.onField = (this.playerTeam.onField || []).filter(
-      (p) => p.id !== playerId,
+      (p) => String(p.id) !== idStr,
     );
     this.playerTeam.bench = (this.playerTeam.bench || []).filter(
-      (p) => p.id !== playerId,
+      (p) => String(p.id) !== idStr,
     );
     this.playerTeam.startingXI = (this.playerTeam.startingXI || []).filter(
-      (p) => p.id !== playerId,
+      (p) => String(p.id) !== idStr,
     );
 
     delete player.contract;
+    if (player.customPos) delete player.customPos;
     player.number = null;
     player.isOnField = false;
     player.releasedBy = this.playerTeam.clubName;
@@ -11985,7 +18109,9 @@ class FootballSimulator {
       GameStorage.loadCurrentDate?.() || new Date().toISOString().slice(0, 10);
 
     const freeAgents = GameStorage.loadFreeAgents?.() || [];
-    if (!freeAgents.some((p) => p.id === player.id)) freeAgents.push(player);
+    if (!freeAgents.some((p) => this._samePlayerRecord(p, player))) {
+      freeAgents.push(player);
+    }
 
     const league = GameStorage.loadLeague?.() || [];
     const userClub = league.find((c) => c.isUserClub);
@@ -12009,14 +18135,79 @@ class FootballSimulator {
       GameStorage.saveLeague?.(league);
     }
     GameStorage.saveFreeAgents?.(freeAgents);
-    GameStorage.savePlayerTeam?.(this.playerTeam.serialize());
+    this._savePlayerTeam();
     return true;
+  }
+
+  _openReleaseSeniorDialog(playerId, onDone) {
+    if (this.isRunning || this._inMatch) return;
+    if (!this.playerTeam || typeof GameStorage === "undefined") return;
+    const idStr = String(playerId);
+    const player = (this.playerTeam.players || []).find(
+      (p) => String(p.id) === idStr,
+    );
+    if (!player) return;
+    const players = this.playerTeam.players || [];
+    const severance = this._releaseSeverance(player);
+    const ovr = Math.round(player.overall || this.calculateOverall(player) || 60);
+    const blocked = players.length <= 16;
+    let modal = document.getElementById("releasePlayerModal");
+    if (!modal) {
+      modal = document.createElement("div");
+      modal.id = "releasePlayerModal";
+      modal.className = "modal-overlay";
+      document.body.appendChild(modal);
+    }
+    modal.innerHTML = `
+      <div class="modal-card rl-dialog" role="dialog" aria-modal="true" aria-labelledby="rlDialogTitle">
+        <div class="modal-head">
+          <span id="rlDialogTitle">Release Player</span>
+          <button class="modal-close" aria-label="Close">×</button>
+        </div>
+        <div class="modal-body">
+          <div class="ch-contract-meta">
+            <div>
+              <div class="cm-name">${player.flag ? player.flag + " " : ""}${player.name}</div>
+              <div class="cm-sub">${this._positionDisplay(player)} · Age ${player.age || "—"} · OVR ${ovr}</div>
+              <div class="cm-sub">Severance cost <b style="color:#FFD700;">£${this._fmtMoney(severance)}</b></div>
+            </div>
+          </div>
+          <div class="rl-warning ${blocked ? "blocked" : ""}">
+            ${
+              blocked
+                ? "You need at least 17 senior players before releasing anyone. The club must keep a minimum senior squad of 16."
+                : "This will terminate the player's contract, remove his squad number, and place him in the free-agent pool."
+            }
+          </div>
+          <div class="ch-contract-actions">
+            <button type="button" class="ch-cta-btn ch-cta-secondary" id="rlCancelBtn">Cancel</button>
+            <button type="button" class="ch-cta-btn rl-confirm" id="rlConfirmBtn" ${blocked ? "disabled" : ""}>Release Player</button>
+          </div>
+        </div>
+      </div>`;
+    const close = () => {
+      modal.classList.remove("active");
+      modal.setAttribute("aria-hidden", "true");
+    };
+    modal.querySelector(".modal-close")?.addEventListener("click", close);
+    modal.querySelector("#rlCancelBtn")?.addEventListener("click", close);
+    modal.onclick = (e) => {
+      if (e.target === modal) close();
+    };
+    modal.querySelector("#rlConfirmBtn")?.addEventListener("click", () => {
+      if (this._releaseSeniorPlayer(playerId)) {
+        close();
+        onDone?.();
+      }
+    });
+    modal.classList.add("active");
+    modal.setAttribute("aria-hidden", "false");
   }
 
   _appendOwnSeniorPlayerActions(container, player, opts = {}) {
     if (!container || !player || this.isRunning || this._inMatch) return;
     const inSenior = (this.playerTeam?.players || []).some(
-      (p) => p.id === player.id,
+      (p) => this._samePlayerRecord(p, player),
     );
     if (!inSenior) return;
     const actionBar = document.createElement("div");
@@ -12029,7 +18220,6 @@ class FootballSimulator {
     demoteBtn.textContent = "Demote to Youth";
     demoteBtn.addEventListener("click", () => {
       if (this._demoteToYouth(player.id)) {
-        this.playerTeam.setupSquad(this.playerFormation);
         opts.onDemote?.();
       }
     });
@@ -12054,14 +18244,15 @@ class FootballSimulator {
     const releaseBtn = document.createElement("button");
     releaseBtn.className = "ch-cta-btn";
     releaseBtn.type = "button";
-    releaseBtn.style.background = "linear-gradient(180deg, #9B2222 0%, #6F1717 100%)";
+    releaseBtn.style.background =
+      "linear-gradient(180deg, #9B2222 0%, #6F1717 100%)";
     releaseBtn.style.color = "#fff";
     releaseBtn.textContent = `Release · £${this._fmtMoney(this._releaseSeverance(player))}`;
     releaseBtn.addEventListener("click", () => {
-      if (this._releaseSeniorPlayer(player.id)) {
+      this._openReleaseSeniorDialog(player.id, () => {
         this.playerTeam.setupSquad(this.playerFormation);
         opts.onRelease?.();
-      }
+      });
     });
     actionBar.appendChild(releaseBtn);
 
@@ -12138,27 +18329,305 @@ class FootballSimulator {
     }
   }
 
-  // Detect "every fixture is played" — used as the season-end signal
-  // for prize money distribution. Returns false if fixtures are
-  // missing/malformed so we never double-distribute on edge cases.
+  _getSeasonKey(fixtures = null) {
+    const rounds =
+      fixtures || (typeof GameStorage !== "undefined" ? GameStorage.loadFixtures?.() : null);
+    if (!Array.isArray(rounds) || !rounds.length) return "unknown";
+    const lastRound = rounds[rounds.length - 1];
+    return String(lastRound?.date || lastRound?.round || "unknown");
+  }
+
+  // Detect "every fixture is played" — used as the season-end signal.
+  // This is deliberately pure; idempotence lives in
+  // _finalizeSeasonIfComplete via persistent seasonState.
   _isSeasonComplete() {
     if (typeof GameStorage === "undefined") return false;
     const fixtures = GameStorage.loadFixtures?.();
     if (!Array.isArray(fixtures) || !fixtures.length) return false;
-    // Guard against double-distribution by tracking last season's
-    // end on the storage key. If this season has already been paid,
-    // skip — otherwise mark it as the next call's blocker.
-    const allPlayed = fixtures.every((round) =>
+    return fixtures.every((round) =>
       (round.matches || []).every((m) => m.played),
     );
-    if (!allPlayed) return false;
-    // Use the date of the last match as the season key.
-    const lastRound = fixtures[fixtures.length - 1];
-    const seasonKey = lastRound?.date || lastRound?.round || "unknown";
-    const paidKey = this._lastPaidSeason;
-    if (paidKey === seasonKey) return false;
-    this._lastPaidSeason = seasonKey;
+  }
+
+  _finalizeSeasonIfComplete(league, sorted, today) {
+    if (typeof GameStorage === "undefined" || !this._isSeasonComplete()) {
+      return false;
+    }
+    const fixtures = GameStorage.loadFixtures?.();
+    const seasonKey = this._getSeasonKey(fixtures);
+    const state = GameStorage.loadSeasonState?.() || {};
+    if (state.completedSeasonKey === seasonKey) return false;
+
+    this._distributeSeasonEndMoney(league, sorted, today);
+    this._recordSeasonAwards(league, sorted, today);
+    this._recordCompetitionHistory(league, sorted, today, seasonKey);
+    this._recordManagerSeasonHistory(league, sorted, today, seasonKey);
+    this._runSeasonProgression(league, today);
+    // Academy rollover: promote ready-to-graduate 19yos into the
+    // senior squad, push a fresh intake of 15-16yos, and surface
+    // a bulletin summarising promotions + recruits for the user.
+    this._runYouthSeasonRollover(league);
+    GameStorage.saveLeague?.(league);
+
+    GameStorage.saveSeasonState?.({
+      ...state,
+      phase: "season-review",
+      completedSeasonKey: seasonKey,
+      reviewSeen: false,
+    });
     return true;
+  }
+
+  _recordCompetitionHistory(league, sorted, today, seasonKey) {
+    if (typeof GameStorage === "undefined" || !Array.isArray(sorted)) return;
+    const state = GameStorage.loadSeasonState?.() || {};
+    const table = sorted.map((club, idx) => ({
+      rank: idx + 1,
+      clubName: club.clubName,
+      played: club.played || 0,
+      wins: club.wins || 0,
+      draws: club.draws || 0,
+      losses: club.losses || 0,
+      goalsFor: club.goalsFor || 0,
+      goalsAgainst: club.goalsAgainst || 0,
+      goalDifference: (club.goalsFor || 0) - (club.goalsAgainst || 0),
+      points: club.points || 0,
+    }));
+    const champion = table[0] || null;
+    const user = sorted.find((c) => c.isUserClub) || null;
+    const userRank = user
+      ? sorted.findIndex((c) => c.clubName === user.clubName) + 1
+      : 0;
+    const record = {
+      type: "competition",
+      seasonKey: seasonKey || today || "current",
+      seasonNo: state.seasonNo || 1,
+      date: today || "",
+      competition: this._currentCompetitionName?.() || "League",
+      size: sorted.length,
+      champion: champion?.clubName || "",
+      summary: champion
+        ? `${champion.clubName} won with ${champion.points} points`
+        : "Season completed",
+      userFinish: user
+        ? {
+            clubName: user.clubName,
+            rank: userRank,
+            points: user.points || 0,
+          }
+        : null,
+      table,
+    };
+    const existing = GameStorage.loadCompetitionHistory?.() || [];
+    const next = existing.filter((r) => r.seasonKey !== record.seasonKey);
+    next.push(record);
+    GameStorage.saveCompetitionHistory?.(next.slice(-20));
+  }
+
+  _normaliseManagerHistory(manager) {
+    const existing = manager?.history || {};
+    return {
+      version: 1,
+      seasons: Array.isArray(existing.seasons) ? existing.seasons : [],
+      trophies: Array.isArray(existing.trophies) ? existing.trophies : [],
+      awardLog: Array.isArray(existing.awardLog) ? existing.awardLog : [],
+      awards:
+        existing.awards && typeof existing.awards === "object" && !Array.isArray(existing.awards)
+          ? existing.awards
+          : {},
+      summary: {
+        seasonsManaged: existing.summary?.seasonsManaged || 0,
+        leagueTitles: existing.summary?.leagueTitles || 0,
+        topThreeFinishes: existing.summary?.topThreeFinishes || 0,
+        bestFinish: existing.summary?.bestFinish ?? null,
+      },
+    };
+  }
+
+  _rebuildManagerHistoryRollups(history) {
+    history.trophies = (history.seasons || []).flatMap((s) => s.trophies || []);
+    history.awards = {};
+    const add = (award) => {
+      if (!award?.award) return;
+      history.awards[award.award] = (history.awards[award.award] || 0) + 1;
+    };
+    (history.seasons || []).forEach((s) => (s.awards || []).forEach(add));
+    (history.awardLog || []).forEach(add);
+    const ranks = (history.seasons || [])
+      .map((s) => s.finish?.rank)
+      .filter((r) => Number.isFinite(r));
+    history.summary = {
+      seasonsManaged: (history.seasons || []).length,
+      leagueTitles: history.trophies.filter((t) => t.type === "league-title").length,
+      topThreeFinishes: (history.seasons || []).filter(
+        (s) => (s.finish?.rank || 99) <= 3,
+      ).length,
+      bestFinish: ranks.length ? Math.min(...ranks) : null,
+    };
+    return history;
+  }
+
+  _recordManagerSeasonHistory(league, sorted, today, seasonKey) {
+    if (typeof GameStorage === "undefined" || !Array.isArray(sorted)) return;
+    const manager = GameStorage.loadManager?.();
+    const userClub = sorted.find((c) => c.isUserClub) || null;
+    if (!manager || !userClub) return;
+    const state = GameStorage.loadSeasonState?.() || {};
+    const rank = sorted.findIndex((c) => c.clubName === userClub.clubName) + 1;
+    const size = sorted.length;
+    const competition = this._currentCompetitionName?.() || "League";
+    const champion = sorted[0]?.clubName || "";
+    const awardSet = this._buildAwardSet?.(league, sorted, today, userClub) || {};
+    const awardsWon = [];
+    const pushAward = (a, source) => {
+      if (!a?.award) return;
+      const belongsToClub =
+        !a.clubName || a.clubName === userClub.clubName || a.winner === userClub.clubName;
+      if (!belongsToClub) return;
+      awardsWon.push({
+        award: a.award,
+        source,
+        winner: a.winner || a.name || "",
+        playerId: a.playerId ?? null,
+        note: a.note || "",
+      });
+    };
+    (awardSet.clubAwards || []).forEach((a) => pushAward(a, "club"));
+    (awardSet.tournamentAwards || []).forEach((a) => pushAward(a, "competition"));
+
+    const history = this._normaliseManagerHistory(manager);
+    const seasonRecord = {
+      seasonKey: seasonKey || today || "current",
+      seasonNo: state.seasonNo || 1,
+      date: today || "",
+      clubName: userClub.clubName,
+      competition,
+      finish: {
+        rank,
+        size,
+        points: userClub.points || 0,
+        played: userClub.played || 0,
+        wins: userClub.wins || 0,
+        draws: userClub.draws || 0,
+        losses: userClub.losses || 0,
+        goalsFor: userClub.goalsFor || 0,
+        goalsAgainst: userClub.goalsAgainst || 0,
+        goalDifference: (userClub.goalsFor || 0) - (userClub.goalsAgainst || 0),
+      },
+      champion,
+      summary:
+        rank === 1
+          ? `${userClub.clubName} won ${competition}`
+          : `${userClub.clubName} finished ${rank}/${size}`,
+      trophies:
+        rank === 1
+          ? [
+              {
+                type: "league-title",
+                name: competition,
+                clubName: userClub.clubName,
+                seasonNo: state.seasonNo || 1,
+                seasonKey: seasonKey || today || "current",
+                date: today || "",
+              },
+            ]
+          : [],
+      awards: awardsWon,
+    };
+
+    history.seasons = history.seasons.filter((s) => s.seasonKey !== seasonRecord.seasonKey);
+    history.seasons.push(seasonRecord);
+    history.seasons = history.seasons.slice(-30);
+    manager.history = this._rebuildManagerHistoryRollups(history);
+    GameStorage.saveManager?.(manager);
+  }
+
+  _seasonReviewPending() {
+    if (typeof GameStorage === "undefined") return false;
+    const state = GameStorage.loadSeasonState?.();
+    return state?.phase === "season-review" && !state.reviewSeen;
+  }
+
+  _ensureSeasonReviewFromStoredSeason() {
+    if (typeof GameStorage === "undefined" || !this._isSeasonComplete()) return false;
+    const state = GameStorage.loadSeasonState?.() || {};
+    if (state.phase === "season-review") return true;
+    const league = GameStorage.loadLeague?.() || [];
+    const sorted =
+      typeof LeagueGenerator !== "undefined"
+        ? LeagueGenerator.sortTable(league)
+        : league.slice().sort((a, b) => (b.points || 0) - (a.points || 0));
+    const today =
+      GameStorage.loadCurrentDate?.() || this._getSeasonKey(GameStorage.loadFixtures?.());
+    return this._finalizeSeasonIfComplete(league, sorted, today);
+  }
+
+  _nextSeasonKickoffDate(fromISO) {
+    const from = new Date(fromISO || new Date());
+    if (isNaN(from.getTime())) return new Date().toISOString().slice(0, 10);
+    const mgr = GameStorage.loadManager?.() || null;
+    const nation =
+      mgr?.nation && typeof getNationByCode === "function"
+        ? getNationByCode(mgr.nation)
+        : null;
+    if (nation && typeof LeagueGenerator !== "undefined") {
+      const kickoff = LeagueGenerator.nextKickoffDate(nation, from);
+      if (kickoff) return kickoff;
+    }
+    const fallback = new Date(from);
+    fallback.setDate(fallback.getDate() + 56);
+    return fallback.toISOString().slice(0, 10);
+  }
+
+  _startNextSeason() {
+    if (typeof GameStorage === "undefined" || typeof LeagueGenerator === "undefined") {
+      return;
+    }
+    const league = GameStorage.loadLeague?.() || [];
+    if (!league.length) return;
+    league.forEach((club) => {
+      club.played = 0;
+      club.wins = 0;
+      club.draws = 0;
+      club.losses = 0;
+      club.goalsFor = 0;
+      club.goalsAgainst = 0;
+      club.points = 0;
+    });
+
+    const today = GameStorage.loadCurrentDate?.() || new Date().toISOString().slice(0, 10);
+    const kickoff = this._nextSeasonKickoffDate(today);
+    let fixtures = LeagueGenerator.generateFixtures(league);
+    fixtures = LeagueGenerator.scheduleFixtures(fixtures, kickoff);
+
+    const current = new Date(kickoff);
+    current.setDate(current.getDate() - 56);
+    const minCurrent = new Date(today);
+    minCurrent.setDate(minCurrent.getDate() + 1);
+    const currentDate = current < minCurrent ? minCurrent : current;
+
+    GameStorage.saveLeague(league);
+    GameStorage.saveFixtures(fixtures);
+    GameStorage.saveCurrentDate(currentDate.toISOString().slice(0, 10));
+    this._processScheduledTransfers?.(currentDate.toISOString().slice(0, 10));
+    GameStorage.clearEventQueue?.();
+    GameStorage.clearEventCycle?.();
+    this.eventQueue = [];
+    this._eventCycle = null;
+
+    const state = GameStorage.loadSeasonState?.() || {};
+    GameStorage.saveSeasonState?.({
+      seasonNo: (state.seasonNo || 1) + 1,
+      phase: "playing",
+      completedSeasonKey: null,
+      reviewSeen: true,
+    });
+
+    this._navigateTo("⚽ Next Match", () => {
+      this._setClubhouseView("next-match");
+      this._renderNextMatchView();
+    });
+    this._flashMgmtNotice?.("New season fixtures generated", "ok");
   }
 
   // Season-end prize money + TV money distribution. Top-of-table
@@ -12251,6 +18720,414 @@ class FootballSimulator {
   }
 
   // ─── Inter-club transfer market (Phase 3a) ───────────────────
+  static TRANSFER_WINDOW_PROFILES = {
+    default: {
+      label: "standard",
+      ranges: [
+        { from: [1, 1], to: [1, 31] },
+        { from: [6, 10], to: [8, 31] },
+      ],
+    },
+    ENG: {
+      label: "England",
+      ranges: [
+        { from: [1, 1], to: [1, 31] },
+        { from: [6, 10], to: [8, 31] },
+      ],
+    },
+    ITA: {
+      label: "Italy",
+      ranges: [
+        { from: [1, 2], to: [2, 1] },
+        { from: [7, 1], to: [9, 1] },
+      ],
+    },
+    VIE: {
+      label: "Vietnam",
+      ranges: [
+        { from: [1, 1], to: [3, 15] },
+        { from: [8, 1], to: [9, 15] },
+      ],
+    },
+    THA: {
+      label: "Thailand",
+      ranges: [
+        { from: [1, 1], to: [3, 15] },
+        { from: [8, 1], to: [9, 15] },
+      ],
+    },
+    INA: {
+      label: "Indonesia",
+      ranges: [
+        { from: [1, 1], to: [3, 15] },
+        { from: [8, 1], to: [9, 15] },
+      ],
+    },
+    MAS: {
+      label: "Malaysia",
+      ranges: [
+        { from: [1, 1], to: [3, 15] },
+        { from: [8, 1], to: [9, 15] },
+      ],
+    },
+    PHI: {
+      label: "Philippines",
+      ranges: [
+        { from: [1, 1], to: [3, 15] },
+        { from: [8, 1], to: [9, 15] },
+      ],
+    },
+    SGP: {
+      label: "Singapore",
+      ranges: [
+        { from: [1, 1], to: [3, 15] },
+        { from: [8, 1], to: [9, 15] },
+      ],
+    },
+    MYA: {
+      label: "Myanmar",
+      ranges: [
+        { from: [1, 1], to: [3, 15] },
+        { from: [8, 1], to: [9, 15] },
+      ],
+    },
+    CAM: {
+      label: "Cambodia",
+      ranges: [
+        { from: [1, 1], to: [3, 15] },
+        { from: [8, 1], to: [9, 15] },
+      ],
+    },
+    LAO: {
+      label: "Laos",
+      ranges: [
+        { from: [1, 1], to: [3, 15] },
+        { from: [8, 1], to: [9, 15] },
+      ],
+    },
+    BRU: {
+      label: "Brunei",
+      ranges: [
+        { from: [1, 1], to: [3, 15] },
+        { from: [8, 1], to: [9, 15] },
+      ],
+    },
+    TLS: {
+      label: "Timor-Leste",
+      ranges: [
+        { from: [1, 1], to: [3, 15] },
+        { from: [8, 1], to: [9, 15] },
+      ],
+    },
+    JPN: {
+      label: "Japan",
+      ranges: [
+        { from: [1, 2], to: [3, 31] },
+        { from: [7, 15], to: [8, 15] },
+      ],
+    },
+    KOR: {
+      label: "South Korea",
+      ranges: [
+        { from: [1, 1], to: [3, 25] },
+        { from: [6, 20], to: [7, 31] },
+      ],
+    },
+    USA: {
+      label: "United States",
+      ranges: [
+        { from: [1, 31], to: [4, 23] },
+        { from: [7, 18], to: [8, 14] },
+      ],
+    },
+    BRA: {
+      label: "Brazil",
+      ranges: [
+        { from: [1, 11], to: [3, 7] },
+        { from: [7, 10], to: [9, 2] },
+      ],
+    },
+  };
+
+  static TRANSFER_COUNTRY_ALIASES = {
+    VN: "VIE",
+    VIETNAM: "VIE",
+    TH: "THA",
+    THAILAND: "THA",
+    ID: "INA",
+    INDONESIA: "INA",
+    MY: "MAS",
+    MALAYSIA: "MAS",
+    PH: "PHI",
+    PHILIPPINES: "PHI",
+    SG: "SGP",
+    SINGAPORE: "SGP",
+    MM: "MYA",
+    MYANMAR: "MYA",
+    KH: "CAM",
+    CAMBODIA: "CAM",
+    LA: "LAO",
+    LAOS: "LAO",
+    BN: "BRU",
+    BRUNEI: "BRU",
+    TL: "TLS",
+    "TIMOR-LESTE": "TLS",
+  };
+
+  _transferDateISO(dateISO = null) {
+    return (
+      dateISO ||
+      (typeof GameStorage !== "undefined"
+        ? GameStorage.loadCurrentDate?.()
+        : null) ||
+      new Date().toISOString().slice(0, 10)
+    );
+  }
+
+  _parseTransferDate(dateISO = null) {
+    const raw = String(this._transferDateISO(dateISO) || "").trim();
+    const dateOnly = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (dateOnly) {
+      return new Date(
+        Date.UTC(
+          Number(dateOnly[1]),
+          Number(dateOnly[2]) - 1,
+          Number(dateOnly[3]),
+        ),
+      );
+    }
+    const d = new Date(raw);
+    if (Number.isNaN(d.getTime())) return d;
+    return new Date(
+      Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()),
+    );
+  }
+
+  _transferCountryCode(subject = null) {
+    if (typeof subject === "string" && subject) {
+      const code = subject.toUpperCase();
+      return FootballSimulator.TRANSFER_COUNTRY_ALIASES[code] || code;
+    }
+    const raw =
+      subject?.country ||
+      subject?.homeNation?.code ||
+      subject?.nation ||
+      subject?.code ||
+      null;
+    if (raw) {
+      const code = String(raw).toUpperCase();
+      return FootballSimulator.TRANSFER_COUNTRY_ALIASES[code] || code;
+    }
+    const manager =
+      typeof GameStorage !== "undefined" ? GameStorage.loadManager?.() : null;
+    const code = String(
+      this.playerTeam?.homeNation?.code || manager?.nation || "default",
+    ).toUpperCase();
+    return FootballSimulator.TRANSFER_COUNTRY_ALIASES[code] || code;
+  }
+
+  _transferWindowProfile(subject = null) {
+    const code = this._transferCountryCode(subject);
+    return (
+      FootballSimulator.TRANSFER_WINDOW_PROFILES[code] ||
+      FootballSimulator.TRANSFER_WINDOW_PROFILES.default
+    );
+  }
+
+  _transferSubjectNation(subject = null) {
+    if (subject?.homeNation) return subject.homeNation;
+    const raw =
+      subject?.country ||
+      subject?.countryName ||
+      subject?.nation ||
+      subject?.code ||
+      null;
+    if (raw) {
+      return this._nationForTransferCode(
+        this._transferCountryCode(String(raw)),
+      );
+    }
+    return this.playerTeam?.homeNation || null;
+  }
+
+  _nationForTransferCode(code) {
+    if (!code) return null;
+    const wanted = String(code).toUpperCase();
+    if (typeof getNationByCode === "function") {
+      const hit = getNationByCode(wanted);
+      if (hit) return hit;
+    }
+    const pools = [];
+    if (typeof SEA_NATIONS !== "undefined" && Array.isArray(SEA_NATIONS)) {
+      pools.push(SEA_NATIONS);
+    }
+    if (Array.isArray(GLOBAL_NATIONS)) pools.push(GLOBAL_NATIONS);
+    for (const pool of pools) {
+      const hit = pool.find((n) => {
+        const code = String(n.code || "").toUpperCase();
+        const alias = FootballSimulator.TRANSFER_COUNTRY_ALIASES[code] || code;
+        return code === wanted || alias === wanted;
+      });
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  _nationForPlayer(player) {
+    if (!player) return null;
+    const code = player.nationCode || player.nationalityCode || null;
+    if (code) {
+      const byCode = this._nationForTransferCode(code);
+      if (byCode) return byCode;
+    }
+    const raw = String(player.nationality || "").trim();
+    if (!raw) return null;
+    const normalized = raw === "Vietnamese" ? "Vietnam" : raw;
+    const pools = [];
+    if (typeof SEA_NATIONS !== "undefined" && Array.isArray(SEA_NATIONS)) {
+      pools.push(SEA_NATIONS);
+    }
+    if (Array.isArray(GLOBAL_NATIONS)) pools.push(GLOBAL_NATIONS);
+    for (const pool of pools) {
+      const hit = pool.find(
+        (n) =>
+          n.name === normalized ||
+          n.country === normalized ||
+          n.nationality === normalized,
+      );
+      if (hit) return hit;
+    }
+    const lookup = this._lookupNationCodeByName?.(normalized);
+    return lookup ? this._nationForTransferCode(lookup) : null;
+  }
+
+  _transferRegionForCode(code) {
+    const nation = this._nationForTransferCode(code);
+    if (typeof Team !== "undefined" && Team._regionForNation) {
+      return Team._regionForNation(nation || code);
+    }
+    return nation?.confederation || "default";
+  }
+
+  _transferLocalityScore(player, buyer) {
+    const buyerCode = this._transferCountryCode(buyer);
+    const playerNation = this._nationForPlayer(player);
+    const rawPlayerCode = playerNation?.code || player.nationCode || null;
+    const playerCode = rawPlayerCode
+      ? this._transferCountryCode(String(rawPlayerCode))
+      : null;
+    if (playerCode && playerCode === buyerCode) {
+      return 36;
+    }
+    const buyerRegion = this._transferRegionForCode(buyerCode);
+    const playerRegion =
+      typeof Team !== "undefined" && Team._regionForNation
+        ? Team._regionForNation(playerNation || player?.nationality)
+        : playerNation?.confederation || "default";
+    if (
+      buyerRegion &&
+      playerRegion &&
+      buyerRegion !== "default" &&
+      buyerRegion === playerRegion
+    ) {
+      return 18;
+    }
+    return -10;
+  }
+
+  _dateForWindow(year, month, day) {
+    return new Date(Date.UTC(year, month - 1, day));
+  }
+
+  _windowRangeForYear(range, year) {
+    const start = this._dateForWindow(year, range.from[0], range.from[1]);
+    let end = this._dateForWindow(year, range.to[0], range.to[1]);
+    if (end < start) {
+      end = this._dateForWindow(year + 1, range.to[0], range.to[1]);
+    }
+    return { start, end };
+  }
+
+  // Registration windows vary by association. The buying/listing
+  // club's country decides which profile applies.
+  _isTransferWindowOpen(dateISO = null, subject = null) {
+    const d = this._parseTransferDate(dateISO);
+    if (Number.isNaN(d.getTime())) return true;
+    const profile = this._transferWindowProfile(subject);
+    const y = d.getUTCFullYear();
+    return profile.ranges.some((range) => {
+      const current = this._windowRangeForYear(range, y);
+      const previous = this._windowRangeForYear(range, y - 1);
+      return (
+        (d >= current.start && d <= current.end) ||
+        (d >= previous.start && d <= previous.end)
+      );
+    });
+  }
+
+  _nextTransferWindowLabel(dateISO = null, subject = null) {
+    const nextISO = this._nextTransferWindowISO(dateISO, subject);
+    if (!nextISO) return "the next transfer window";
+    return this._formatDate ? this._formatDate(nextISO) : nextISO;
+  }
+
+  _nextTransferWindowISO(dateISO = null, subject = null) {
+    const d = this._parseTransferDate(dateISO);
+    if (Number.isNaN(d.getTime())) return null;
+    const profile = this._transferWindowProfile(subject);
+    const y = d.getUTCFullYear();
+    const candidates = [];
+    for (const range of profile.ranges) {
+      for (const year of [y - 1, y, y + 1]) {
+        const win = this._windowRangeForYear(range, year);
+        if (d <= win.end) candidates.push(win.start);
+      }
+    }
+    candidates.sort((a, b) => a - b);
+    const next = candidates.find((start) => start >= d) || candidates[0];
+    return next ? next.toISOString().slice(0, 10) : null;
+  }
+
+  _daysBetweenISO(a, b) {
+    const da = new Date(a);
+    const db = new Date(b);
+    if (Number.isNaN(da.getTime()) || Number.isNaN(db.getTime())) return null;
+    return Math.floor((db - da) / 86400000);
+  }
+
+  _playerTransferCooldownInfo(player, dateISO = null, cooldownDays = 90) {
+    const last = player?.transferHistory?.lastTransferDate;
+    if (!last) return { blocked: false, remaining: 0 };
+    const today = this._transferDateISO(dateISO);
+    const elapsed = this._daysBetweenISO(last, today);
+    if (elapsed == null || elapsed >= cooldownDays) {
+      return { blocked: false, remaining: 0 };
+    }
+    return {
+      blocked: true,
+      remaining: cooldownDays - Math.max(0, elapsed),
+      lastTransferDate: last,
+    };
+  }
+
+  _markPlayerTransferred(player, fromClub, toClub, fee, dateISO = null) {
+    if (!player) return;
+    const today = this._transferDateISO(dateISO);
+    player.transferHistory = {
+      ...(player.transferHistory || {}),
+      lastTransferDate: today,
+      fromClub: this._clubTransferName(fromClub),
+      toClub: this._clubTransferName(toClub),
+      fee: fee || 0,
+    };
+  }
+
+  _clubTransferName(club) {
+    if (!club) return "";
+    if (typeof club === "string") return club;
+    return club.clubName || club.name || club.countryName || "";
+  }
+
   // Player transfer fee estimate. CM 03/04's value model is a
   // power curve on CA + position-aware bumps + age + contract
   // remaining. We approximate with:
@@ -12305,39 +19182,198 @@ class FootballSimulator {
     return fee >= Math.round(value * askMult);
   }
 
-  // Run K random bid attempts between CPU clubs. Each attempt picks
-  // a random buyer + a random seller + a random target player, then
-  // walks the full chain: cpuConsidersFreeAgent (positional need
-  // and quality band) → affordability gate → personal terms (rep
-  // gap + wage satisfaction) → seller's fee gate. If every step
-  // succeeds, the transfer executes and a bulletin is queued.
-  _simulateInterClubTransfers(league) {
-    if (!Array.isArray(league)) return;
-    const cpuClubs = league.filter((c) => !c.isUserClub);
-    if (cpuClubs.length < 2) return;
-    const bulletins = [];
+  _playerOverall(player) {
+    if (!player) return 60;
+    return Math.round(
+      player?.overall ||
+        (typeof this.calculateOverall === "function"
+          ? this.calculateOverall(player)
+          : 60) ||
+        60,
+    );
+  }
 
-    // ~5 attempts per match-day cycle. Most won't go through (the
-    // valuation/gate stack is intentionally strict), so a small
-    // number of completions per week is realistic.
-    const NUM_ATTEMPTS = 5;
+  _positionGroup(position) {
+    if (position === "GK") return "GK";
+    if (["CB", "LB", "RB", "LWB", "RWB"].includes(position)) return "DEF";
+    if (["DM", "CM", "AM", "LM", "RM"].includes(position)) return "MID";
+    if (["LW", "RW", "ST"].includes(position)) return "ATT";
+    return position || "MID";
+  }
+
+  _clubPositionDepth(club, position, { group = false } = {}) {
+    const wanted = group ? this._positionGroup(position) : position;
+    return (club?.players || []).filter((p) =>
+      group ? this._positionGroup(p.position) === wanted : p.position === wanted,
+    ).length;
+  }
+
+  _cpuConsidersInterClubPlayer(player, buyer) {
+    if (!player || !buyer || player.isGhost) return false;
+    if (!this._isTransferWindowOpen(null, buyer)) return false;
+    if (this._playerTransferCooldownInfo(player).blocked) return false;
+    if ((buyer.players || []).some((p) => this._samePlayerRecord(p, player))) {
+      return false;
+    }
+    const ovr = this._playerOverall(player);
+    const budget = buyer.budget || 60;
+    const minOvr = Math.max(42, Math.round(34 + budget * 0.32));
+    const maxOvr = Math.min(96, Math.round(minOvr + 26));
+    const listed = player.transferListed?.status === "listed";
+    if (ovr < minOvr - (listed ? 8 : 3) || ovr > maxOvr + 4) return false;
+
+    const exactDepth = this._clubPositionDepth(buyer, player.position);
+    const groupDepth = this._clubPositionDepth(buyer, player.position, {
+      group: true,
+    });
+    if (player.position === "GK" && exactDepth >= 3) {
+      const weakestGk = (buyer.players || [])
+        .filter((p) => p.position === "GK")
+        .sort((a, b) => this._playerOverall(a) - this._playerOverall(b))[0];
+      return listed && weakestGk && ovr >= this._playerOverall(weakestGk) + 2;
+    }
+    if (exactDepth <= 2) return true;
+    if (listed && exactDepth <= 4) return true;
+    if (groupDepth <= 5 && exactDepth <= 3) return true;
+
+    const samePos = (buyer.players || []).filter(
+      (p) => p.position === player.position,
+    );
+    const weakest = samePos
+      .slice()
+      .sort((a, b) => this._playerOverall(a) - this._playerOverall(b))[0];
+    return !!weakest && ovr >= this._playerOverall(weakest) + (listed ? 1 : 3);
+  }
+
+  _pickInterClubTarget(seller, buyer) {
+    const squad = (seller?.players || []).filter((p) => p && !p.isGhost);
+    if (squad.length <= 14) return null;
+    const candidates = squad
+      .filter((p) => this._cpuConsidersInterClubPlayer(p, buyer))
+      .map((player) => {
+        const listed = player.transferListed?.status === "listed";
+        const ovr = this._playerOverall(player);
+        const age = player.age || 24;
+        const wage = player.contract?.wage || 0;
+        const sellerDepth = this._clubPositionDepth(seller, player.position);
+        const buyerDepth = this._clubPositionDepth(buyer, player.position);
+        const surplus = Math.max(0, sellerDepth - 2) * 8;
+        const need = Math.max(0, 4 - buyerDepth) * 10;
+        const targetRating = Math.min(
+          90,
+          Math.max(52, Math.round(34 + (buyer.budget || 60) * 0.32)),
+        );
+        const sellPressure =
+          (listed ? 65 : 0) +
+          (age >= 30 ? 18 : age >= 27 ? 8 : 0) +
+          (wage >= 30000 ? 12 : wage >= 15000 ? 6 : 0);
+        const fit = Math.max(0, 76 - Math.abs(ovr - targetRating));
+        const locality = this._transferLocalityScore(player, buyer);
+        return {
+          player,
+          score:
+            sellPressure +
+            surplus +
+            need +
+            fit +
+            locality +
+            Math.random() * 20,
+        };
+      })
+      .sort((a, b) => b.score - a.score);
+    if (!candidates.length) return null;
+    return candidates[Math.floor(Math.random() * Math.min(4, candidates.length))]
+      .player;
+  }
+
+  _pickInterClubSeller(buyer, sellers) {
+    const pool = (sellers || []).filter(
+      (club) => club && club !== buyer && Array.isArray(club.players),
+    );
+    if (!pool.length) return null;
+    const buyerCode = this._transferCountryCode(buyer);
+    const buyerRegion = this._transferRegionForCode(buyerCode);
+    const weighted = pool.map((club) => {
+      const code = this._transferCountryCode(club);
+      const region = this._transferRegionForCode(code);
+      let weight = 1;
+      if (code && code === buyerCode) weight += 6;
+      else if (
+        region &&
+        buyerRegion &&
+        region !== "default" &&
+        region === buyerRegion
+      ) {
+        weight += 3;
+      }
+      if (club.synthetic) weight *= 0.6;
+      weight *= 0.75 + Math.random() * 0.5;
+      return { club, weight };
+    });
+    const total = weighted.reduce((sum, rec) => sum + rec.weight, 0);
+    let roll = Math.random() * Math.max(0.0001, total);
+    for (const rec of weighted) {
+      roll -= rec.weight;
+      if (roll <= 0) return rec.club;
+    }
+    return weighted[weighted.length - 1]?.club || null;
+  }
+
+  _interClubBidFee(player) {
+    const listedAsk =
+      player?.transferListed?.status === "listed"
+        ? Math.round(player.transferListed.askingPrice || 0)
+        : 0;
+    if (listedAsk) {
+      return Math.max(
+        100_000,
+        Math.round((listedAsk * (0.95 + Math.random() * 0.12)) / 25_000) *
+          25_000,
+      );
+    }
+    const value = this._estimatePlayerValue(player);
+    return Math.max(
+      100_000,
+      Math.round((value * (1.0 + Math.random() * 0.25)) / 25_000) * 25_000,
+    );
+  }
+
+  // Run bid attempts between CPU clubs. The market favors listed
+  // players, surplus positions, older/high-wage players, and buyers
+  // with an actual squad need. If every gate succeeds, the transfer
+  // executes and a bulletin is queued.
+  _simulateInterClubTransfers(league, options = {}) {
+    if (!Array.isArray(league)) return;
+    const worldClubs =
+      typeof GameStorage !== "undefined" && options.includeWorld !== false
+        ? GameStorage.loadWorldClubs?.() || []
+        : [];
+    this._initialiseClubFinance?.(worldClubs);
+    const cpuClubs = league
+      .filter((c) => !c.isUserClub)
+      .concat((worldClubs || []).filter((c) => !c.isUserClub));
+    const buyers = cpuClubs.filter((c) => this._isTransferWindowOpen(null, c));
+    if (buyers.length < 1 || cpuClubs.length < 2) return;
+    const bulletins = [];
+    let moved = 0;
+
+    const baseAttempts = Math.max(1, Math.round(options.attempts || 12));
+    const worldScale = worldClubs.length
+      ? Math.min(80, Math.ceil(cpuClubs.length * 0.08))
+      : 0;
+    const NUM_ATTEMPTS = Math.max(baseAttempts, worldScale);
     for (let i = 0; i < NUM_ATTEMPTS; i++) {
-      const buyer = cpuClubs[Math.floor(Math.random() * cpuClubs.length)];
+      const buyer = buyers[Math.floor(Math.random() * buyers.length)];
       const sellers = cpuClubs.filter((c) => c !== buyer);
       if (!sellers.length) continue;
-      const seller = sellers[Math.floor(Math.random() * sellers.length)];
-      const sellerSquad = seller.players || [];
-      if (sellerSquad.length <= 14) continue; // don't strip thin rosters
-      const target =
-        sellerSquad[Math.floor(Math.random() * sellerSquad.length)];
+      const seller = this._pickInterClubSeller(buyer, sellers);
+      if (!seller) continue;
+      const target = this._pickInterClubTarget(seller, buyer);
       if (!target) continue;
-
-      // Buyer must have positional need + quality fit.
-      if (!Team.cpuConsidersFreeAgent(target, buyer)) continue;
 
       // Build candidate offer — fee from valuation, fresh contract
       // tracking buyer's wage scale.
-      const fee = this._estimatePlayerValue(target);
+      const fee = this._interClubBidFee(target);
       const wage = Team.estimateWage(target, buyer.budget || 60);
       const terms = {
         wage,
@@ -12370,20 +19406,30 @@ class FootballSimulator {
 
       // Execute the transfer + bank money on both sides.
       if (this._executeInterClubTransfer(buyer, seller, target, fee, terms)) {
-        bulletins.push(this._buildInterClubTransferBulletin(target, buyer, seller, fee, terms));
+        moved++;
+        bulletins.push(
+          this._buildInterClubTransferBulletin(
+            target,
+            buyer,
+            seller,
+            fee,
+            terms,
+          ),
+        );
       }
+    }
+
+    if (moved && worldClubs.length && GameStorage.saveWorldClubs) {
+      GameStorage.saveWorldClubs(worldClubs);
     }
 
     // Push up to 3 newsworthy bulletins; cap to keep the news feed
     // readable when several stars move in one tick.
     if (bulletins.length) {
-      if (!this.eventQueue) this.eventQueue = [];
       bulletins
         .sort((a, b) => (b._newsRank || 0) - (a._newsRank || 0))
         .slice(0, 3)
-        .forEach((b) =>
-          this.eventQueue.push({ type: "social", event: b }),
-        );
+        .forEach((b) => this._queueSocialEvent(b));
     }
   }
 
@@ -12392,7 +19438,9 @@ class FootballSimulator {
   // club. Returns true on success.
   _executeInterClubTransfer(buyer, seller, player, fee, terms) {
     const sellerPlayers = seller.players || [];
-    const idx = sellerPlayers.findIndex((p) => p.id === player.id);
+    const idx = sellerPlayers.findIndex((p) =>
+      this._samePlayerRecord(p, player),
+    );
     if (idx < 0) return false;
     sellerPlayers.splice(idx, 1);
     const today =
@@ -12404,6 +19452,7 @@ class FootballSimulator {
       yearlyRise: terms.yearlyRise,
       signedDate: today,
     };
+    this._markPlayerTransferred(player, seller, buyer, fee, today);
     delete player.transferListed;
     // Take a free shirt number (lowest unused 1-30, else 30+).
     const taken = new Set(
@@ -12436,11 +19485,15 @@ class FootballSimulator {
     const newsworthy =
       isStar || (buyer.reputation || 3) >= 4 || (seller.reputation || 3) >= 4;
     const feeStr = this._fmtMoney(fee);
+    const buyerName = this._clubTransferName(buyer);
+    const sellerName = this._clubTransferName(seller);
     const tag = isStar
       ? "Marquee deal"
       : (buyer.reputation || 3) >= 4
         ? "Top-flight move"
-        : "League transfer";
+        : !buyer.clubName || !seller.clubName
+          ? "Non-league transfer"
+          : "League transfer";
     return {
       id: "icxfer_" + player.id + "_" + Date.now(),
       category: "media",
@@ -12448,15 +19501,13 @@ class FootballSimulator {
       scope: "info",
       eventType: "transferRumor",
       player,
-      clubs: [
-        { name: seller.clubName },
-        { name: buyer.clubName },
-      ],
-      _newsRank: (isStar ? 100 : 0) + (newsworthy ? 30 : 0) + Math.max(0, ovr - 60),
-      headline: `${flag}${player.name} (OVR ${ovr}) ${seller.clubName} → ${buyer.clubName} · £${feeStr}`,
+      clubs: [{ name: sellerName }, { name: buyerName }],
+      _newsRank:
+        (isStar ? 100 : 0) + (newsworthy ? 30 : 0) + Math.max(0, ovr - 60),
+      headline: `${flag}${player.name} (OVR ${ovr}) ${sellerName} → ${buyerName} · £${feeStr}`,
       body:
-        `<b>${tag}.</b> ${buyer.clubName} have completed the signing of ` +
-        `${player.name} from ${seller.clubName} for <b>£${feeStr}</b> on a ` +
+        `<b>${tag}.</b> ${buyerName} have completed the signing of ` +
+        `${player.name} from ${sellerName} for <b>£${feeStr}</b> on a ` +
         `<b>${terms.lengthYears}-year</b> deal worth ` +
         `<b>£${(terms.wage || 0).toLocaleString()}/wk</b>.`,
     };
@@ -12477,7 +19528,8 @@ class FootballSimulator {
     if (typeof GameStorage === "undefined") return;
     const today = GameStorage.loadCurrentDate?.() || null;
 
-    const tick = (p) => {
+    // Physio speeds up the user squad's recovery (recoverMult > 1).
+    const tick = (p, recoverMult = 1) => {
       let changed = false;
       if (p.injury) {
         let days = 7;
@@ -12491,14 +19543,19 @@ class FootballSimulator {
         }
         p.injury.daysRemaining = Math.max(
           0,
-          (p.injury.daysRemaining || 0) - days,
+          (p.injury.daysRemaining || 0) - days * recoverMult,
         );
-        if (p.injury.daysRemaining <= 0) p.injury = null;
+        if (p.injury.daysRemaining <= 0.5) p.injury = null;
         changed = true;
       }
       if (p.suspension && (p.suspension.matchesRemaining || 0) > 0) {
         p.suspension.matchesRemaining -= 1;
         if (p.suspension.matchesRemaining <= 0) p.suspension = null;
+        changed = true;
+      }
+      if (p.absence && (p.absence.matchesRemaining || 0) > 0) {
+        p.absence.matchesRemaining -= 1;
+        if (p.absence.matchesRemaining <= 0) p.absence = null;
         changed = true;
       }
       return changed;
@@ -12507,11 +19564,13 @@ class FootballSimulator {
     // Tick the league (every club's roster, including the
     // user club's mirror entry).
     let leagueChanged = false;
+    const physioMult = this._physioMult();
     const league = GameStorage.loadLeague();
     if (Array.isArray(league)) {
       for (const club of league) {
+        const rm = club.isUserClub ? physioMult : 1;
         for (const p of club.players || []) {
-          if (tick(p)) leagueChanged = true;
+          if (tick(p, rm)) leagueChanged = true;
         }
       }
       if (leagueChanged) GameStorage.saveLeague(league);
@@ -12522,7 +19581,7 @@ class FootballSimulator {
     // These are separate from `league.user.players` post-load.
     let teamChanged = false;
     (this.playerTeam?.players || []).forEach((p) => {
-      if (tick(p)) teamChanged = true;
+      if (tick(p, physioMult)) teamChanged = true;
     });
     if (teamChanged && this.playerTeam) {
       try {
@@ -12610,6 +19669,7 @@ class FootballSimulator {
     if (typeof GameStorage === "undefined") return;
     const freeAgents = GameStorage.loadFreeAgents();
     const league = GameStorage.loadLeague();
+    const worldClubs = GameStorage.loadWorldClubs?.() || [];
     if (!Array.isArray(freeAgents) || !freeAgents.length) return;
     if (!Array.isArray(league) || !league.length) return;
     // Ensure every club has live finance before the CPU bidding
@@ -12617,11 +19677,20 @@ class FootballSimulator {
     // so without this every CPU bid would fall back to the static
     // `budget × 1M` proxy and ignore CPU cashflow.
     this._initialiseClubFinance(league);
+    this._initialiseClubFinance(worldClubs);
 
-    const cpuClubs = league.filter((c) => !c.isUserClub);
+    const cpuClubs = league
+      .filter((c) => !c.isUserClub)
+      .map((club) => ({ club, pool: league }))
+      .concat(
+        (worldClubs || [])
+          .filter((c) => !c.isUserClub)
+          .map((club) => ({ club, pool: worldClubs })),
+      );
     const pending = GameStorage.loadPendingOffers();
     const bulletins = [];
     const signedIds = new Set();
+    let worldChanged = false;
 
     for (const player of freeAgents) {
       if (signedIds.has(player.id)) continue;
@@ -12634,7 +19703,9 @@ class FootballSimulator {
 
       // Collect CPU bids that the player would accept.
       const cpuBids = [];
-      for (const club of cpuClubs) {
+      for (const rec of cpuClubs) {
+        const { club, pool } = rec;
+        if (!this._isTransferWindowOpen(null, club)) continue;
         if (!Team.cpuConsidersFreeAgent(player, club)) continue;
         const terms = Team.cpuOfferTermsForFreeAgent(player, club);
         // Phase 1: gate CPU bids by affordability so a CPU club can't
@@ -12642,19 +19713,15 @@ class FootballSimulator {
         // applies the reputation-gap refusal (gap ≥ 2 → flat reject),
         // so stars naturally turn down small clubs.
         if (!this._clubCanAffordOffer(club, terms).ok) continue;
-        const res = this._evaluateContractOffer(
-          player,
-          terms,
-          demanded,
-          club,
-        );
+        const res = this._evaluateContractOffer(player, terms, demanded, club);
         if (res.outcome === "accepted") {
           // Satisfaction: effective weekly wage vs. demanded.
           const signOnPerWk =
             terms.signOnFee / Math.max(1, terms.lengthYears * 52);
           const eff =
             (terms.wage + signOnPerWk) * (1 + (terms.yearlyRise / 100) * 0.5);
-          cpuBids.push({ club, terms, sat: eff / demanded });
+          const locality = this._transferLocalityScore(player, club) / 100;
+          cpuBids.push({ club, pool, terms, sat: eff / demanded + locality });
         }
       }
       if (!cpuBids.length) continue;
@@ -12674,7 +19741,8 @@ class FootballSimulator {
 
       // CPU wins — player signs with `best.club`.
       signedIds.add(player.id);
-      this._signFreeAgentToClub(player, best.club, best.terms, league);
+      this._signFreeAgentToClub(player, best.club, best.terms, best.pool);
+      if (best.pool === worldClubs) worldChanged = true;
       // Bulletin if the user was in the running.
       if (userOffer) {
         bulletins.push(
@@ -12715,23 +19783,26 @@ class FootballSimulator {
         freeAgents.filter((p) => !signedIds.has(p.id)),
       );
       GameStorage.saveLeague(league);
+      if (worldChanged && GameStorage.saveWorldClubs) {
+        GameStorage.saveWorldClubs(worldClubs);
+      }
       GameStorage.savePendingOffers(pending);
     }
     if (bulletins.length) {
-      if (!this.eventQueue) this.eventQueue = [];
       // Push to back of queue so user reads them on their next
       // Next-Event click. Each is logged into bulletin history
       // when rendered (via _appendBulletinHistory).
-      bulletins.forEach((b) =>
-        this.eventQueue.push({ type: "social", event: b }),
-      );
+      bulletins.forEach((b) => this._queueSocialEvent(b));
     }
   }
 
   // Move a free agent onto a CPU club's roster + tag with contract
   // terms. Updates the league entry in place; caller persists.
-  _signFreeAgentToClub(player, club, terms, league) {
-    const target = league.find((c) => c.clubName === club.clubName);
+  _signFreeAgentToClub(player, club, terms, clubs) {
+    const clubName = this._clubTransferName(club);
+    const target = (clubs || []).find(
+      (c) => c === club || this._clubTransferName(c) === clubName,
+    );
     if (!target) return;
     if (!Array.isArray(target.players)) target.players = [];
     // Take a roster shirt number — lowest unused 1-30, else 30+.
@@ -12753,6 +19824,7 @@ class FootballSimulator {
         signedDate: signedISO,
       },
     };
+    this._markPlayerTransferred(signed, "Free agent", target, 0, signedISO);
     target.players.push(signed);
   }
 
@@ -12793,6 +19865,7 @@ class FootballSimulator {
     const isStar = ovr >= 78;
     const wage = (terms?.wage || 0).toLocaleString();
     const len = terms?.lengthYears || 0;
+    const clubName = this._clubTransferName(signingClub);
     const tag = isStar
       ? "Marquee signing"
       : (signingClub?.reputation || 3) >= 4
@@ -12805,11 +19878,11 @@ class FootballSimulator {
       scope: "info",
       eventType: "transferRumor",
       player,
-      clubs: [{ name: signingClub.clubName }],
+      clubs: [{ name: clubName }],
       _newsRank: player._newsRank || 0,
-      headline: `${flag}${player.name} (OVR ${ovr}) signs for ${signingClub.clubName}`,
+      headline: `${flag}${player.name} (OVR ${ovr}) signs for ${clubName}`,
       body:
-        `<b>${tag}.</b> ${signingClub.clubName} have completed the signing of ` +
+        `<b>${tag}.</b> ${clubName} have completed the signing of ` +
         `${player.name} on a <b>${len}-year</b> contract worth ` +
         `<b>£${wage}/wk</b>.`,
     };
@@ -12820,6 +19893,7 @@ class FootballSimulator {
     const cw = cpuTerms.wage.toLocaleString();
     const cl = cpuTerms.lengthYears;
     const uw = userOffer?.terms?.wage?.toLocaleString() || "—";
+    const clubName = this._clubTransferName(signingClub);
     return {
       id: "poach_" + player.id + "_" + Date.now(),
       category: "media",
@@ -12827,11 +19901,11 @@ class FootballSimulator {
       scope: "info",
       eventType: "transferRumor", // no morale impact on user squad
       player,
-      clubs: [{ name: signingClub.clubName }],
-      headline: `${flag}${player.name} signs for ${signingClub.clubName}`,
+      clubs: [{ name: clubName }],
+      headline: `${flag}${player.name} signs for ${clubName}`,
       body:
         `Your contract talks with ${player.name} have collapsed. ` +
-        `${signingClub.clubName} have completed a deal worth ` +
+        `${clubName} have completed a deal worth ` +
         `<b>£${cw}/wk</b> over <b>${cl} year${cl === 1 ? "" : "s"}</b>, ` +
         `which the player chose ahead of your offer of <b>£${uw}/wk</b>.`,
     };
@@ -12923,10 +19997,15 @@ class FootballSimulator {
       offer.outcome === "counter" ||
       offer.outcome === "fee-counter" ||
       offer.outcome === "player-counter";
+    const acceptedActionLabel =
+      offer.bidType === "inter-club" &&
+      !this._isTransferWindowOpen(null, this.playerTeam)
+        ? "✓ Agree Deal"
+        : "✓ Sign Player";
     const actionsBlock =
       offer.outcome === "accepted"
         ? `<div class="ch-contract-actions">
-                          <button id="coSignBtn"   class="ch-cta-btn">✓ Sign Player</button>
+                          <button id="coSignBtn"   class="ch-cta-btn">${acceptedActionLabel}</button>
                           <button id="coWalkBtn"   class="ch-cta-btn ch-cta-secondary">Walk away</button>
                        </div>`
         : isCounter
@@ -13051,7 +20130,9 @@ class FootballSimulator {
       // club poached them between offer-due and click, fail
       // gracefully and refresh the view.
       const freeAgents = GameStorage.loadFreeAgents() || [];
-      const idx = freeAgents.findIndex((p) => p.id === player.id);
+      const idx = freeAgents.findIndex((p) =>
+        this._samePlayerRecord(p, player),
+      );
       if (idx < 0) {
         alert(`${player.name} has already signed elsewhere.`);
         this._clearPendingOffer(player.id);
@@ -13086,6 +20167,7 @@ class FootballSimulator {
         goals: 0,
         assists: 0,
       };
+      this._markPlayerTransferred(signed, "Free agent", this.playerTeam, 0, today);
       delete signed.transferListed;
 
       // Add to user squad. New signings land in Reserve (the
@@ -13162,8 +20244,9 @@ class FootballSimulator {
       const worldClubs = GameStorage.loadWorldClubs?.() || [];
       const sellingPool = scope === "world" ? worldClubs : league;
       const sellingClub = sellingPool.find(
-        (c) => c.clubName === offer.sellingClubName,
+        (c) => this._clubTransferName(c) === offer.sellingClubName,
       );
+      const sellingClubName = offer.sellingClubName || this._clubTransferName(sellingClub);
       if (!sellingClub) {
         alert(`Selling club ${offer.sellingClubName} not found.`);
         this._clearPendingOffer(player.id);
@@ -13171,12 +20254,14 @@ class FootballSimulator {
         return;
       }
       const sellerPlayers = sellingClub.players || [];
-      const idx = sellerPlayers.findIndex((p) => p.id === player.id);
+      const idx = sellerPlayers.findIndex((p) =>
+        this._samePlayerRecord(p, player),
+      );
       if (idx < 0) {
         // CPU activity may have already moved the player elsewhere
         // (inter-club sim from Phase 3a, or selling club's bankruptcy
         // fire-sale). Bail gracefully.
-        alert(`${player.name} is no longer at ${sellingClub.clubName}.`);
+        alert(`${player.name} is no longer at ${sellingClubName}.`);
         this._clearPendingOffer(player.id);
         this._navBack();
         return;
@@ -13184,6 +20269,51 @@ class FootballSimulator {
       const sourcePlayer = sellerPlayers[idx];
       const today =
         GameStorage.loadCurrentDate() || new Date().toISOString().slice(0, 10);
+
+      if (!this._isTransferWindowOpen(today, this.playerTeam)) {
+        const registrationDate = this._nextTransferWindowISO(today, this.playerTeam);
+        const scheduled = {
+          id: "sched_" + Date.now() + "_" + Math.floor(Math.random() * 1000),
+          type: "inter-club",
+          playerId: sourcePlayer.id,
+          playerName: sourcePlayer.name,
+          sellingClubName,
+          sellingClubScope: scope,
+          buyingClubName: this.playerTeam.clubName,
+          fee: offer.fee || 0,
+          terms: offer.terms,
+          agreedDate: today,
+          registrationDate,
+        };
+        const list = GameStorage.loadScheduledTransfers?.() || [];
+        const next = list.filter(
+          (t) =>
+            !(
+              t.type === "inter-club" &&
+              String(t.playerId) === String(scheduled.playerId) &&
+              t.sellingClubName === scheduled.sellingClubName
+            ),
+        );
+        next.push(scheduled);
+        GameStorage.saveScheduledTransfers?.(next);
+        this._clearPendingOffer(player.id);
+        this._appendBulletinHistory({
+          id: `future-xfer:${sourcePlayer.id}:${today}`,
+          category: "transfer",
+          icon: "📝",
+          headline: `Future transfer agreed: ${sourcePlayer.name}`,
+          body:
+            `${sourcePlayer.name} will join from ${sellingClubName} when registration opens on ` +
+            `<b>${this._formatDate(registrationDate)}</b>. Fee agreed: <b>£${this._fmtMoney(scheduled.fee)}</b>.`,
+          scope: "player",
+          player: { id: sourcePlayer.id, name: sourcePlayer.name },
+        });
+        this._navigateTo("👥 Squad", () => {
+          this._setClubhouseView("squad");
+          this._renderClubhouseSquad();
+        });
+        return;
+      }
 
       // Take a free shirt number on the user squad.
       const taken = new Set(
@@ -13210,6 +20340,13 @@ class FootballSimulator {
         goals: 0,
         assists: 0,
       };
+      this._markPlayerTransferred(
+        signed,
+        sellingClub,
+        this.playerTeam,
+        offer.fee || 0,
+        today,
+      );
       delete signed.transferListed;
 
       // Move player.
@@ -13235,7 +20372,7 @@ class FootballSimulator {
           date: today,
           type: "transfer-in",
           amount: -(fee + signOn),
-          note: `${signed.name} from ${sellingClub.clubName} · fee £${this._fmtMoney(fee)}`,
+          note: `${signed.name} from ${sellingClubName} · fee £${this._fmtMoney(fee)}`,
         });
         if (userClub.finance.history.length > 50) {
           userClub.finance.history = userClub.finance.history.slice(-50);
@@ -13262,9 +20399,9 @@ class FootballSimulator {
         id: `xfer-in:${signed.id}:${today}`,
         category: "transfer",
         icon: "✍️",
-        headline: `Signed ${signed.name} from ${sellingClub.clubName}`,
+        headline: `Signed ${signed.name} from ${sellingClubName}`,
         body:
-          `${signed.name} joins from ${sellingClub.clubName} for ` +
+          `${signed.name} joins from ${sellingClubName} for ` +
           `<b>£${this._fmtMoney(fee)}</b> on £${offer.terms.wage.toLocaleString()}/wk for ` +
           `${offer.terms.lengthYears} year${offer.terms.lengthYears === 1 ? "" : "s"}.`,
         scope: "player",
@@ -13278,6 +20415,126 @@ class FootballSimulator {
       });
     } finally {
       this._signingInProgress = false;
+    }
+  }
+
+  _processScheduledTransfers(currentISO = null) {
+    if (typeof GameStorage === "undefined" || !this.playerTeam) return;
+    const today =
+      currentISO ||
+      GameStorage.loadCurrentDate?.() ||
+      new Date().toISOString().slice(0, 10);
+    const scheduled = GameStorage.loadScheduledTransfers?.() || [];
+    if (!scheduled.length) return;
+
+    const remaining = [];
+    let changedLeague = false;
+    let changedWorld = false;
+    let changedTeam = false;
+    const league = GameStorage.loadLeague() || [];
+    const worldClubs = GameStorage.loadWorldClubs?.() || [];
+    const userClub = league.find((c) => c.isUserClub) || null;
+
+    for (const deal of scheduled) {
+      if (!deal?.registrationDate || deal.registrationDate > today) {
+        remaining.push(deal);
+        continue;
+      }
+      if (deal.type !== "inter-club") {
+        remaining.push(deal);
+        continue;
+      }
+      const pool = deal.sellingClubScope === "world" ? worldClubs : league;
+      const sellingClub = pool.find(
+        (c) => this._clubTransferName(c) === deal.sellingClubName,
+      );
+      const sellerPlayers = sellingClub?.players || [];
+      const idx = sellerPlayers.findIndex(
+        (p) => String(p.id) === String(deal.playerId),
+      );
+      if (!sellingClub || idx < 0) {
+        continue;
+      }
+      const [sourcePlayer] = sellerPlayers.splice(idx, 1);
+      const taken = new Set(
+        (this.playerTeam.players || [])
+          .map((p) => p.number)
+          .filter((n) => n != null),
+      );
+      let num = 1;
+      while (taken.has(num) && num < 99) num++;
+      const signed = {
+        ...sourcePlayer,
+        number: num,
+        contract: {
+          wage: deal.terms.wage,
+          lengthYears: deal.terms.lengthYears,
+          signOnFee: deal.terms.signOnFee,
+          yearlyRise: deal.terms.yearlyRise,
+          signedDate: today,
+        },
+        appearances: 0,
+        goals: 0,
+        assists: 0,
+      };
+      this._markPlayerTransferred(
+        signed,
+        sellingClub,
+        this.playerTeam,
+        deal.fee || 0,
+        today,
+      );
+      delete signed.transferListed;
+      this.playerTeam.players.push(signed);
+      if (Array.isArray(this.playerTeam.bench)) this.playerTeam.bench.push(signed);
+      if (userClub) userClub.players = this.playerTeam.players;
+
+      const fee = deal.fee || 0;
+      const signOn = deal.terms.signOnFee || 0;
+      if (userClub?.finance) {
+        userClub.finance.cash -= fee + signOn;
+        userClub.finance.totals.purchases =
+          (userClub.finance.totals.purchases || 0) + fee;
+        userClub.finance.totals.operations =
+          (userClub.finance.totals.operations || 0) + signOn;
+        userClub.finance.history.push({
+          date: today,
+          type: "transfer-in",
+          amount: -(fee + signOn),
+          note: `${signed.name} from ${deal.sellingClubName} · scheduled deal`,
+        });
+        if (userClub.finance.history.length > 50) {
+          userClub.finance.history = userClub.finance.history.slice(-50);
+        }
+      }
+      if (sellingClub.finance) {
+        sellingClub.finance.cash += fee;
+        sellingClub.finance.totals.sales =
+          (sellingClub.finance.totals.sales || 0) + fee;
+      }
+      this._appendBulletinHistory({
+        id: `scheduled-xfer:${signed.id}:${today}`,
+        category: "transfer",
+        icon: "✍️",
+        headline: `Transfer completed: ${signed.name}`,
+        body:
+          `${signed.name}'s agreed move from ${deal.sellingClubName} has completed ` +
+          `for <b>£${this._fmtMoney(fee)}</b>.`,
+        scope: "player",
+        player: { id: signed.id, name: signed.name },
+      });
+      changedTeam = true;
+      changedLeague = true;
+      if (deal.sellingClubScope === "world") changedWorld = true;
+    }
+
+    GameStorage.saveScheduledTransfers?.(remaining);
+    if (changedLeague) GameStorage.saveLeague(league);
+    if (changedWorld && GameStorage.saveWorldClubs) {
+      GameStorage.saveWorldClubs(worldClubs);
+    }
+    if (changedTeam) {
+      GameStorage.savePlayerTeam?.(this.playerTeam.serialize());
     }
   }
 
@@ -13646,8 +20903,7 @@ class FootballSimulator {
 
     const clubCell = (w) => {
       const clubName = w.holder?.clubName || w.holder?.name;
-      if (clubName)
-        return `<span class="club-link" data-club-name="${clubName}">${clubName}</span>`;
+      if (clubName) return this._clubLabelHTML(clubName, { size: 18 });
       if (w.holderKind === "free") return "Free agent";
       return "—";
     };
@@ -13774,6 +21030,177 @@ class FootballSimulator {
     });
   }
 
+  // Returns the manager's avatar, generating + persisting one the first
+  // time it's needed (older saves never stored one). The manager is an
+  // older figure — a 40-62 age so the avatar greys / lines naturally.
+  _ensureManagerAvatar(mgr) {
+    if (!mgr) return null;
+    if (mgr.avatar) return mgr.avatar;
+    if (typeof AvatarGenerator === "undefined" || typeof Random === "undefined")
+      return null;
+    const nm = String(mgr.name || "Manager");
+    let seed = 5;
+    for (let i = 0; i < nm.length; i++)
+      seed = (seed * 31 + nm.charCodeAt(i)) >>> 0;
+    const ar = Random.seeded(seed + 11);
+    const age = 40 + Math.floor(ar() * 23); // gaffers are 40-62
+    mgr.avatar = AvatarGenerator.generateAvatar(seed, null, {
+      age,
+      nation: mgr.nationName ? { name: mgr.nationName } : null,
+    });
+    try {
+      GameStorage.saveManager?.(mgr);
+    } catch (e) {}
+    return mgr.avatar;
+  }
+
+  // Builds the office-room illustration shown atop the Manager's Office —
+  // a desk, a window onto the pitch, a trophy shelf, a club pennant, and
+  // the manager himself, drawn from his avatar (skin, hair, age, beard).
+  _managersOfficeSVG(mgr, club) {
+    const av = this._ensureManagerAvatar(mgr);
+    const AG = typeof AvatarGenerator !== "undefined" ? AvatarGenerator : null;
+    const kit = (club && club.jerseyColor) || "#c8a23a";
+    const kitD = AG ? AG.shade(kit, -18) : kit;
+    const kitL = AG ? AG.shade(kit, 26) : kit;
+    const ink = "#14141a";
+    const skin = (av && av.skin) || "#E8A87C";
+    const skinD = AG ? AG.shade(skin, -22) : "#b07a4a";
+    const lipC = AG ? AG.shade(skin, -42) : "#7a4a35";
+    let hairCol = (av && av.hair) || "#3a2a1a";
+    let bald = !!(av && av.hairStyle === "bald");
+    const beard = !!(av && av.hasBeard);
+    if (av && AG && AG._ageEffects) {
+      const fx = AG._ageEffects(av);
+      hairCol = AG._mix(hairCol, "#d2d2ce", fx.grey);
+      if (fx.recede > 0.82) bald = true;
+    }
+    const browCol = AG ? AG.shade(hairCol, -16) : hairCol;
+
+    // ── Manager — head + suit, seated behind the desk ──────────────
+    const mcx = 150;
+    let m = "";
+    m += `<rect x="128" y="44" width="44" height="48" rx="7" fill="#26262f"/>`;
+    m += `<rect x="131" y="47" width="38" height="42" rx="5" fill="#31313c"/>`;
+    m += `<rect x="${mcx - 5}" y="62" width="10" height="12" fill="${skin}"/>`;
+    m += `<path d="M${mcx - 30},98 L${mcx - 28},78 Q${mcx - 24},71 ${mcx - 9},70 L${mcx},74 L${mcx + 9},70 Q${mcx + 24},71 ${mcx + 28},78 L${mcx + 30},98 Z" fill="#34353f" stroke="${ink}" stroke-width="0.8"/>`;
+    m += `<polygon points="${mcx - 9},70 ${mcx + 9},70 ${mcx},92" fill="#eef0f3"/>`;
+    m += `<polygon points="${mcx - 9},70 ${mcx - 2.5},73 ${mcx - 7},79" fill="#ffffff"/>`;
+    m += `<polygon points="${mcx + 9},70 ${mcx + 2.5},73 ${mcx + 7},79" fill="#ffffff"/>`;
+    m += `<polygon points="${mcx - 9},70 ${mcx - 7},79 ${mcx - 15},91 ${mcx - 17},76" fill="#2b2c35"/>`;
+    m += `<polygon points="${mcx + 9},70 ${mcx + 7},79 ${mcx + 15},91 ${mcx + 17},76" fill="#2b2c35"/>`;
+    m += `<polygon points="${mcx - 1.6},74 ${mcx + 1.6},74 ${mcx + 3},92 ${mcx},95 ${mcx - 3},92" fill="${kit}" stroke="${ink}" stroke-width="0.5"/>`;
+    m += `<polygon points="${mcx - 1.5},73 ${mcx + 1.5},73 ${mcx},76.5" fill="${kitD}"/>`;
+    m += `<ellipse cx="${mcx - 13}" cy="53" rx="2.6" ry="3.4" fill="${skin}"/>`;
+    m += `<ellipse cx="${mcx + 13}" cy="53" rx="2.6" ry="3.4" fill="${skin}"/>`;
+    m += `<ellipse cx="${mcx}" cy="52" rx="13" ry="15" fill="${skin}"/>`;
+    if (beard)
+      m += `<path d="M${mcx - 11},54 Q${mcx},72 ${mcx + 11},54 Q${mcx + 9},65 ${mcx},68 Q${mcx - 9},65 ${mcx - 11},54 Z" fill="${hairCol}"/>`;
+    if (bald) {
+      m += `<path d="M${mcx - 13},50 Q${mcx - 13},42 ${mcx - 7.5},39.5" fill="none" stroke="${hairCol}" stroke-width="2.4" stroke-linecap="round"/>`;
+      m += `<path d="M${mcx + 13},50 Q${mcx + 13},42 ${mcx + 7.5},39.5" fill="none" stroke="${hairCol}" stroke-width="2.4" stroke-linecap="round"/>`;
+    } else {
+      m += `<path d="M${mcx - 13},50 Q${mcx - 13.5},38 ${mcx},37 Q${mcx + 13.5},38 ${mcx + 13},50 Q${mcx + 10},43 ${mcx},42 Q${mcx - 10},43 ${mcx - 13},50 Z" fill="${hairCol}"/>`;
+    }
+    [-6, 6].forEach((dx) => {
+      m += `<ellipse cx="${mcx + dx}" cy="51" rx="2.1" ry="1.7" fill="#ffffff"/>`;
+      m += `<circle cx="${mcx + dx}" cy="51" r="1" fill="#1c1c20"/>`;
+      m += `<path d="M${mcx + dx - 2.6},47.6 Q${mcx + dx},46.4 ${mcx + dx + 2.6},47.6" fill="none" stroke="${browCol}" stroke-width="1.1" stroke-linecap="round"/>`;
+    });
+    m += `<path d="M${mcx},52 L${mcx - 1.4},57 Q${mcx},58.4 ${mcx + 1.4},57" fill="none" stroke="${skinD}" stroke-width="0.9" stroke-linecap="round"/>`;
+    m += `<path d="M${mcx - 3.2},${beard ? 60.5 : 61} Q${mcx},${beard ? 62 : 63} ${mcx + 3.2},${beard ? 60.5 : 61}" fill="none" stroke="${lipC}" stroke-width="1" stroke-linecap="round"/>`;
+
+    // ── Shelf crest — the club's actual crest, scaled onto the shelf ──
+    // CrestGenerator's SVG is viewBox 0 0 100 120; scaled by 0.16 it
+    // becomes ~16×19.2, its base sitting on the shelf at y=42.
+    let crest;
+    if (club && club.crestSeed != null && typeof CrestGenerator !== "undefined") {
+      const inner = CrestGenerator.generateSVG(club.crestSeed, kit, 60)
+        .replace(/^<svg[^>]*>/, "")
+        .replace(/<\/svg>\s*$/, "");
+      crest = `<g transform="translate(212,22.8) scale(0.16)">${inner}</g>`;
+    } else {
+      // Fallback mini-shield when the club has no crest seed.
+      crest =
+        `<path d="M214,24 L226,24 L226,33 Q226,40 220,42 Q214,40 214,33 Z" fill="${kit}" stroke="${ink}" stroke-width="0.7"/>` +
+        `<path d="M214,24 L226,24 L226,29 L214,29 Z" fill="${kitL}"/>`;
+    }
+
+    // ── Shelf trophies — one gold cup per league title won at THIS
+    // club. The count comes from the saved manager history. Up to
+    // four cups are drawn individually (auto-scaled to fit beside the
+    // crest); beyond that, three cups plus a "×N" tally.
+    let titleCount = 0;
+    try {
+      const history = this._normaliseManagerHistory?.(mgr);
+      const clubName = club && club.clubName;
+      titleCount = (history?.trophies || []).filter(
+        (t) => t?.type === "league-title" && (!t.clubName || t.clubName === clubName),
+      ).length;
+    } catch (e) {}
+    // One trophy, natural size, centred at x=258 sitting on the shelf.
+    const TROPHY =
+      `<path d="M252,26 Q252,36 258,38 Q264,36 264,26 Z" fill="#e9c44d" stroke="#9c7a1e" stroke-width="0.6"/>` +
+      `<path d="M252,27 Q247,27 248,32 Q250,33 251.5,31" fill="none" stroke="#e9c44d" stroke-width="1.4"/>` +
+      `<path d="M264,27 Q269,27 268,32 Q266,33 264.5,31" fill="none" stroke="#e9c44d" stroke-width="1.4"/>` +
+      `<rect x="256.6" y="38" width="2.8" height="3.6" fill="#c79f2f"/>` +
+      `<rect x="253" y="41.2" width="10" height="2.6" rx="0.6" fill="#e9c44d" stroke="#9c7a1e" stroke-width="0.5"/>`;
+    // Place a trophy centred at cx, scaled by s, base kept on the shelf.
+    const oneTrophy = (cx, s) =>
+      `<g transform="translate(${(cx - 258 * s).toFixed(2)},${(43.8 * (1 - s)).toFixed(2)}) scale(${s})">${TROPHY}</g>`;
+    let trophies = "";
+    if (titleCount > 0) {
+      const zoneL = 233,
+        zoneR = 282;
+      const overflow = titleCount > 4;
+      const n = overflow ? 3 : titleCount;
+      const usableR = overflow ? zoneR - 15 : zoneR;
+      const slot = (usableR - zoneL) / n;
+      const s = Math.max(0.6, Math.min(1, slot / 19));
+      for (let i = 0; i < n; i++)
+        trophies += oneTrophy(zoneL + slot * (i + 0.5), s);
+      if (overflow)
+        trophies +=
+          `<text x="${zoneR}" y="40.5" text-anchor="end" font-family="Arial,Helvetica,sans-serif"` +
+          ` font-weight="bold" font-size="9" fill="#f0d066" stroke="#7a5e16" stroke-width="0.3">×${titleCount}</text>`;
+    }
+
+    return `
+      <svg viewBox="0 0 300 140" xmlns="http://www.w3.org/2000/svg" style="width:100%;display:block;border-radius:8px 8px 0 0;">
+        <rect width="300" height="140" fill="#45444f"/>
+        <rect y="74" width="300" height="22" fill="#3b3a44"/>
+        <rect y="73.2" width="300" height="1.4" fill="#56555f"/>
+        <rect y="96" width="300" height="44" fill="#2a2932"/>
+        <rect y="96" width="300" height="1.6" fill="#1f1e26"/>
+        <rect x="20" y="12" width="78" height="50" fill="#2f2e38"/>
+        <rect x="23" y="15" width="72" height="44" fill="#9ec9e8"/>
+        <rect x="23" y="40" width="72" height="19" fill="#39a23a"/>
+        <rect x="23" y="37.5" width="72" height="3" fill="#2c2c34"/>
+        <line x1="59" y1="15" x2="59" y2="59" stroke="#2f2e38" stroke-width="2"/>
+        <line x1="23" y1="37" x2="95" y2="37" stroke="#2f2e38" stroke-width="2"/>
+        <rect x="20" y="12" width="78" height="50" fill="none" stroke="#55545f" stroke-width="2.4"/>
+        <rect x="200" y="42" width="84" height="2.6" fill="#4d4c57"/>
+        <path d="M205,44.6 L209,44.6 L207,49 Z" fill="#3a3a44"/>
+        <path d="M275,44.6 L279,44.6 L277,49 Z" fill="#3a3a44"/>
+        ${crest}
+        ${trophies}
+        <line x1="150" y1="13" x2="150" y2="30" stroke="#5a5963" stroke-width="1.2"/>
+        <polygon points="150,14 172,19 150,24" fill="${kit}" stroke="${ink}" stroke-width="0.5"/>
+        ${m}
+        <rect x="40" y="96" width="220" height="9" rx="1.5" fill="#7a5436"/>
+        <rect x="40" y="96" width="220" height="2.4" fill="#8f6643"/>
+        <rect x="48" y="105" width="204" height="31" fill="#5f3f28"/>
+        <rect x="48" y="105" width="204" height="31" fill="none" stroke="#3a2716" stroke-width="0.8"/>
+        <rect x="92" y="92" width="24" height="4" rx="0.8" fill="#2d2d35"/>
+        <rect x="95" y="79" width="18" height="13.5" rx="1" fill="#23232b"/>
+        <rect x="96.5" y="80.5" width="15" height="10.5" fill="#3a6ea5"/>
+        <rect x="188" y="89" width="16" height="7" fill="#d8d8de"/>
+        <rect x="188" y="89" width="16" height="2.4" fill="#c2c2c8"/>
+        <rect x="210" y="88" width="6.5" height="8" rx="1" fill="#d6d6db"/>
+        <path d="M216.5,90 Q220,90.5 219,93" fill="none" stroke="#d6d6db" stroke-width="1.3"/>
+      </svg>`;
+  }
+
   // ─── Manager's Office (finance dashboard) ────────────────────
   // Shows current bank balance, season-to-date income/expense
   // breakdown, and the recent transaction ledger. Lazy-inits the
@@ -13866,8 +21293,15 @@ class FootballSimulator {
           .join("")
       : `<div class="ch-office-empty">No manager transfer activity yet.</div>`;
 
+    const mgr =
+      typeof GameStorage !== "undefined" ? GameStorage.loadManager() : null;
+    const officeRoom = this._managersOfficeSVG(mgr, user);
+    const seasonHistoryHtml = this._renderManagerSeasonHistory(user);
+    const trophySummaryHtml = this._renderManagerTrophySummary(user);
+
     body.innerHTML = `
                     <div class="ch-office">
+                        ${officeRoom}
                         <div class="ch-office-balance">
                             <div class="obh-lbl">Cash balance</div>
                             <div class="obh-val">${fmt(fin.cash)}</div>
@@ -13916,8 +21350,101 @@ class FootballSimulator {
                             <div class="olh">Transfers by this manager</div>
                             ${transferHtml}
                         </div>
+                        ${seasonHistoryHtml}
+                        ${trophySummaryHtml}
                     </div>
                 `;
+    this._wireClubLinks(body);
+  }
+
+  _renderManagerSeasonHistory(userClub) {
+    if (typeof GameStorage === "undefined" || !userClub) return "";
+    const manager = GameStorage.loadManager?.();
+    const history = manager ? this._normaliseManagerHistory(manager) : null;
+    const rows = (history?.seasons || [])
+      .slice()
+      .reverse()
+      .filter((r) => r?.clubName === userClub.clubName)
+      .slice(0, 12);
+    if (!rows.length) {
+      return `<div class="ch-office-ledger ch-office-history">
+                <div class="olh">Season history</div>
+                <div class="ch-office-empty">No completed seasons yet.</div>
+              </div>`;
+    }
+    const esc = (v) =>
+      String(v ?? "").replace(/[&<>"']/g, (ch) =>
+        ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch],
+      );
+    return `<div class="ch-office-ledger ch-office-history">
+              <div class="olh">Season history</div>
+              <div class="oh-row header">
+                <span>Season</span><span>Competition</span><span>Finish</span><span>Champion</span><span>Pts</span>
+              </div>
+              ${rows
+                .map((r) => {
+                  const finish = r.finish || {};
+                  const rank = finish.rank || "-";
+                  const finishCls = rank === 1 ? "gold" : rank <= 3 ? "podium" : "";
+                  return `<div class="oh-row ${finishCls}">
+                            <span>${esc(r.seasonNo || "?")}</span>
+                            <span>${esc(r.competition || "League")}</span>
+                            <span>${rank}/${finish.size || "-"}</span>
+                            <span>${this._clubLabelHTML(r.champion, { size: 16, visitable: true })}</span>
+                            <span>${finish.points ?? "-"}</span>
+                          </div>`;
+                })
+                .join("")}
+            </div>`;
+  }
+
+  _renderManagerTrophySummary(userClub) {
+    if (typeof GameStorage === "undefined" || !userClub) return "";
+    const esc = (v) =>
+      String(v ?? "").replace(/[&<>"']/g, (ch) =>
+        ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch],
+      );
+    const manager = GameStorage.loadManager?.();
+    const history = manager ? this._normaliseManagerHistory(manager) : null;
+    const summary = history?.summary || {};
+    const trophies = history?.trophies || [];
+    const awardRows = Object.entries(history?.awards || {})
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 8);
+    const titleRows = trophies
+      .slice()
+      .reverse()
+      .slice(0, 5)
+      .map(
+        (r) =>
+          `<div class="ot-title-row"><span>🏆 Season ${esc(r.seasonNo || "?")}</span><span>${esc(r.name || "League")}</span></div>`,
+      )
+      .join("");
+    return `<div class="ch-office-ledger ch-office-trophies">
+              <div class="olh">Trophies & awards</div>
+              <div class="ot-summary">
+                <div><b>${summary.leagueTitles || 0}</b><span>League titles</span></div>
+                <div><b>${summary.topThreeFinishes || 0}</b><span>Top-3 finishes</span></div>
+                <div><b>${summary.bestFinish || "-"}</b><span>Best finish</span></div>
+              </div>
+              ${
+                titleRows
+                  ? `<div class="ot-title-list">${titleRows}</div>`
+                  : `<div class="ch-office-empty">No trophies won yet.</div>`
+              }
+              <div class="ot-awards">
+                ${
+                  awardRows.length
+                    ? awardRows
+                        .map(
+                          ([name, count]) =>
+                            `<div class="ot-award-row"><span>${esc(name)}</span><b>${count}</b></div>`,
+                        )
+                        .join("")
+                    : `<div class="ch-office-empty">No club or player awards recorded yet.</div>`
+                }
+              </div>
+            </div>`;
   }
 
   // Navigate to the bulletin-history clubhouse view (right pane).
@@ -13941,11 +21468,49 @@ class FootballSimulator {
       back._wired = true;
       back.addEventListener("click", () => this._navBack?.());
     }
+    this._renderBulletinHistoryList(body, history, "full");
+  }
+
+  _renderBulletinHistoryList(
+    body,
+    history = this._loadBulletinHistory(),
+    pagerKey = "inline",
+  ) {
     if (!body) return;
     if (!history.length) {
       body.innerHTML = `<div class="bh-empty">No bulletins yet — they'll log here as you click <b>Next Event</b>.</div>`;
       return;
     }
+    const pageSize = 10;
+    const pageProp = `_bulletinHistoryPage_${pagerKey}`;
+    const totalPages = Math.max(1, Math.ceil(history.length / pageSize));
+    const curPage = Math.max(
+      0,
+      Math.min(
+        totalPages - 1,
+        Number.isFinite(this[pageProp]) ? this[pageProp] : 0,
+      ),
+    );
+    this[pageProp] = curPage;
+    const newestFirst = history.map((b, i) => ({ b, i })).reverse();
+    const pageItems = newestFirst.slice(
+      curPage * pageSize,
+      (curPage + 1) * pageSize,
+    );
+    const escapeHTML = (text) =>
+      String(text ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    const stripHTML = (text) =>
+      String(text ?? "")
+        .replace(/<br\s*\/?>/gi, " ")
+        .replace(/<\/p\s*>/gi, " ")
+        .replace(/<[^>]*>/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
     const fmt = (b, realIdx) => {
       let dateStr = "";
       if (b.gameDate) {
@@ -13958,36 +21523,57 @@ class FootballSimulator {
           dateStr = new Date(b.when).toLocaleDateString();
         } catch (e) {}
       }
+      const headlineText = stripHTML(b.headline || "Untitled bulletin");
+      const bodyText = stripHTML(b.body || "");
       const shortBody =
-        (b.body || "").length > 140 ? b.body.slice(0, 137) + "…" : b.body || "";
-      // Wrap the player name in the headline + body with a link
-      // so clicking it navigates to the Squad → player detail.
+        bodyText.length > 140 ? bodyText.slice(0, 137).trimEnd() + "…" : bodyText;
+      // Wrap the player name in escaped plain text. History rows must
+      // not render raw bulletin HTML because snippets can cut through
+      // tags and break the whole list layout.
       const wrapName = (text) => {
-        if (!b.playerName) return text;
+        const escaped = escapeHTML(text);
+        if (!b.playerName) return escaped;
         const re = new RegExp(
-          b.playerName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+          escapeHTML(b.playerName).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
           "g",
         );
-        return text.replace(
+        return escaped.replace(
           re,
-          `<a class="se-player-link" data-player-id="${b.playerId ?? ""}" data-player-name="${b.playerName}" href="#">${b.playerName}</a>`,
+          `<a class="se-player-link" data-player-id="${escapeHTML(b.playerId ?? "")}" data-player-name="${escapeHTML(b.playerName)}" href="#">${escapeHTML(b.playerName)}</a>`,
         );
       };
+      const livePlayer =
+        b.playerId != null ? this._lookupPlayerById?.(b.playerId) : null;
+      const avatar = livePlayer?.avatar || b.playerAvatar || null;
+      const avatarHTML =
+        avatar && typeof AvatarGenerator !== "undefined"
+          ? AvatarGenerator.createHeadSVG(
+              { ...avatar, age: livePlayer?.age || avatar.age },
+              34,
+            )
+          : "";
       return `<div class="bh-row" role="button" tabindex="0" data-bulletin-idx="${realIdx}">
-                        <span class="bh-icon">${b.icon || "📰"}</span>
-                        <span class="se-head-chip" style="margin:0;">${(b.category || "").toUpperCase()}</span>
-                        <div>
-                            <div class="bh-headline">${wrapName(b.headline)}</div>
+                        <span class="bh-icon">${escapeHTML(b.icon || "📰")}</span>
+                        <span class="bh-player-avatar">${avatarHTML}</span>
+                        <div class="bh-main">
+                            <div class="bh-meta">
+                                <span class="bh-category">${escapeHTML((b.category || "news").toUpperCase())}</span>
+                                <span class="bh-date">${escapeHTML(dateStr)}</span>
+                            </div>
+                            <div class="bh-headline">${wrapName(headlineText)}</div>
                             <div class="bh-body">${wrapName(shortBody)}</div>
                         </div>
-                        <span class="bh-date">${dateStr}</span>
                     </div>`;
     };
-    body.innerHTML = history
-      .map((b, i) => ({ b, i }))
-      .reverse()
-      .map(({ b, i }) => fmt(b, i))
-      .join("");
+    const pager =
+      totalPages > 1
+        ? `<div class="bh-pager">
+              <button class="bh-page-btn" data-bh-page="-1" ${curPage <= 0 ? "disabled" : ""}>‹ Previous</button>
+              <span class="bh-page-label">Page ${curPage + 1} of ${totalPages}</span>
+              <button class="bh-page-btn" data-bh-page="+1" ${curPage >= totalPages - 1 ? "disabled" : ""}>Next ›</button>
+           </div>`
+        : "";
+    body.innerHTML = pageItems.map(({ b, i }) => fmt(b, i)).join("") + pager;
 
     // Player-name links: open the squad detail. Stop bubbling so
     // the row's re-open handler doesn't also fire.
@@ -13999,19 +21585,31 @@ class FootballSimulator {
         const pname = a.dataset.playerName;
         let player = null;
         if (Number.isFinite(pid)) {
-          player = (this.playerTeam?.players || []).find((p) => p.id === pid);
+          player = this._lookupPlayerById?.(pid);
         }
         if (!player && pname) {
-          player = (this.playerTeam?.players || []).find(
-            (p) => p.name === pname,
-          );
+          const pools = [
+            this.playerTeam?.players || [],
+            this.playerTeam?.youthPlayers || [],
+          ];
+          if (typeof GameStorage !== "undefined") {
+            const league = GameStorage.loadLeague?.() || [];
+            league.forEach((c) => {
+              pools.push(c.players || []);
+              pools.push(c.youthPlayers || []);
+            });
+            (GameStorage.loadWorldClubs?.() || []).forEach((c) =>
+              pools.push(c.players || []),
+            );
+            pools.push(GameStorage.loadFreeAgents?.() || []);
+          }
+          for (const pool of pools) {
+            player = (pool || []).find((p) => p.name === pname);
+            if (player) break;
+          }
         }
         if (!player) return;
-        this._navigateTo("👥 Squad", () => {
-          this._setClubhouseView("squad");
-          this._renderClubhouseSquad();
-          this._showSquadDetail?.(player);
-        });
+        this._openPlayerDetail(player);
       });
     });
 
@@ -14027,6 +21625,16 @@ class FootballSimulator {
           e.preventDefault();
           open();
         }
+      });
+    });
+
+    body.querySelectorAll(".bh-page-btn").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        if (btn.disabled) return;
+        const step = parseInt(btn.dataset.bhPage, 10);
+        this[pageProp] = Math.max(0, Math.min(totalPages - 1, curPage + step));
+        this._renderBulletinHistoryList(body, history, pagerKey);
       });
     });
   }
@@ -14045,6 +21653,7 @@ class FootballSimulator {
         fans: "Supporters' Bulletin",
         media: "Sports Desk",
         personal: "Off the Pitch",
+        training: "Training Ground",
       }[ev.category] || "Football News";
     return `${source}${dateStr ? " · " + dateStr : ""}`;
   }
@@ -14095,7 +21704,9 @@ class FootballSimulator {
         // just elapsed (user team + every league club roster).
         if (typeof GameStorage !== "undefined" && endISO) {
           GameStorage.saveCurrentDate(endISO);
+          this._clearEventCycle();
         }
+        this._processScheduledTransfers?.(endISO);
         // Simulate any international fixtures whose match
         // day falls between the previous calendar position
         // and the new one. Updates NT records + Elo + caps.
@@ -14105,7 +21716,16 @@ class FootballSimulator {
         // use the new calendar. Bulletins (if any) go onto
         // the event queue for the user's next news cycle.
         this._simulateFreeAgentMarket();
+        const league = GameStorage.loadLeague?.();
+        if (Array.isArray(league) && league.length) {
+          this._initialiseClubFinance?.(league);
+          this._applyTrainingProgressOverDays?.(league, totalDays, endISO);
+          GameStorage.saveLeague?.(league);
+        }
         this._recoverConditionOverDays(totalDays);
+        // Backroom staff: scouting reports + wage bill for the elapsed days.
+        this._runScouting?.();
+        this._deductStaffWages?.(totalDays);
         this._refreshDateLabel();
         overlay.classList.remove("active");
         overlay.setAttribute("aria-hidden", "true");
@@ -14268,9 +21888,9 @@ class FootballSimulator {
                           userClubName &&
                           (m.home === userClubName || m.away === userClubName);
                         return `<div class="ch-fix-match ${isUser ? "user-club" : ""} played">
-                            <span class="ch-fix-home club-link" data-club-name="${m.home}">${m.home}</span>
+                            <span class="ch-fix-home">${this._clubLabelHTML(m.home, { align: "right", size: 18 })}</span>
                             <span class="ch-fix-vs">${m.homeScore ?? 0} – ${m.awayScore ?? 0}</span>
-                            <span class="ch-fix-away club-link" data-club-name="${m.away}">${m.away}</span>
+                            <span class="ch-fix-away">${this._clubLabelHTML(m.away, { size: 18 })}</span>
                         </div>`;
                       })
                       .join("")}
@@ -14315,7 +21935,9 @@ class FootballSimulator {
     // and surface the user club's last 3 youth match outcomes.
     const userClubName = this.playerTeam.clubName;
     const fixtures =
-      typeof GameStorage !== "undefined" ? GameStorage.loadFixtures() || [] : [];
+      typeof GameStorage !== "undefined"
+        ? GameStorage.loadFixtures() || []
+        : [];
     const recentYouth = [];
     for (let i = fixtures.length - 1; i >= 0 && recentYouth.length < 3; i--) {
       const r = fixtures[i];
@@ -14397,7 +22019,7 @@ class FootballSimulator {
     // Wire promote buttons.
     body.querySelectorAll(".ch-youth-promote").forEach((btn) => {
       const pid = parseInt(btn.dataset.playerId, 10);
-      if (!pid) return;
+      if (Number.isNaN(pid)) return;
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
         if (this._promoteFromYouth(pid)) this._renderClubhouseYouth();
@@ -14481,34 +22103,508 @@ class FootballSimulator {
     `;
 
     // Wire dropdowns → mutate `player.training` + persist.
-    body.querySelectorAll(".ch-training-focus, .ch-training-intensity").forEach((sel) => {
-      const pid = parseInt(sel.dataset.playerId, 10);
-      const field = sel.dataset.field;
-      sel.addEventListener("change", () => {
-        const p = (this.playerTeam.players || []).find((x) => x.id === pid);
-        if (!p) return;
-        p.training = p.training || { focus: "general", intensity: "standard" };
-        p.training[field] = sel.value;
-        try {
-          GameStorage.savePlayerTeam?.(this.playerTeam.serialize());
-        } catch (e) {}
+    body
+      .querySelectorAll(".ch-training-focus, .ch-training-intensity")
+      .forEach((sel) => {
+        const pid = parseInt(sel.dataset.playerId, 10);
+        const field = sel.dataset.field;
+        sel.addEventListener("change", () => {
+          const p = (this.playerTeam.players || []).find((x) => x.id === pid);
+          if (!p) return;
+          p.training = p.training || {
+            focus: "general",
+            intensity: "standard",
+          };
+          p.training[field] = sel.value;
+          try {
+            GameStorage.savePlayerTeam?.(this.playerTeam.serialize());
+            const league = GameStorage.loadLeague?.() || [];
+            const userClub = league.find?.((c) => c.isUserClub);
+            const peer = userClub?.players?.find?.((x) => x.id === p.id);
+            if (peer) {
+              peer.training = { ...p.training };
+              GameStorage.saveLeague?.(league);
+            }
+          } catch (e) {}
+        });
       });
-    });
     // "Apply to all" — bulk-set both fields on every senior player.
     const applyBtn = document.getElementById("chTrainingApplyAll");
     if (applyBtn) {
       applyBtn.addEventListener("click", () => {
         const focus = document.getElementById("chTrainingDefaultFocus").value;
-        const intensity = document.getElementById("chTrainingDefaultIntensity").value;
+        const intensity = document.getElementById(
+          "chTrainingDefaultIntensity",
+        ).value;
         (this.playerTeam.players || []).forEach((p) => {
           p.training = { focus, intensity };
         });
         try {
           GameStorage.savePlayerTeam?.(this.playerTeam.serialize());
+          const league = GameStorage.loadLeague?.() || [];
+          const userClub = league.find?.((c) => c.isUserClub);
+          if (userClub?.players?.length) {
+            const byId = new Map(
+              (this.playerTeam.players || []).map((p) => [p.id, p.training]),
+            );
+            userClub.players.forEach((p) => {
+              const t = byId.get(p.id);
+              if (t) p.training = { ...t };
+            });
+            GameStorage.saveLeague?.(league);
+          }
         } catch (e) {}
         this._renderClubhouseTraining();
       });
     }
+  }
+
+  // ─── Backroom staff (CM 01/02-style) ─────────────────────────────────
+  // Lazily loads the staff blob, seeding a starter backroom + hire
+  // market on first access. Shape: { roster, market, reports }.
+  _staff() {
+    if (this._staffBlob) return this._staffBlob;
+    let blob =
+      typeof GameStorage !== "undefined" && GameStorage.loadStaff
+        ? GameStorage.loadStaff()
+        : null;
+    const haveStaff = typeof Staff !== "undefined";
+    if (!blob || !Array.isArray(blob.roster) || !blob.roster.length) {
+      blob = {
+        roster: haveStaff ? Staff.starterStaff() : [],
+        market: haveStaff ? Staff.generateMarket(22) : [],
+        reports: [],
+      };
+      this._staffBlob = blob;
+      this._saveStaff();
+    } else {
+      if (!Array.isArray(blob.market) || !blob.market.length) {
+        blob.market = haveStaff ? Staff.generateMarket(22) : [];
+      }
+      if (!Array.isArray(blob.reports)) blob.reports = [];
+      this._staffBlob = blob;
+    }
+    return this._staffBlob;
+  }
+
+  _saveStaff() {
+    if (typeof GameStorage !== "undefined" && GameStorage.saveStaff) {
+      GameStorage.saveStaff(
+        this._staffBlob || { roster: [], market: [], reports: [] },
+      );
+    }
+  }
+
+  // All hired staff of a role, highest-rated first.
+  _staffByRole(role) {
+    return (this._staff().roster || [])
+      .filter((s) => s && s.role === role)
+      .sort((a, b) => (b.rating || 0) - (a.rating || 0));
+  }
+
+  // Best rating among hired staff of a role — 0 when the post is empty.
+  _bestStaffRating(role) {
+    const list = this._staffByRole(role);
+    return list.length ? list[0].rating || 0 : 0;
+  }
+
+  // Coaching effect on player development. No coach → 0.7× (players
+  // barely improve untrained); a top coaching staff → ~1.35×.
+  _coachDevMult() {
+    const list = this._staffByRole("coach");
+    if (!list.length || typeof Staff === "undefined") return 0.7;
+    // CM 01/02 coaching philosophy — a coach works best when the squad's
+    // formation + playing style match his preference (his comfort zone),
+    // and less well on a clash. comfort ∈ [-0.65, +1.0] → ±~12% effect.
+    const teamForm = this.playerFormation || "442";
+    const teamStyle = this._teamStyle();
+    const effRatings = list.map((c) => {
+      let comfort = 0;
+      if (c.preferredFormation) {
+        comfort += c.preferredFormation === teamForm ? 0.5 : -0.15;
+      }
+      if (c.preferredStyle) {
+        if (c.preferredStyle === teamStyle) comfort += 0.5;
+        else if (
+          (c.preferredStyle === "attacking" && teamStyle === "defensive") ||
+          (c.preferredStyle === "defensive" && teamStyle === "attacking")
+        )
+          comfort -= 0.5;
+      }
+      return Math.max(
+        20,
+        Math.min(99, (c.rating || 50) * (1 + comfort * 0.12)),
+      );
+    });
+    const best = Math.max(...effRatings);
+    const avg = effRatings.reduce((s, r) => s + r, 0) / effRatings.length;
+    return 0.7 + Staff.eff(best * 0.6 + avg * 0.4) * 0.65;
+  }
+
+  // The squad's current playing style, from its blended per-player
+  // mentality: attacking / balanced / defensive.
+  _teamStyle() {
+    const m = this._effTeamMentality("player");
+    if (m > 0.5) return "attacking";
+    if (m < -0.5) return "defensive";
+    return "balanced";
+  }
+
+  // Physio effect on injury recovery — no physio → 1.0×, a top physio
+  // heals injuries up to ~1.7× faster.
+  _physioMult() {
+    const r = this._bestStaffRating("physio");
+    if (!r || typeof Staff === "undefined") return 1.0;
+    return 1.0 + Staff.eff(r) * 0.7;
+  }
+
+  // Total weekly staff wage bill.
+  _staffWageTotal() {
+    return (this._staff().roster || []).reduce((s, m) => s + (m.wage || 0), 0);
+  }
+
+  _hireStaff(staffId) {
+    const blob = this._staff();
+    const idx = (blob.market || []).findIndex((s) => s && s.id === staffId);
+    if (idx < 0) return;
+    const hire = blob.market[idx];
+    const role = hire.role;
+    const max = (Staff.ROLES[role] && Staff.ROLES[role].max) || 1;
+    const current = (blob.roster || []).filter((s) => s.role === role);
+    // Role full → the weakest incumbent is released back to the market.
+    if (current.length >= max) {
+      current.sort((a, b) => (a.rating || 0) - (b.rating || 0));
+      const drop = current[0];
+      blob.roster = blob.roster.filter((s) => s.id !== drop.id);
+      if (drop) {
+        drop.assignment = null;
+        blob.market.push(drop);
+      }
+    }
+    blob.market.splice(idx, 1);
+    blob.roster.push(hire);
+    this._saveStaff();
+    this._renderClubhouseStaff();
+  }
+
+  _fireStaff(staffId) {
+    const blob = this._staff();
+    const idx = (blob.roster || []).findIndex((s) => s && s.id === staffId);
+    if (idx < 0) return;
+    const [gone] = blob.roster.splice(idx, 1);
+    if (gone) {
+      gone.assignment = null;
+      blob.market.push(gone);
+    }
+    this._saveStaff();
+    this._renderClubhouseStaff();
+  }
+
+  _setScoutAssignment(staffId, brief) {
+    const sc = (this._staff().roster || []).find((s) => s && s.id === staffId);
+    if (!sc) return;
+    sc.assignment = brief || null;
+    this._saveStaff();
+  }
+
+  // Gather scout-able players from across the game world.
+  _scoutCandidatePool() {
+    const pool = [];
+    if (typeof this._collectAllPlayers === "function") {
+      try {
+        for (const row of this._collectAllPlayers()) {
+          if (!row || !row.player) continue;
+          row.player._scoutClub = row.club?.clubName || "—";
+          pool.push(row.player);
+        }
+      } catch (e) {}
+    }
+    try {
+      const fa =
+        typeof GameStorage !== "undefined" ? GameStorage.loadFreeAgents() : [];
+      (fa || []).forEach((p) => {
+        if (p) {
+          p._scoutClub = "Free agent";
+          pool.push(p);
+        }
+      });
+    } catch (e) {}
+    return pool;
+  }
+
+  // Which players a scout flags this cycle, filtered by their brief.
+  _scoutPicks(scout, pool) {
+    let pool2 = pool.slice();
+    switch (scout.assignment) {
+      case "Young prospects":
+        pool2 = pool2.filter((p) => (p.age || 25) <= 21);
+        break;
+      case "Bargain free agents":
+        pool2 = pool2.filter((p) => p._scoutClub === "Free agent");
+        break;
+      case "Proven goalscorers":
+        pool2 = pool2.filter((p) =>
+          ["ST", "CF", "LW", "RW", "CAM"].includes(p.position),
+        );
+        break;
+      case "Defensive options":
+        pool2 = pool2.filter((p) =>
+          ["GK", "CB", "LB", "RB", "CDM"].includes(p.position),
+        );
+        break;
+      default:
+        break;
+    }
+    pool2.sort(
+      (a, b) =>
+        (b.potential || b.overall || 0) - (a.potential || a.overall || 0),
+    );
+    const top = pool2.slice(0, 30);
+    const n = 1 + Math.floor(Staff.eff(scout.rating) * 2 + Math.random());
+    const picks = [];
+    for (let i = 0; i < n && top.length; i++) {
+      picks.push(top.splice(Math.floor(Math.random() * top.length), 1)[0]);
+    }
+    return picks;
+  }
+
+  // One scouting cycle — each assigned scout files reports. Called on
+  // every calendar advance. Report potential carries a quality-scaled
+  // error: a poor scout mis-judges, a top scout nails it.
+  _runScouting() {
+    const blob = this._staff();
+    const scouts = (blob.roster || []).filter(
+      (s) => s.role === "scout" && s.assignment,
+    );
+    if (!scouts.length || typeof Staff === "undefined") return;
+    const pool = this._scoutCandidatePool();
+    if (!pool.length) return;
+    const today =
+      typeof GameStorage !== "undefined" && GameStorage.loadCurrentDate
+        ? GameStorage.loadCurrentDate()
+        : null;
+    for (const sc of scouts) {
+      for (const p of this._scoutPicks(sc, pool)) {
+        if (!p || blob.reports.some((r) => r.playerId === p.id)) continue;
+        const eff = Staff.eff(sc.rating);
+        const truePot = Math.round(p.potential || p.overall || 60);
+        const err = Math.round((1 - eff) * (Math.random() * 16 - 8));
+        blob.reports.unshift({
+          playerId: p.id,
+          name: p.name,
+          flag: p.flag || "",
+          age: p.age || "—",
+          position: p.position || "?",
+          club: p._scoutClub || "—",
+          overall: Math.round(p.overall || 60),
+          potential: Math.max(
+            Math.round(p.overall || 60),
+            Math.min(99, truePot + err),
+          ),
+          scout: sc.name,
+          brief: sc.assignment,
+          date: today,
+        });
+      }
+    }
+    if (blob.reports.length > 40) blob.reports = blob.reports.slice(0, 40);
+    this._saveStaff();
+  }
+
+  // Draw staff wages from the club budget as the calendar advances.
+  _deductStaffWages(days) {
+    if (!days || days < 1) return;
+    const weekly = this._staffWageTotal();
+    if (!weekly) return;
+    const cost = Math.round(weekly * (days / 7));
+    if (this.playerTeam && typeof this.playerTeam.budget === "number") {
+      this.playerTeam.budget = Math.max(0, this.playerTeam.budget - cost);
+    }
+    try {
+      const league =
+        typeof GameStorage !== "undefined" ? GameStorage.loadLeague() : null;
+      const uc = Array.isArray(league)
+        ? league.find((c) => c.isUserClub)
+        : null;
+      if (uc && typeof uc.budget === "number") {
+        uc.budget = Math.max(0, uc.budget - cost);
+        GameStorage.saveLeague(league);
+      }
+    } catch (e) {}
+  }
+
+  // Assistant Manager match-day morale lift — a good assistant settles
+  // the squad before kick-off.
+  _assistantMoraleBonus() {
+    const r = this._bestStaffRating("assistant");
+    if (!r || typeof Staff === "undefined") return 0;
+    return Math.round(Staff.eff(r) * 6); // 0 .. ~6
+  }
+
+  // ─── Staff clubhouse view ────────────────────────────────────────────
+  _renderClubhouseStaff() {
+    const body = document.getElementById("chStaffBody");
+    if (!body || typeof Staff === "undefined") return;
+    const blob = this._staff();
+    const money = (n) => "£" + Math.round(n || 0).toLocaleString();
+    const col = (r) => this._overallColor(r);
+    const roleOrder = ["assistant", "coach", "scout", "physio"];
+    // Coaching philosophy label, e.g. " · Prefers 4-4-2 Attacking".
+    const pref = (s) =>
+      s && s.preferredFormation
+        ? ` · Prefers ${Staff.fmtFormation(s.preferredFormation)} ${s.preferredStyle || "balanced"}`
+        : "";
+
+    const rosterHTML = roleOrder
+      .map((role) => {
+        const meta = Staff.ROLES[role];
+        const list = this._staffByRole(role);
+        const rows = list
+          .map(
+            (s) => `
+          <div class="ch-staff-row">
+            <span class="ch-staff-ico">${meta.icon}</span>
+            <span class="ch-staff-name">${s.flag || ""} ${s.name}</span>
+            <span class="ch-staff-meta">Age ${s.age}${pref(s)}</span>
+            <span class="ch-staff-rate" style="color:${col(s.rating)}">${meta.attr} ${s.rating}</span>
+            <span class="ch-staff-wage">${money(s.wage)}/wk</span>
+            <button class="ch-staff-btn ch-staff-fire" data-fire="${s.id}" type="button">Release</button>
+          </div>`,
+          )
+          .join("");
+        const open = meta.max - list.length;
+        const empty =
+          open > 0
+            ? `<div class="ch-staff-empty">${open} ${meta.label}${open > 1 ? " posts" : " post"} open — hire from the market below.</div>`
+            : "";
+        return `<div class="ch-staff-rolehdr">${meta.icon} ${meta.label} <span class="ch-staff-cnt">${list.length}/${meta.max}</span></div>${rows}${empty}`;
+      })
+      .join("");
+
+    const scouts = this._staffByRole("scout");
+    const briefOpts = (cur) =>
+      ['<option value="">— Idle —</option>']
+        .concat(
+          Staff.SCOUT_BRIEFS.map(
+            (b) =>
+              `<option value="${b}"${cur === b ? " selected" : ""}>${b}</option>`,
+          ),
+        )
+        .join("");
+    const scoutHTML = scouts.length
+      ? scouts
+          .map(
+            (s) => `
+          <div class="ch-staff-row">
+            <span class="ch-staff-ico">🔭</span>
+            <span class="ch-staff-name">${s.flag || ""} ${s.name}</span>
+            <span class="ch-staff-rate" style="color:${col(s.rating)}">Judgement ${s.rating}</span>
+            <select class="ch-staff-assign" data-scout="${s.id}">${briefOpts(s.assignment)}</select>
+          </div>`,
+          )
+          .join("")
+      : `<div class="ch-staff-empty">No scouts employed — hire one from the market.</div>`;
+
+    const reports = blob.reports || [];
+    const reportHTML = reports.length
+      ? reports
+          .slice(0, 20)
+          .map(
+            (r) => `
+          <div class="ch-staff-report">
+            <span class="ch-staff-name">${r.flag || ""} ${r.name}</span>
+            <span class="ch-staff-meta">${r.position} · Age ${r.age} · ${r.club}</span>
+            <span class="ch-staff-rate">OVR ${r.overall} → <b style="color:${col(r.potential)}">POT ${r.potential}</b></span>
+            <span class="ch-staff-meta">— ${r.scout}</span>
+          </div>`,
+          )
+          .join("")
+      : `<div class="ch-staff-empty">No scouting reports yet. Give a scout a brief, then advance the calendar.</div>`;
+
+    const market = (blob.market || [])
+      .slice()
+      .sort((a, b) => (b.rating || 0) - (a.rating || 0));
+    const marketHTML = market.length
+      ? market
+          .map((s) => {
+            const meta = Staff.ROLES[s.role] || {
+              label: s.role,
+              attr: "Rating",
+              icon: "•",
+            };
+            return `
+          <div class="ch-staff-row">
+            <span class="ch-staff-ico">${meta.icon}</span>
+            <span class="ch-staff-name">${s.flag || ""} ${s.name}</span>
+            <span class="ch-staff-meta">${meta.label} · Age ${s.age}${pref(s)}</span>
+            <span class="ch-staff-rate" style="color:${col(s.rating)}">${meta.attr} ${s.rating}</span>
+            <span class="ch-staff-wage">${money(s.wage)}/wk</span>
+            <button class="ch-staff-btn ch-staff-hire" data-hire="${s.id}" type="button">Hire</button>
+          </div>`;
+          })
+          .join("")
+      : `<div class="ch-staff-empty">No staff available.</div>`;
+
+    body.innerHTML = `
+      <div class="ch-staff-wrap">
+        <div class="ch-staff-bar">Weekly wage bill: <b>${money(this._staffWageTotal())}</b> · ${blob.roster.length} staff employed</div>
+        <div class="ch-search-section">Your Backroom Team</div>
+        ${rosterHTML}
+        <div class="ch-search-section">Scouting Assignments</div>
+        ${scoutHTML}
+        <div class="ch-search-section">Scout Reports</div>
+        ${reportHTML}
+        <div class="ch-search-section">Staff Market</div>
+        ${marketHTML}
+      </div>`;
+
+    body
+      .querySelectorAll("[data-hire]")
+      .forEach((b) =>
+        b.addEventListener("click", () => this._hireStaff(b.dataset.hire)),
+      );
+    body
+      .querySelectorAll("[data-fire]")
+      .forEach((b) =>
+        b.addEventListener("click", () => this._fireStaff(b.dataset.fire)),
+      );
+    body
+      .querySelectorAll("select[data-scout]")
+      .forEach((sel) =>
+        sel.addEventListener("change", () =>
+          this._setScoutAssignment(sel.dataset.scout, sel.value),
+        ),
+      );
+  }
+
+  _attributeChangeMeta(player, key) {
+    const lookupKey = key === "ovr" ? "overall" : key;
+    return player?.attributeChanges?.[lookupKey] || null;
+  }
+
+  _attributeTrendClass(player, key) {
+    const meta = this._attributeChangeMeta(player, key);
+    if (!meta || !meta.delta) return "att-unchanged";
+    if (meta.source !== "training") return "att-other-change";
+    return meta.delta > 0 ? "att-train-up" : "att-train-down";
+  }
+
+  _attributeTrendColor(player, key) {
+    const cls = this._attributeTrendClass(player, key);
+    if (cls === "att-train-up") return "#16A34A";
+    if (cls === "att-train-down") return "#EF4444";
+    if (cls === "att-other-change") return "#FACC15";
+    return "#E0E0E0";
+  }
+
+  _attributeTrendTitle(player, key) {
+    const meta = this._attributeChangeMeta(player, key);
+    if (!meta || !meta.delta) return "Unchanged";
+    const sign = meta.delta > 0 ? "+" : "";
+    const source = meta.source === "training" ? "training" : "other change";
+    const focus = meta.focus ? ` · ${meta.focus}` : "";
+    const intensity = meta.intensity ? `/${meta.intensity}` : "";
+    return `${sign}${meta.delta} by ${source}${focus}${intensity}`;
   }
 
   _renderClubhouseSquad() {
@@ -14540,7 +22636,7 @@ class FootballSimulator {
     // can plan subs. Visiting clubs collapse to a single
     // "Squads" section — XI selection is not the user's
     // concern there.
-    const isOn = (id) => team.onField?.some((p) => p.id === id);
+    const isOn = (id) => team.onField?.some((p) => p?.id === id);
     const xi = isOwnTeam ? visibleSquad.filter((p) => isOn(p.id)) : [];
     const reserve = isOwnTeam ? visibleSquad.filter((p) => !isOn(p.id)) : [];
     const allSquad = isOwnTeam ? [] : visibleSquad;
@@ -14595,7 +22691,7 @@ class FootballSimulator {
       ["handling", "Hnd", "gk"],
       ["condition", "Cnd", "fit"],
       ["naturalFitness", "NF", "fit"],
-      ["form", "Form", "form"], // Rolling avg of last 10 ratings
+      ["form", "Form", "form"], // Last 5 match ratings
     ];
 
     // Performance columns — career-stat aggregates (filled by
@@ -14632,6 +22728,12 @@ class FootballSimulator {
 
     const COLS =
       this._squadTab === "performance" ? COLS_PERFORMANCE : COLS_ATTRIBUTES;
+    if (
+      this._squadSort &&
+      !COLS.some(([key]) => key === this._squadSort.key)
+    ) {
+      this._squadSort = null;
+    }
 
     const attTone = (v) => {
       if (v == null) return "att-na";
@@ -14645,10 +22747,65 @@ class FootballSimulator {
     const headerHtml =
       `<div class="ch-squad-head">` +
       COLS.map(([key, lbl, group]) => {
+        const sort = this._squadSort || null;
+        const sortCls = sort?.key === key ? `sort-${sort.dir}` : "";
         const cls = `csh-${key} csh-grp-${group}`;
-        return `<span class="${cls}">${lbl}</span>`;
+        return `<span class="${cls} csh-sortable ${sortCls}" data-squad-sort-key="${key}">${lbl}</span>`;
       }).join("") +
       `</div>`;
+
+    const startingRank = (p) => {
+      const idx = (team.onField || []).findIndex((q) => q?.id === p.id);
+      if (idx >= 0) return idx;
+      const posRank =
+        typeof Team !== "undefined" && Team._positionSortRank
+          ? Team._positionSortRank(p.naturalPosition || p.position)
+          : 99;
+      return posRank * 1000 - (p.overall || 0);
+    };
+
+    const sortValue = (p, key) => {
+      if (key === "num") return p.number ?? Infinity;
+      if (key === "name") return (p.name || "").toLowerCase();
+      if (key === "pos") return this._positionDisplay(p) || "";
+      if (key === "age") return p.age ?? -Infinity;
+      if (key === "ovr")
+        return Math.round(p.overall || this.calculateOverall(p) || 60);
+      if (key === "form") {
+        const list = this._recentFormRatings(p, 5);
+        return list.length ? list[list.length - 1] : -Infinity;
+      }
+      if (key === "apps") return p.career?.appearances || 0;
+      if (key === "minutes") return p.career?.minutes || 0;
+      if (key === "goals") return p.career?.goals || 0;
+      if (key === "assists") return p.career?.assists || 0;
+      if (key === "passPct") {
+        const passes = p.career?.passes || 0;
+        return passes
+          ? Math.round(((p.career?.passesCompleted || 0) / passes) * 100)
+          : -Infinity;
+      }
+      if (key === "avgRating") return this._averageForm(p) ?? -Infinity;
+      const careerVal = p.career?.[key];
+      if (typeof careerVal === "number") return careerVal;
+      const attrVal = p[key];
+      return typeof attrVal === "number" ? attrVal : -Infinity;
+    };
+
+    const sortGroup = (players) => {
+      const sort = this._squadSort || null;
+      if (!sort) {
+        return players.slice().sort((a, b) => startingRank(a) - startingRank(b));
+      }
+      return players.slice().sort((a, b) => {
+        const va = sortValue(a, sort.key);
+        const vb = sortValue(b, sort.key);
+        if (va === vb) return startingRank(a) - startingRank(b);
+        const cmp =
+          typeof va === "string" ? va.localeCompare(vb) : va < vb ? -1 : 1;
+        return sort.dir === "asc" ? cmp : -cmp;
+      });
+    };
 
     // 1–10 rating tier → colour class for the Form / Avg cells.
     const ratingTone = (v) => {
@@ -14766,7 +22923,7 @@ class FootballSimulator {
       // ── Attributes-tab cells ──────────────────────────────
       if (key === "ovr") {
         const ovr = Math.round(p.overall || this.calculateOverall(p) || 60);
-        return `<span class="csc-att csc-ovr ${attTone(ovr)}">${ovr}</span>`;
+        return `<span class="csc-att csc-ovr ${this._attributeTrendClass(p, key)}" title="${this._attributeTrendTitle(p, key)}">${ovr}</span>`;
       }
       if (group === "form") {
         // Show the last 5 ratings as a hyphen-joined sequence
@@ -14774,9 +22931,7 @@ class FootballSimulator {
         // Each digit is the rating rounded to nearest integer;
         // the cell colour reflects the most recent rating, since
         // that's what "current form" means.
-        const list = Array.isArray(p.formRatings)
-          ? p.formRatings.slice(-5)
-          : [];
+        const list = this._recentFormRatings(p, 5);
         if (!list.length) {
           return `<span class="csc-att csc-form att-na" title="No matches played yet">·</span>`;
         }
@@ -14790,7 +22945,9 @@ class FootballSimulator {
       // Dim GK-only attributes for outfielders (they're irrelevant)
       const dim = group === "gk" && p.position !== "GK" ? " csc-dim" : "";
       const display = v == null ? "·" : v;
-      return `<span class="csc-att ${attTone(v)}${dim}">${display}</span>`;
+      const trend = v == null ? "att-na" : this._attributeTrendClass(p, key);
+      const title = v == null ? "" : ` title="${this._attributeTrendTitle(p, key)}"`;
+      return `<span class="csc-att ${trend}${dim}"${title}>${display}</span>`;
     };
 
     const rowHtml = (p) => {
@@ -14801,7 +22958,7 @@ class FootballSimulator {
 
     const section = (label, group) =>
       group.length
-        ? `<div class="ch-squad-section-head">${label} (${group.length})</div>${group.map(rowHtml).join("")}`
+        ? `<div class="ch-squad-section-head">${label} (${group.length})</div>${sortGroup(group).map(rowHtml).join("")}`
         : "";
 
     listEl.innerHTML = isOwnTeam
@@ -14812,8 +22969,21 @@ class FootballSimulator {
     // Next buttons walk through players in the same visual order
     // (Starting 11 → Reserve; or all squad for visits).
     this._squadOrder = isOwnTeam
-      ? [...xi, ...reserve].map((p) => p.id)
-      : allSquad.map((p) => p.id);
+      ? [...sortGroup(xi), ...sortGroup(reserve)].map((p) => p.id)
+      : sortGroup(allSquad).map((p) => p.id);
+
+    listEl.querySelectorAll(".csh-sortable").forEach((el) => {
+      el.addEventListener("click", () => {
+        const key = el.dataset.squadSortKey;
+        if (!key) return;
+        if (this._squadSort?.key === key) {
+          this._squadSort.dir = this._squadSort.dir === "asc" ? "desc" : "asc";
+        } else {
+          this._squadSort = { key, dir: "asc" };
+        }
+        this._renderClubhouseSquad();
+      });
+    });
 
     listEl.querySelectorAll(".ch-squad-row").forEach((row) => {
       row.addEventListener("click", () => {
@@ -14821,9 +22991,9 @@ class FootballSimulator {
         // a rival club means `this.playerTeam` is still the
         // user's own squad, NOT the squad in the list. Look up
         // by id against the rendered senior team.
-        const pid = parseInt(row.dataset.playerId, 10);
+        const pid = row.dataset.playerId;
         const club = this._currentClubhouseClub?.() || this.playerTeam;
-        const p = (club?.players || []).find((x) => x.id === pid);
+        const p = (club?.players || []).find((x) => String(x.id) === String(pid));
         if (!p) return;
         this._showSquadDetail(p);
       });
@@ -14867,7 +23037,9 @@ class FootballSimulator {
     // Track where in the displayed squad order this player sits so
     // Prev / Next can step from here. _squadOrder is filled by the
     // most recent _renderClubhouseSquad().
-    this._squadIdx = (this._squadOrder || []).indexOf(player.id);
+    this._squadIdx = (this._squadOrder || []).findIndex(
+      (id) => String(id) === String(player.id),
+    );
     this._renderSquadDetail(player);
     this._refreshSquadNav();
     this._highlightSquadRow(player.id);
@@ -14899,7 +23071,7 @@ class FootballSimulator {
     // Use the currently-viewed club (own or visiting) so Prev/Next
     // resolves against the squad that's actually rendered.
     const club = this._currentClubhouseClub?.() || this.playerTeam;
-    const p = (club?.players || []).find((x) => x.id === pid);
+    const p = (club?.players || []).find((x) => String(x.id) === String(pid));
     if (p) this._showSquadDetail(p);
   }
 
@@ -14918,7 +23090,7 @@ class FootballSimulator {
     document.querySelectorAll(".ch-squad-row").forEach((r) => {
       r.classList.toggle(
         "selected",
-        parseInt(r.dataset.playerId, 10) === playerId,
+        String(r.dataset.playerId) === String(playerId),
       );
     });
   }
@@ -14962,9 +23134,11 @@ class FootballSimulator {
     const club = this._currentClubhouseClub?.() || this.playerTeam;
     if (!club) return;
     const isOwnTeam = club === this.playerTeam;
-    const inSenior = (club.players || []).some((p) => p.id === player.id);
-    const inYouth = (club.youthPlayers || []).some(
-      (p) => p.id === player.id,
+    const inSenior = (club.players || []).some((p) =>
+      this._samePlayerRecord(p, player),
+    );
+    const inYouth = (club.youthPlayers || []).some((p) =>
+      this._samePlayerRecord(p, player),
     );
     if (!inSenior && !inYouth) return;
     const actionBar = document.createElement("div");
@@ -14979,7 +23153,7 @@ class FootballSimulator {
         if (this._promoteFromYouth(player.id)) {
           this._renderClubhouseSquad();
           const promoted = (this.playerTeam.players || []).find(
-            (p) => p.id === player.id,
+            (p) => this._samePlayerRecord(p, player),
           );
           this._showSquadDetail(promoted || player);
         }
@@ -14992,11 +23166,6 @@ class FootballSimulator {
         "flex:1; padding: 8px; font-size: 12px; font-weight: bold; background: #6B4423; color: white; border: none; border-radius: 4px; cursor: pointer;";
       btn.addEventListener("click", () => {
         if (this._demoteToYouth(player.id)) {
-          // Re-pick XI in case the demoted player was a starter.
-          this.playerTeam.setupSquad(this.playerFormation);
-          try {
-            GameStorage.savePlayerTeam?.(this.playerTeam.serialize());
-          } catch (e) {}
           this._renderClubhouseSquad();
           this._hideSquadDetail();
         }
@@ -15013,7 +23182,7 @@ class FootballSimulator {
         const refresh = () => {
           this._renderClubhouseSquad();
           const fresh = (this.playerTeam.players || []).find(
-            (p) => p.id === player.id,
+            (p) => this._samePlayerRecord(p, player),
           );
           this._showSquadDetail(fresh || player);
         };
@@ -15030,11 +23199,11 @@ class FootballSimulator {
       releaseBtn.style.cssText =
         "flex:1; padding: 8px; font-size: 12px; font-weight: bold; background: #8B1E1E; color: white; border: none; border-radius: 4px; cursor: pointer;";
       releaseBtn.addEventListener("click", () => {
-        if (this._releaseSeniorPlayer(player.id)) {
+        this._openReleaseSeniorDialog(player.id, () => {
           this.playerTeam.setupSquad(this.playerFormation);
           this._renderClubhouseSquad();
           this._hideSquadDetail();
-        }
+        });
       });
       actionBar.appendChild(releaseBtn);
     } else if (!isOwnTeam && inSenior) {
@@ -15317,63 +23486,865 @@ class FootballSimulator {
                             <div class="ch-stad-row"><span class="csl-key">Founded</span><span class="csl-val">${si.founded}</span></div>
                             <div class="ch-stad-row"><span class="csl-key">Standard</span><span class="csl-val">${si.standardPrice}</span></div>
                             <div class="ch-stad-row"><span class="csl-key">Premium</span><span class="csl-val">${si.premiumPrice}</span></div>
-                        `;
+        `;
       }
+    }
+
+    this._renderHallOfFame();
+  }
+
+  _awardPlayerScore(p) {
+    if (!p) return 0;
+    const c = p.career || {};
+    const ovr =
+      Number(p.overall) ||
+      (typeof this.calculateOverall === "function" ? this.calculateOverall(p) : 60);
+    return (
+      (p.goals || c.goals || 0) * 5 +
+      (p.assists || c.assists || 0) * 4 +
+      (p.appearances || c.appearances || 0) * 0.8 +
+      (c.saves || 0) * 0.25 +
+      ovr * 0.6
+    );
+  }
+
+  _awardSnapshotPlayer(player, clubName, note = "") {
+    if (!player) return {};
+    return {
+      playerId: player.id,
+      name: player.name,
+      flag: player.flag || "",
+      clubName,
+      note,
+      avatar: player.avatar || null,
+    };
+  }
+
+  _awardRosterForClub(club, league) {
+    if (!club) return [];
+    if (club.isUserClub && this.playerTeam?.players?.length) {
+      return this.playerTeam.players;
+    }
+    if (club.isUserClub && typeof GameStorage !== "undefined") {
+      return GameStorage.loadPlayerTeam?.()?.players || club.players || [];
+    }
+    const liveClub = (league || []).find((c) => c.clubName === club.clubName);
+    return liveClub?.players || club.players || [];
+  }
+
+  _leagueAwardPool(league) {
+    const out = [];
+    for (const club of league || []) {
+      const roster = this._awardRosterForClub(club, league);
+      for (const p of roster || []) out.push({ player: p, club });
+    }
+    return out;
+  }
+
+  _buildAwardSet(league, sorted, today, focusClub = null) {
+    const table =
+      sorted ||
+      (typeof LeagueGenerator !== "undefined"
+        ? LeagueGenerator.sortTable(league || [])
+        : (league || []).slice().sort((a, b) => (b.points || 0) - (a.points || 0)));
+    const pool = this._leagueAwardPool(league);
+    const by = (fn) =>
+      pool
+        .slice()
+        .filter(({ player }) => player)
+        .sort((a, b) => fn(b.player, b.club) - fn(a.player, a.club))[0] || null;
+    const topScorer = by((p) => p.goals || p.career?.goals || 0);
+    const topAssist = by((p) => p.assists || p.career?.assists || 0);
+    const playerOfSeason = by((p) => this._awardPlayerScore(p));
+    const bestDefense = table
+      .filter((c) => (c.played || 0) > 0)
+      .slice()
+      .sort(
+        (a, b) =>
+          (a.goalsAgainst || 0) - (b.goalsAgainst || 0) ||
+          (b.points || 0) - (a.points || 0),
+      )[0];
+    const bestDefenseGk = this._awardRosterForClub(bestDefense, league)
+      .filter((p) => (p.naturalPosition || p.position) === "GK")
+      .sort((a, b) => (b.overall || 0) - (a.overall || 0))[0];
+
+    const club = focusClub || (league || []).find((c) => c.isUserClub) || null;
+    const clubRoster = this._awardRosterForClub(club, league);
+    const clubTop = (fn) =>
+      clubRoster
+        .slice()
+        .filter(Boolean)
+        .sort((a, b) => fn(b) - fn(a) || (b.overall || 0) - (a.overall || 0))[0] ||
+      null;
+    const clubPlayer = clubTop((p) => this._awardPlayerScore(p));
+    const clubScorer = clubTop((p) => p.goals || p.career?.goals || 0);
+    const clubCreator = clubTop((p) => p.assists || p.career?.assists || 0);
+    const clubProspect =
+      clubRoster
+        .slice()
+        .filter((p) => (p.age || 99) <= 21)
+        .sort((a, b) => (b.overall || 0) - (a.overall || 0))[0] || null;
+    const clubIronman = clubTop((p) => p.appearances || p.career?.appearances || 0);
+
+    const goalNote = (p) => `${p.goals || p.career?.goals || 0} goals`;
+    const assistNote = (p) => `${p.assists || p.career?.assists || 0} assists`;
+    const appNote = (p) => `${p.appearances || p.career?.appearances || 0} apps`;
+    const ovrNote = (p) => `${Math.round(p.overall || 0)} OVR`;
+
+    return {
+      seasonKey: today || "current",
+      date: today || "",
+      competition: this._currentCompetitionName?.() || "League",
+      tournamentAwards: [
+        {
+          award: "Champions",
+          winner: table[0]?.clubName || "",
+          note: table[0] ? `${table[0].points || 0} pts` : "",
+        },
+        {
+          award: "Golden Boot",
+          ...this._awardSnapshotPlayer(
+            topScorer?.player,
+            topScorer?.club?.clubName,
+            topScorer ? goalNote(topScorer.player) : "",
+          ),
+        },
+        {
+          award: "Playmaker",
+          ...this._awardSnapshotPlayer(
+            topAssist?.player,
+            topAssist?.club?.clubName,
+            topAssist ? assistNote(topAssist.player) : "",
+          ),
+        },
+        {
+          award: "Player of Season",
+          ...this._awardSnapshotPlayer(
+            playerOfSeason?.player,
+            playerOfSeason?.club?.clubName,
+            playerOfSeason ? ovrNote(playerOfSeason.player) : "",
+          ),
+        },
+        {
+          award: "Golden Glove",
+          ...this._awardSnapshotPlayer(
+            bestDefenseGk,
+            bestDefense?.clubName,
+            bestDefense ? `${bestDefense.goalsAgainst || 0} conceded` : "",
+          ),
+        },
+      ].filter((a) => a && (a.winner || a.name)),
+      clubName: club?.clubName || "",
+      clubAwards: [
+        {
+          award: "Club Player",
+          ...this._awardSnapshotPlayer(
+            clubPlayer,
+            club?.clubName,
+            clubPlayer ? ovrNote(clubPlayer) : "",
+          ),
+        },
+        {
+          award: "Top Scorer",
+          ...this._awardSnapshotPlayer(
+            clubScorer,
+            club?.clubName,
+            clubScorer ? goalNote(clubScorer) : "",
+          ),
+        },
+        {
+          award: "Assist King",
+          ...this._awardSnapshotPlayer(
+            clubCreator,
+            club?.clubName,
+            clubCreator ? assistNote(clubCreator) : "",
+          ),
+        },
+        {
+          award: "Young Player",
+          ...this._awardSnapshotPlayer(
+            clubProspect,
+            club?.clubName,
+            clubProspect ? `${clubProspect.age || "?"} yrs · ${ovrNote(clubProspect)}` : "",
+          ),
+        },
+        {
+          award: "Iron Man",
+          ...this._awardSnapshotPlayer(
+            clubIronman,
+            club?.clubName,
+            clubIronman ? appNote(clubIronman) : "",
+          ),
+        },
+      ].filter((a) => a && (a.winner || a.name)),
+    };
+  }
+
+  _recordSeasonAwards(league, sorted, today) {
+    if (typeof GameStorage === "undefined" || !Array.isArray(league)) return;
+    const entry = this._buildAwardSet(league, sorted, today);
+    entry.type = "season";
+    if (!entry?.seasonKey) return;
+    const existing = GameStorage.loadHallOfFame?.() || [];
+    const next = existing.filter(
+      (e) => (e.type || "season") !== "season" || e.seasonKey !== entry.seasonKey,
+    );
+    next.push(entry);
+    this._saveHallOfFameEntries(next);
+  }
+
+  _saveHallOfFameEntries(entries) {
+    if (typeof GameStorage === "undefined") return;
+    const seasons = (entries || []).filter((e) => (e.type || "season") === "season");
+    const months = (entries || []).filter((e) => e.type === "month");
+    GameStorage.saveHallOfFame?.([...seasons.slice(-20), ...months.slice(-24)]);
+  }
+
+  _monthKey(iso) {
+    return String(iso || "").slice(0, 7);
+  }
+
+  _monthLabel(monthKey) {
+    if (!monthKey) return "Current Month";
+    try {
+      const d = new Date(monthKey + "-01T00:00:00");
+      return d.toLocaleDateString(undefined, { month: "long", year: "numeric" });
+    } catch (e) {
+      return monthKey;
     }
   }
 
-  // Renders a stylised football stadium into the #chStadium slot —
-  // outer ring of stands, oval pitch, centre circle + halfway line,
-  // floodlight cones, and the kit-colour seats in the lower tier.
-  _renderStadiumSVG(kitColor) {
+  _findAwardPlayer(id, name, league) {
+    const pools = [];
+    for (const club of league || []) pools.push(club.players || []);
+    pools.push(this.playerTeam?.players || []);
+    if (typeof GameStorage !== "undefined") {
+      pools.push(GameStorage.loadPlayerTeam?.()?.players || []);
+    }
+    for (const pool of pools) {
+      const found = (pool || []).find(
+        (p) => (id != null && p.id === id) || (name && p.name === name),
+      );
+      if (found) return found;
+    }
+    return null;
+  }
+
+  _hallOfFameAvatarHTML(award, league) {
+    if (!award?.name && award?.playerId == null) return "";
+    const player = this._findAwardPlayer(award.playerId, award.name, league);
+    const avatar = player?.avatar || award.avatar || null;
+    if (!avatar || typeof AvatarGenerator === "undefined") return "";
+    return AvatarGenerator.createHeadSVG(
+      {
+        ...avatar,
+        age: player?.age || avatar.age,
+      },
+      34,
+    );
+  }
+
+  _monthlyClubAwards(league, monthKey) {
+    const fixtures =
+      typeof GameStorage !== "undefined" ? GameStorage.loadFixtures?.() || [] : [];
+    const stats = new Map();
+    const row = (clubName) => {
+      if (!stats.has(clubName)) {
+        stats.set(clubName, {
+          clubName,
+          played: 0,
+          wins: 0,
+          points: 0,
+          goalsFor: 0,
+          goalsAgainst: 0,
+        });
+      }
+      return stats.get(clubName);
+    };
+    for (const round of fixtures || []) {
+      if (!String(round.date || "").startsWith(monthKey)) continue;
+      for (const m of round.matches || []) {
+        if (!m.played || m.homeScore == null || m.awayScore == null) continue;
+        const home = row(m.home);
+        const away = row(m.away);
+        home.played++;
+        away.played++;
+        home.goalsFor += m.homeScore;
+        home.goalsAgainst += m.awayScore;
+        away.goalsFor += m.awayScore;
+        away.goalsAgainst += m.homeScore;
+        if (m.homeScore > m.awayScore) {
+          home.wins++;
+          home.points += 3;
+        } else if (m.homeScore < m.awayScore) {
+          away.wins++;
+          away.points += 3;
+        } else {
+          home.points++;
+          away.points++;
+        }
+      }
+    }
+    const rows = [...stats.values()].filter((r) => r.played > 0);
+    const best = rows
+      .slice()
+      .sort(
+        (a, b) =>
+          b.points - a.points ||
+          b.goalsFor - b.goalsAgainst - (a.goalsFor - a.goalsAgainst) ||
+          b.goalsFor - a.goalsFor,
+      )[0];
+    const attack = rows.slice().sort((a, b) => b.goalsFor - a.goalsFor)[0];
+    const defense = rows
+      .slice()
+      .sort((a, b) => a.goalsAgainst - b.goalsAgainst || b.points - a.points)[0];
+    const awards = [];
+    if (best) {
+      awards.push({
+        award: "Club of Month",
+        winner: best.clubName,
+        note: `${best.points} pts · ${best.goalsFor}-${best.goalsAgainst}`,
+      });
+    }
+    if (attack) {
+      awards.push({
+        award: "Attack of Month",
+        winner: attack.clubName,
+        note: `${attack.goalsFor} goals`,
+      });
+    }
+    if (defense) {
+      awards.push({
+        award: "Defence of Month",
+        winner: defense.clubName,
+        note: `${defense.goalsAgainst} conceded`,
+      });
+    }
+    return awards;
+  }
+
+  _monthlyPlayerAwards(league, monthKey) {
+    const history =
+      typeof GameStorage !== "undefined" ? GameStorage.loadHistory?.() || [] : [];
+    const stats = new Map();
+    const bump = (snap, line) => {
+      if (!line?.name) return;
+      const key = `${snap?.clubName || ""}::${line.id ?? line.name}`;
+      const cur =
+        stats.get(key) || {
+          playerId: line.id,
+          name: line.name,
+          clubName: snap?.clubName || "",
+          flag: line.flag || "",
+          apps: 0,
+          goals: 0,
+          assists: 0,
+          motm: 0,
+          ratingSum: 0,
+          age: null,
+        };
+      const live = this._findAwardPlayer(line.id, line.name, league);
+      cur.flag = cur.flag || live?.flag || "";
+      cur.age = cur.age ?? live?.age ?? null;
+      cur.apps += 1;
+      cur.goals += line.goals || 0;
+      cur.assists += line.assists || 0;
+      cur.ratingSum += Number(line.rating || 6);
+      stats.set(key, cur);
+    };
+    for (const h of history) {
+      const date = h.gameDate || h.date || "";
+      if (!String(date).startsWith(monthKey)) continue;
+      [h.playerLineup, h.cpuLineup].forEach((snap) =>
+        (snap?.lineup || []).forEach((line) => bump(snap, line)),
+      );
+      const motm = h.manOfTheMatch;
+      if (motm?.name) {
+        const key = `${motm.clubName || ""}::${motm.playerId ?? motm.name}`;
+        const cur =
+          stats.get(key) || {
+            playerId: motm.playerId,
+            name: motm.name,
+            clubName: motm.clubName || "",
+            flag: motm.flag || "",
+            apps: 0,
+            goals: 0,
+            assists: 0,
+            motm: 0,
+            ratingSum: 0,
+            age: null,
+          };
+        cur.motm += 1;
+        stats.set(key, cur);
+      }
+    }
+    const rows = [...stats.values()].map((r) => ({
+      ...r,
+      avgRating: r.apps ? r.ratingSum / r.apps : 0,
+    }));
+    if (!rows.length) return [];
+    const score = (r) =>
+      r.goals * 5 + r.assists * 4 + r.motm * 4 + r.avgRating * 2 + r.apps;
+    const best = rows.slice().sort((a, b) => score(b) - score(a))[0];
+    const scorer = rows
+      .slice()
+      .sort((a, b) => b.goals - a.goals || b.avgRating - a.avgRating)[0];
+    const creator = rows
+      .slice()
+      .sort((a, b) => b.assists - a.assists || b.avgRating - a.avgRating)[0];
+    const young = rows
+      .filter((r) => (r.age || 99) <= 21)
+      .sort((a, b) => score(b) - score(a))[0];
+    const motmLeader = rows
+      .slice()
+      .sort((a, b) => b.motm - a.motm || score(b) - score(a))[0];
+    const awards = [];
+    if (best) {
+      awards.push({
+        award: "Player of Month",
+        name: best.name,
+        playerId: best.playerId,
+        clubName: best.clubName,
+        flag: best.flag,
+        note: `${best.avgRating.toFixed(1)} avg`,
+      });
+    }
+    if (scorer && scorer.goals > 0) {
+      awards.push({
+        award: "Hot Shot",
+        name: scorer.name,
+        playerId: scorer.playerId,
+        clubName: scorer.clubName,
+        flag: scorer.flag,
+        note: `${scorer.goals} goals`,
+      });
+    }
+    if (creator && creator.assists > 0) {
+      awards.push({
+        award: "Creator",
+        name: creator.name,
+        playerId: creator.playerId,
+        clubName: creator.clubName,
+        flag: creator.flag,
+        note: `${creator.assists} assists`,
+      });
+    }
+    if (young) {
+      awards.push({
+        award: "Young Player",
+        name: young.name,
+        playerId: young.playerId,
+        clubName: young.clubName,
+        flag: young.flag,
+        note: `${young.age} yrs · ${young.avgRating.toFixed(1)} avg`,
+      });
+    }
+    if (motmLeader && motmLeader.motm > 0) {
+      awards.push({
+        award: "MOTM Leader",
+        name: motmLeader.name,
+        playerId: motmLeader.playerId,
+        clubName: motmLeader.clubName,
+        flag: motmLeader.flag,
+        note: `${motmLeader.motm} award${motmLeader.motm === 1 ? "" : "s"}`,
+      });
+    }
+    return awards;
+  }
+
+  _buildMonthlyAwardSet(league, sorted, today) {
+    const monthKey = this._monthKey(today);
+    if (!monthKey) {
+      return {
+        type: "month",
+        monthKey: "",
+        date: today || "",
+        title: "Current Month",
+        monthlyAwards: [],
+      };
+    }
+    const playerAwards = this._monthlyPlayerAwards(league, monthKey);
+    const clubAwards = this._monthlyClubAwards(league, monthKey);
+    const fallback = this._buildAwardSet(league, sorted, today);
+    return {
+      type: "month",
+      monthKey,
+      date: today || "",
+      title: this._monthLabel(monthKey),
+      monthlyAwards: [
+        ...playerAwards,
+        ...clubAwards,
+        ...(playerAwards.length ? [] : fallback.clubAwards.slice(0, 2)),
+      ].filter((a) => a && (a.winner || a.name)),
+    };
+  }
+
+  _recordMonthlyAwards(league, sorted, today) {
+    if (typeof GameStorage === "undefined" || !Array.isArray(league)) return;
+    const entry = this._buildMonthlyAwardSet(league, sorted, today);
+    if (!entry.monthKey) return;
+    const existing = GameStorage.loadHallOfFame?.() || [];
+    const next = existing.filter(
+      (e) => e.type !== "month" || e.monthKey !== entry.monthKey,
+    );
+    next.push(entry);
+    this._saveHallOfFameEntries(next);
+    this._recordManagerMonthlyAwards(entry, league);
+  }
+
+  _recordManagerMonthlyAwards(entry, league) {
+    if (typeof GameStorage === "undefined" || !entry?.monthKey) return;
+    const manager = GameStorage.loadManager?.();
+    const userClub = (league || []).find((c) => c.isUserClub) || null;
+    if (!manager || !userClub) return;
+    const history = this._normaliseManagerHistory(manager);
+    const log = history.awardLog || [];
+    (entry.monthlyAwards || []).forEach((award) => {
+      const belongsToClub =
+        award?.clubName === userClub.clubName || award?.winner === userClub.clubName;
+      if (!belongsToClub || !award?.award) return;
+      const winner = award.winner || award.name || "";
+      const key = `month:${entry.monthKey}:${award.award}:${winner}`;
+      if (log.some((a) => a.key === key)) return;
+      log.push({
+        key,
+        type: "monthly",
+        monthKey: entry.monthKey,
+        date: entry.date || "",
+        award: award.award,
+        winner,
+        playerId: award.playerId ?? null,
+        note: award.note || "",
+      });
+    });
+    history.awardLog = log.slice(-120);
+    manager.history = this._rebuildManagerHistoryRollups(history);
+    GameStorage.saveManager?.(manager);
+  }
+
+  _deriveManOfTheMatch(playerSnap, cpuSnap) {
+    const candidates = [
+      ...(playerSnap?.lineup || []).map((p) => ({
+        ...p,
+        clubName: playerSnap.clubName,
+        jerseyColor: playerSnap.jerseyColor,
+      })),
+      ...(cpuSnap?.lineup || []).map((p) => ({
+        ...p,
+        clubName: cpuSnap.clubName,
+        jerseyColor: cpuSnap.jerseyColor,
+      })),
+    ].filter((p) => Number.isFinite(p.rating) && p.rating > 0);
+    if (!candidates.length) return null;
+    candidates.sort(
+      (a, b) =>
+        b.rating - a.rating ||
+        (b.goals || 0) - (a.goals || 0) ||
+        (b.assists || 0) - (a.assists || 0) ||
+        (b.minutes || 0) - (a.minutes || 0),
+    );
+    const winner = candidates[0];
+    return {
+      playerId: winner.id,
+      name: winner.name,
+      flag: winner.flag || "",
+      clubName: winner.clubName || "",
+      rating: winner.rating,
+      goals: winner.goals || 0,
+      assists: winner.assists || 0,
+      position: winner.position || "",
+      number: winner.number,
+    };
+  }
+
+  _renderHallOfFame() {
+    const body = document.getElementById("chHallBody");
+    if (!body) return;
+    const esc = (s) =>
+      String(s ?? "").replace(/[&<>"']/g, (ch) =>
+        ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
+          ch
+        ],
+      );
+    const league =
+      typeof GameStorage !== "undefined" ? GameStorage.loadLeague?.() || [] : [];
+    const sorted =
+      typeof LeagueGenerator !== "undefined"
+        ? LeagueGenerator.sortTable(league)
+        : league.slice();
+    const focusClub =
+      this._visitingClub ||
+      (league || []).find((c) => c.isUserClub) ||
+      this.playerTeam ||
+      null;
+    const current = this._buildAwardSet(
+      league,
+      sorted,
+      typeof GameStorage !== "undefined" ? GameStorage.loadCurrentDate?.() : "",
+      focusClub,
+    );
+    const history =
+      typeof GameStorage !== "undefined" ? GameStorage.loadHallOfFame?.() || [] : [];
+    const seasons = history
+      .filter((e) => (e.type || "season") === "season")
+      .slice()
+      .reverse();
+    const months = history
+      .filter((e) => e.type === "month")
+      .slice()
+      .reverse();
+    const latest = seasons[0] || null;
+    const latestMonth = months[0] || this._buildMonthlyAwardSet(league, sorted, current.date);
+    const rows = (items, empty = "No award data yet.") =>
+      items?.length
+        ? items
+            .map((a) => {
+              const winner = a.winner || a.name || "";
+              const sub = a.clubName && a.clubName !== winner ? a.clubName : "";
+              return `<div class="ch-hof-row">
+                            <span class="ch-hof-award">${esc(a.award)}</span>
+                            <span class="ch-hof-person"><span class="ch-hof-winner">${esc(
+                              (a.flag ? a.flag + " " : "") + winner,
+                            )}</span>${sub ? `<span class="ch-hof-club">${esc(sub)}</span>` : ""}</span>
+                            <span class="ch-hof-stat">${esc(a.note || "")}</span>
+                        </div>`;
+            })
+            .join("")
+        : `<div class="ch-hof-empty">${empty}</div>`;
+    const histTitle = latest
+      ? `Last Completed Season · ${latest.date ? this._formatDate(latest.date) : latest.seasonKey}`
+      : "Last Completed Season";
+    body.innerHTML = `
+                    <div class="ch-hof-grid">
+                        <div class="ch-hof-panel">
+                            <div class="ch-hof-panel-title">Monthly Awards · ${esc(
+                              latestMonth?.title || "Current Month",
+                            )}</div>
+                            ${rows(latestMonth?.monthlyAwards || [], "Play matches this month to generate award winners.")}
+                        </div>
+                        <div class="ch-hof-panel">
+                            <div class="ch-hof-panel-title">Current Tournament Leaders</div>
+                            ${rows(current.tournamentAwards, "Play matches to generate league leaders.")}
+                        </div>
+                        <div class="ch-hof-panel">
+                            <div class="ch-hof-panel-title">${esc(
+                              focusClub?.clubName || "Club",
+                            )} Awards Watch</div>
+                            ${rows(current.clubAwards, "No club award candidates yet.")}
+                        </div>
+                        <div class="ch-hof-panel">
+                            <div class="ch-hof-panel-title">${esc(histTitle)}</div>
+                            ${rows(latest?.tournamentAwards || [], "Complete a season to induct tournament winners.")}
+                        </div>
+                        <div class="ch-hof-panel">
+                            <div class="ch-hof-panel-title">Club Hall</div>
+                            ${rows(latest?.clubAwards || [], "Complete a season to induct club award winners.")}
+                        </div>
+                    </div>
+                `;
+  }
+
+  // Renders a stylised football stadium into the #chStadium slot — a
+  // tiered crowd bowl scaled to the club's stature, with seat rows, a
+  // kit tifo, a marked pitch, pitchside hoardings, a scoreboard and four
+  // corner floodlight pylons.
+  _renderStadiumSVG(kitColor, club) {
     const slot = document.getElementById("chStadium");
     if (!slot) return;
     const c = kitColor || "#FFD700";
+    const cx = 100;
+    const ink = "#15151a";
+    const shade = (h, p) =>
+      typeof AvatarGenerator !== "undefined" ? AvatarGenerator.shade(h, p) : h;
+    const midFill = shade(c, -38);
+
+    // Club stature drives the stadium's grandeur — reputation 1-5 → a
+    // size of 0-1; bigger clubs get a wider, more tiered bowl + crowd.
+    const rep = Math.max(1, Math.min(5, (club && club.reputation) || 3));
+    const size = (rep - 1) / 4;
+    const name = String((club && (club.clubName || club.name)) || "")
+      .toUpperCase()
+      .slice(0, 22);
+
+    // Bowl — a fixed perimeter (always clears the pitch) and a roof that
+    // grows with the club; the three seating tiers interpolate between.
+    const moatE = { cy: 91, rx: 61, ry: 21 };
+    const roofE = { cy: 79, rx: 83 + 16 * size, ry: 37 + 9 * size };
+    const lerpE = (t) => ({
+      cy: moatE.cy + (roofE.cy - moatE.cy) * t,
+      rx: moatE.rx + (roofE.rx - moatE.rx) * t,
+      ry: moatE.ry + (roofE.ry - moatE.ry) * t,
+    });
+    const tiers = [
+      { ...roofE, fill: "#26272e" }, //       roof / outer shell
+      { ...lerpE(0.74), fill: "#3a3c47" }, // upper tier
+      { ...lerpE(0.48), fill: midFill }, //   mid tier — kit colour
+      { ...lerpE(0.24), fill: "#3a3c47" }, // lower tier
+      { ...moatE, fill: "#50535d" }, //       perimeter / surround
+    ];
+    const seatOuter = tiers[1],
+      moat = tiers[4];
+
+    // Pitch — a marked rectangle inside the bowl.
+    const pL = 52,
+      pR = 148,
+      pT = 83,
+      pB = 101,
+      pW = pR - pL,
+      pH = pB - pT,
+      mx = (pL + pR) / 2,
+      my = (pT + pB) / 2;
+
+    const ellIn = (px, py, e) =>
+      ((px - cx) / e.rx) ** 2 + ((py - e.cy) / e.ry) ** 2 < 1;
+
+    // Crowd — speckled dots, denser for bigger clubs; the home crowd
+    // wears the kit so the bowl reads in the club's colour.
+    const crowdCols = [c, c, c, c, "#f2f2f2", "#cfcfcf", "#9aa0ac", "#2f2f37", "#dcdcdc"];
+    let crowd = "";
+    const crowdN = Math.round(1100 + 1500 * size);
+    for (let i = 0; i < crowdN; i++) {
+      const px = 4 + Math.random() * 192;
+      const py = 30 + Math.random() * 96;
+      if (ellIn(px, py, seatOuter) && !ellIn(px, py, moat)) {
+        crowd += `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="0.9" fill="${crowdCols[(Math.random() * crowdCols.length) | 0]}"/>`;
+      }
+    }
+
+    // Seat rows — faint concentric lines threaded through the seating.
+    let rows = "";
+    for (let t = 0.12; t < 0.97; t += 0.11) {
+      const e = lerpE(t);
+      rows += `<ellipse cx="${cx}" cy="${e.cy.toFixed(1)}" rx="${e.rx.toFixed(1)}" ry="${e.ry.toFixed(1)}" fill="none" stroke="rgba(255,255,255,0.07)" stroke-width="0.4"/>`;
+    }
+
+    // Tier divider lines — heavier, mark the three tier boundaries.
+    const dividers = [tiers[1], tiers[2], tiers[3]]
+      .map(
+        (e) =>
+          `<ellipse cx="${cx}" cy="${e.cy}" rx="${e.rx}" ry="${e.ry}" fill="none" stroke="rgba(16,16,22,0.55)" stroke-width="0.7"/>`,
+      )
+      .join("");
+
+    // Tifo — a kit-colour banner the home end holds up across the back
+    // stand, carrying the club's initial.
+    const tifoE = lerpE(0.62);
+    const tpt = (deg) => {
+      const r = (deg * Math.PI) / 180;
+      return `${(cx + tifoE.rx * Math.cos(r)).toFixed(1)},${(tifoE.cy + tifoE.ry * Math.sin(r)).toFixed(1)}`;
+    };
+    const tifoArc = `M${tpt(233)} A${tifoE.rx.toFixed(1)},${tifoE.ry.toFixed(1)} 0 0 1 ${tpt(307)}`;
+    // Contrast tone for the banner border + initial, so the tifo reads
+    // even when the crowd is already the same kit colour.
+    const kitLum = (() => {
+      const n = parseInt(c.replace("#", ""), 16);
+      return ((n >> 16) & 255) * 0.299 + ((n >> 8) & 255) * 0.587 + (n & 255) * 0.114;
+    })();
+    const tifoInk = kitLum > 140 ? "#15151a" : "#f4f4f4";
+    let tifo =
+      `<path d="${tifoArc}" fill="none" stroke="${tifoInk}" stroke-width="9"/>` +
+      `<path d="${tifoArc}" fill="none" stroke="${c}" stroke-width="7"/>`;
+    if (name) {
+      tifo += `<text x="${cx}" y="${(tifoE.cy - tifoE.ry + 0.4).toFixed(1)}" text-anchor="middle" dominant-baseline="middle" font-family="Arial Black,Arial" font-weight="900" font-size="5.4" fill="${tifoInk}">${name[0]}</text>`;
+    }
+
+    // Mowing stripes — alternating vertical bands across the pitch.
+    let stripes = "";
+    const nS = 8,
+      sw = pW / nS;
+    for (let i = 0; i < nS; i++) {
+      stripes += `<rect x="${(pL + i * sw).toFixed(2)}" y="${pT}" width="${(sw + 0.4).toFixed(2)}" height="${pH}" fill="${i % 2 ? "#2f9b2f" : "#239023"}"/>`;
+    }
+
+    // Pitch markings — white lines on the rectangular pitch.
+    const L = 'fill="none" stroke="#ffffff" stroke-width="0.5" opacity="0.85"';
+    const bW = 15,
+      bH = 11,
+      sW = 5,
+      sH = 5;
+    let mk = "";
+    mk += `<rect x="${pL}" y="${pT}" width="${pW}" height="${pH}" ${L}/>`;
+    mk += `<line x1="${mx}" y1="${pT}" x2="${mx}" y2="${pB}" ${L}/>`;
+    mk += `<ellipse cx="${mx}" cy="${my}" rx="8.5" ry="2.5" ${L}/>`;
+    mk += `<circle cx="${mx}" cy="${my}" r="0.55" fill="#fff" opacity="0.85"/>`;
+    [0, 1].forEach((e) => {
+      const gx = e ? pR : pL,
+        d = e ? -1 : 1;
+      mk += `<rect x="${e ? gx - bW : gx}" y="${my - bH / 2}" width="${bW}" height="${bH}" ${L}/>`;
+      mk += `<rect x="${e ? gx - sW : gx}" y="${my - sH / 2}" width="${sW}" height="${sH}" ${L}/>`;
+      mk += `<circle cx="${gx + d * 10}" cy="${my}" r="0.55" fill="#fff" opacity="0.85"/>`;
+      mk += `<rect x="${e ? gx : gx - 2.4}" y="${my - 2.1}" width="2.4" height="4.2" fill="#f0f0f0" opacity="0.92"/>`;
+    });
+    mk += `<path d="M${pL + 2.4},${pT} A2.4,1.3 0 0 1 ${pL},${pT + 1.3}" ${L}/>`;
+    mk += `<path d="M${pR - 2.4},${pT} A2.4,1.3 0 0 0 ${pR},${pT + 1.3}" ${L}/>`;
+    mk += `<path d="M${pL + 2.4},${pB} A2.4,1.3 0 0 0 ${pL},${pB - 1.3}" ${L}/>`;
+    mk += `<path d="M${pR - 2.4},${pB} A2.4,1.3 0 0 1 ${pR},${pB - 1.3}" ${L}/>`;
+
+    // Pitchside hoardings — a ring of small advertising boards.
+    const adCols = ["#dddddd", c, "#c4c4c4", shade(c, 28), "#e8e8e8", "#b6b6b6"];
+    let hoard = "";
+    const hStrip = (x0, y0, w, h, n, horiz) => {
+      const seg = (horiz ? w : h) / n;
+      for (let i = 0; i < n; i++) {
+        hoard += `<rect x="${(horiz ? x0 + i * seg : x0).toFixed(2)}" y="${(horiz ? y0 : y0 + i * seg).toFixed(2)}" width="${(horiz ? seg : w).toFixed(2)}" height="${(horiz ? h : seg).toFixed(2)}" fill="${adCols[i % adCols.length]}"/>`;
+      }
+    };
+    hStrip(pL, pT - 2.3, pW, 1.9, 16, true);
+    hStrip(pL, pB + 0.4, pW, 1.9, 16, true);
+    hStrip(pL - 2.3, pT, 1.9, pH, 4, false);
+    hStrip(pR + 0.4, pT, 1.9, pH, 4, false);
+
+    // Scoreboard — a lit panel on the back stand carrying the club name.
+    const sbW = Math.max(34, Math.min(74, name.length * 2.5 + 9));
+    let board = `<rect x="${(cx - sbW / 2).toFixed(1)}" y="12.5" width="${sbW.toFixed(1)}" height="13" rx="1.6" fill="#1a1b20" stroke="#4a4d57" stroke-width="0.6"/>`;
+    board += `<rect x="${(cx - sbW / 2 + 1.7).toFixed(1)}" y="14.1" width="${(sbW - 3.4).toFixed(1)}" height="9.8" rx="1" fill="#0c1a10"/>`;
+    if (name)
+      board += `<text x="${cx}" y="19.4" text-anchor="middle" dominant-baseline="middle" font-family="Arial" font-weight="bold" font-size="4.4" fill="#7cfc9a">${name}</text>`;
+
+    // Four corner floodlight pylons — lamp gantries in the frame corners,
+    // thin masts back to the bowl roof, each with a warm glow.
+    let lights = "";
+    [
+      [18, 16, -0.62, -0.6],
+      [182, 16, 0.62, -0.6],
+      [18, 116, -0.62, 0.6],
+      [182, 116, 0.62, 0.6],
+    ].forEach(([gx, gy, fx, fy]) => {
+      const ax = cx + roofE.rx * fx,
+        ay = roofE.cy + roofE.ry * fy;
+      lights += `<ellipse cx="${gx}" cy="${gy}" rx="22" ry="16" fill="rgba(255,247,200,0.12)"/>`;
+      lights += `<line x1="${gx}" y1="${gy}" x2="${ax.toFixed(1)}" y2="${ay.toFixed(1)}" stroke="#34363f" stroke-width="1"/>`;
+      lights += `<rect x="${gx - 6.5}" y="${gy - 2.7}" width="13" height="5.4" rx="1" fill="#2a2c33" stroke="#5a5d66" stroke-width="0.4"/>`;
+      for (let k = 0; k < 4; k++)
+        lights += `<circle cx="${gx - 4.5 + k * 3}" cy="${gy}" r="1.05" fill="#fff7c8"/>`;
+    });
+
+    const tierSVG = tiers
+      .map(
+        (t) =>
+          `<ellipse cx="${cx}" cy="${t.cy.toFixed(1)}" rx="${t.rx.toFixed(1)}" ry="${t.ry.toFixed(1)}" fill="${t.fill}" stroke="${ink}" stroke-width="0.6"/>`,
+      )
+      .join("");
+
     slot.innerHTML = `
-                    <svg viewBox="0 0 200 130" xmlns="http://www.w3.org/2000/svg">
-                        <!-- Sky / stand back -->
-                        <defs>
-                            <linearGradient id="chSky" x1="0" x2="0" y1="0" y2="1">
-                                <stop offset="0" stop-color="#0a1428"/><stop offset="1" stop-color="#1c3960"/>
-                            </linearGradient>
-                            <radialGradient id="chPitch" cx="0.5" cy="0.5" r="0.6">
-                                <stop offset="0" stop-color="#268f26"/><stop offset="1" stop-color="#155515"/>
-                            </radialGradient>
-                            <radialGradient id="chLight" cx="0.5" cy="0" r="0.9">
-                                <stop offset="0" stop-color="rgba(255,250,200,0.65)"/>
-                                <stop offset="1" stop-color="rgba(255,250,200,0)"/>
-                            </radialGradient>
-                        </defs>
-                        <rect width="200" height="130" fill="url(#chSky)"/>
-                        <!-- Floodlights -->
-                        <ellipse cx="40" cy="20" rx="40" ry="22" fill="url(#chLight)"/>
-                        <ellipse cx="160" cy="20" rx="40" ry="22" fill="url(#chLight)"/>
-                        <!-- Outer stadium shell (stands) -->
-                        <ellipse cx="100" cy="85" rx="92" ry="40" fill="#1a1a1a" stroke="#333" stroke-width="0.8"/>
-                        <!-- Upper-tier seats -->
-                        <ellipse cx="100" cy="80"  rx="86" ry="34" fill="#2a2a2a"/>
-                        <!-- Lower tier seats in kit colour -->
-                        <ellipse cx="100" cy="84"  rx="78" ry="30" fill="${c}" opacity="0.32"/>
-                        <ellipse cx="100" cy="84"  rx="78" ry="30" fill="none" stroke="${c}" stroke-width="0.6" opacity="0.7"/>
-                        <!-- Pitch -->
-                        <ellipse cx="100" cy="86" rx="70" ry="24" fill="url(#chPitch)"/>
-                        <!-- Mowing stripes -->
-                        <ellipse cx="100" cy="86" rx="60" ry="20" fill="rgba(255,255,255,0.05)"/>
-                        <ellipse cx="100" cy="86" rx="40" ry="13" fill="rgba(255,255,255,0.04)"/>
-                        <!-- Halfway line + centre circle + spot -->
-                        <line x1="100" y1="63" x2="100" y2="109" stroke="#fff" stroke-width="0.5" opacity="0.7"/>
-                        <ellipse cx="100" cy="86" rx="10" ry="4" fill="none" stroke="#fff" stroke-width="0.5" opacity="0.7"/>
-                        <circle  cx="100" cy="86" r="0.7" fill="#fff" opacity="0.85"/>
-                        <!-- Goals (just hinted at) -->
-                        <rect x="28" y="83" width="3" height="6" fill="#fff" opacity="0.6"/>
-                        <rect x="169" y="83" width="3" height="6" fill="#fff" opacity="0.6"/>
-                        <!-- Floodlight pylons -->
-                        <line x1="22" y1="58" x2="22" y2="20"   stroke="#444" stroke-width="1"/>
-                        <line x1="178" y1="58" x2="178" y2="20" stroke="#444" stroke-width="1"/>
-                        <rect x="17" y="14" width="10" height="6" fill="#222" stroke="#555" stroke-width="0.4"/>
-                        <rect x="173" y="14" width="10" height="6" fill="#222" stroke="#555" stroke-width="0.4"/>
-                    </svg>
-                `;
+      <svg viewBox="0 0 200 130" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <linearGradient id="chSky" x1="0" x2="0" y1="0" y2="1">
+            <stop offset="0" stop-color="#0a1428"/><stop offset="1" stop-color="#1c3960"/>
+          </linearGradient>
+        </defs>
+        <rect width="200" height="130" fill="url(#chSky)"/>
+        ${tierSVG}
+        ${crowd}
+        ${rows}
+        ${dividers}
+        ${tifo}
+        ${stripes}
+        ${mk}
+        ${hoard}
+        ${board}
+        ${lights}
+      </svg>`;
   }
 
   // Quick league table modal (re-uses .modal-overlay styling)
@@ -15412,7 +24383,7 @@ class FootballSimulator {
                                         (c, i) => `
                                         <div class="league-row ${c.isUserClub ? "user-club" : ""}">
                                             <span class="lp-num">${i + 1}</span>
-                                            <span class="lp-crest" style="background:${c.jerseyColor};"></span>
+                                            <span class="lp-crest">${this._clubCrestHTML(c, 22)}</span>
                                             <span class="lp-name">${c.clubName}</span>
                                             <span class="lp-num">${c.played}</span>
                                             <span class="lp-num">${c.wins}</span>
@@ -15470,18 +24441,57 @@ class FootballSimulator {
       .forEach((btn) => {
         btn.classList.toggle("active", btn.dataset.value === value);
       });
-    // keep legacy teamInstruction in sync with mentality
-    const mentMap = {
-      "ultra-def": "defensive",
-      defensive: "defensive",
-      normal: "neutral",
-      attacking: "offensive",
-      "gung-ho": "offensive",
-    };
-    this.teamInstruction = mentMap[this.tactics.mentality] || "neutral";
     if (typeof GameStorage !== "undefined") {
       GameStorage.saveTactics(this.tactics, this.playerFormation);
     }
+  }
+
+  // CM 01/02 Team Instructions shortcut — a per-player instruction
+  // (mentality / creativeFreedom / passing / tackling / closingDown /
+  // marking) set on EVERY player in the squad at once.
+  _setTeamInstruction(key, value) {
+    if (key === "pressing") {
+      // CM 01/02 Pressing Yes/No → broadcast per-player Closing Down.
+      this._applyInstructionToSquad(
+        "closingDown",
+        value === "yes" ? "high" : "low",
+      );
+    } else {
+      this._applyInstructionToSquad(key, value);
+    }
+    document
+      .querySelectorAll(`.tactic-btn[data-team-instr="${key}"]`)
+      .forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.value === value);
+      });
+  }
+
+  // Populate the Team Instructions player pickers (free-kick / corner
+  // takers, playmaker) from the current XI and wire their change handler.
+  _syncTeamPickers(scope) {
+    if (!scope) return;
+    const xi = (this.playerTeam?.onField || []).filter(
+      (p) => p && p.position !== "GK",
+    );
+    scope.querySelectorAll("select.tactic-picker").forEach((sel) => {
+      const key = sel.dataset.picker;
+      const cur = this.tactics?.[key];
+      sel.innerHTML =
+        '<option value="">— Auto —</option>' +
+        xi
+          .map(
+            (p) =>
+              `<option value="${p.id}">${p.position} · ${p.name}</option>`,
+          )
+          .join("");
+      sel.value = cur == null ? "" : String(cur);
+      sel.onchange = () => {
+        this.tactics[key] = sel.value ? Number(sel.value) : null;
+        if (typeof GameStorage !== "undefined") {
+          GameStorage.saveTactics(this.tactics, this.playerFormation);
+        }
+      };
+    });
   }
 
   // Tiered colour scale for an overall rating (0–100):
@@ -15563,211 +24573,17 @@ class FootballSimulator {
     player.stats[key] = (player.stats[key] || 0) + n;
   }
 
-  // ─── Carrier-pursuit hook ─────────────────────────────────────
-  // Called every time a player gains possession. Computes the
-  // tempo-derived time-on-ball, the next event the carrier is
-  // committing to, the geometric pursuers, and an interception
-  // pre-roll. If a pursuer wins the roll, the turnover is applied
-  // immediately (event line + stats + attack-team flip); otherwise
-  // the decision is logged for inspection and the engine's regular
-  // event loop continues unmodified.
-  //
-  // Live engine only (needs matchFlow for live pitch coords). In
-  // NonLive mode the matchFlow is null, so this is a no-op — the
-  // legacy event router still works.
-  _onBallReceived(carrierId) {
-    if (carrierId == null) return null;
-    // GKs catch passes but the pursuit model isn't designed for
-    // them (no zone events, no carry runs). Skip.
-    if (carrierId === 0 || carrierId === 100) return null;
-    if (typeof CarrierPursuit === "undefined") return null;
-
-    if (!this.pursuit) this.pursuit = new CarrierPursuit(this);
-    const decision = this.pursuit.decide(carrierId);
-    if (!decision) return null;
-
-    // Ring-buffer the decision so the test harness / debug panel
-    // can inspect what the system is computing.
-    this._pursuitLog.push({
-      minute: this.rules.getMatchMinute(this.timeRemaining),
-      carrierId,
-      event: decision.event,
-      zone: decision.zone,
-      timeOnBall: Math.round(decision.timeOnBall),
-      pursuers: decision.pursuers?.length || 0,
-      intercepted: decision.intercepted,
-    });
-    if (this._pursuitLog.length > 200) this._pursuitLog.shift();
-
-    // Live-engine visuals — animate committed pursuers toward their
-    // projected foot on the carrier path, with each pursuer's walk
-    // duration set to their geometric arrival time. The intercepting
-    // pursuer (if any) gets a faster, decisive close; non-intercepting
-    // pursuers still move (visible pressure) but a shade slower so
-    // the carrier visibly outpaces them.
-    this._animatePursuers(decision);
-
-    // Intent-aware support runs — dispatch teammate runs NOW (during
-    // the carrier window) so they're in position by the time the
-    // event fires. The carrier's own knowledge of "what's coming" is
-    // the missing ingredient the legacy event-driven `_scheduleSupportRuns`
-    // call couldn't have: it fired AFTER the event, not before.
-    this._dispatchCarrierIntentRuns(decision, carrierId);
-
-    if (decision.intercepted) {
-      this._applyInterception(carrierId, decision);
-    }
-    return decision;
-  }
-
-  // Map the pre-committed event → a support-run kind, then ask the
-  // engine to dispatch 2-3 teammate runs ahead of the event firing.
-  _dispatchCarrierIntentRuns(decision, carrierId) {
-    if (!this.matchFlow) return;
-    if (!this.matchFlow._scheduleSupportRuns) return;
-    const team = carrierId < 100 ? "player" : "cpu";
-    const dir = team === "player" ? 1 : -1;
-    const target = decision.target || null;
-    const anchor = target
-      ? { pitchX: target.x, pitchY: target.y }
-      : null;
-
-    // Kind map. Hold + shortPass / longPass / dribble all get the
-    // gentle 'pass' overlap. throughBall / longPass-into-attacking-
-    // third / cross / shot get specialised runs.
-    const kindByEvent = {
-      hold:        null,           // no support runs — carrier waits
-      shortPass:   "pass",
-      longPass:    "longBall",
-      throughBall: "throughBall",
-      dribble:     "pass",
-      carry:       "carry",
-      cross:       "cross_prep",
-      shot:        "shot",
-    };
-    const kind = kindByEvent[decision.event];
-    if (!kind) return;
-
-    this.matchFlow._scheduleSupportRuns(team, { kind, anchor, dir });
-  }
-
-  // Push each committed pursuer toward their projected foot on the
-  // carrier path. Lives in the simulator (not the pursuit module) so
-  // the visual touch lives next to other animation helpers and stays
-  // Live-only (matchFlow gated). NonLive is a no-op.
-  _animatePursuers(decision) {
-    if (!this.matchFlow) return;
-    const flow = this.matchFlow;
-    if (!flow._move) return;
-    const pursuers = decision.intercepted
-      ? [decision.pursuer]
-      : (decision.pursuers || []);
-    if (!pursuers.length) return;
-    for (const pu of pursuers) {
-      if (pu?.id == null || !pu.foot) continue;
-      // t_pursuer is seconds; convert to ms. Tighten the close for
-      // the actual interceptor so the dot arrives sharply at the foot.
-      const baseMs = Math.max(180, pu.t_pursuer * 1000);
-      const ms = decision.intercepted && pu === decision.pursuer
-        ? baseMs * 0.85
-        : baseMs;
-      flow._move(pu.id, pu.foot.x, pu.foot.y, ms);
-    }
-  }
-
-  // Loose-ball race. Pick the nearest outfielder from each side to
-  // (ballX, ballY) and race them. Inside a 150 ms tie window the
-  // result is a strength/determination duel. The winner becomes the
-  // new carrier and the pursuit pipeline restarts on them. Returns
-  // the winning side ('player'/'cpu') if a winner was resolved,
-  // null otherwise (so the caller can fall back to a deterministic
-  // restart).
-  _onBallLoose(ballX, ballY) {
-    if (typeof CarrierPursuit === "undefined") return null;
-    if (!this.pursuit) this.pursuit = new CarrierPursuit(this);
-    const race = this.pursuit.looseBallRace(ballX, ballY);
-    if (!race?.winner) return null;
-
-    const winnerSide = race.winnerSide;
-    const winnerName = race.winner.player?.name || "A player";
-    const verb = race.contested ? "muscles in"
-               : race.winner.dist < 5 ? "is right there"
-               : "gets there first";
-    this.addEvent(
-      `⚪ Loose ball — <b class="ev-name">${winnerName}</b> ${verb} to claim possession!`,
-      "tackle",
-      winnerSide,
-      "low",
-    );
-
-    // Hand the ball over visually. The Live engine animates the
-    // ball flying to the winner; NonLive is a no-op.
-    this.matchFlow?._ballTo?.(race.winner.id, 320);
-
-    this._attackTeam  = winnerSide;
-    this._attackPhase = "buildup";
-    this._phaseTicks  = 0;
-
-    // Restart the pursuit pipeline from the new carrier — a pressed
-    // recovery can be intercepted immediately, just like a pass.
-    this._onBallReceived(race.winner.id);
-
-    return winnerSide;
-  }
-
-  // Resolve a pre-rolled interception. Turnover semantics match the
-  // existing `tackleEvent` path: opp gains possession, attack phase
-  // resets to buildup, stats credited on both sides.
-  _applyInterception(carrierId, decision) {
-    const carrierTeam = carrierId < 100 ? "player" : "cpu";
-    const oppTeam     = carrierTeam === "player" ? "cpu" : "player";
-    const carrierObj  = this.pursuit._playerFromSlot(carrierId);
-    const pursuer     = decision.pursuer;
-    if (!pursuer || !carrierObj) return;
-
-    this._addStat(pursuer.player, "interceptions");
-    this._addStat(carrierObj, "dispossessed");
-    if (oppTeam === "player") this.stats.playerTackles++;
-    else this.stats.cpuTackles++;
-
-    const evLabel = {
-      hold: "scan", shortPass: "pass", longPass: "long ball",
-      throughBall: "through-ball", dribble: "drive", carry: "carry",
-      cross: "cross", shot: "shot",
-    }[decision.event] || "play";
-
-    this.addEvent(
-      `🛡️ <b class="ev-name">${pursuer.player.name}</b> reads the ${evLabel} and intercepts <b class="ev-name">${carrierObj.name}</b>!`,
-      "tackle",
-      oppTeam,
-      "medium",
-    );
-
-    // Hand the ball over visually + flip the attack state so the
-    // next processNextEvent rolls from the opponent's perspective.
-    this.matchFlow?._ballTo?.(pursuer.id, 240);
-    this._attackTeam  = oppTeam;
-    this._attackPhase = "buildup";
-    this._phaseTicks  = 0;
-    this.momentum = oppTeam === "player"
-      ? Math.min(100, this.momentum + 3)
-      : Math.max(0, this.momentum - 3);
-  }
-
-  // Effective attribute value for in-match event resolution —
-  // raw value × Team._rolePenalty for the slot the player is
-  // filling. Ensures a CB at LM tackles / passes / finishes at
-  // the appropriate fraction of their natural ability, rather
-  // than at full strength. GKs always play GK (penalty = 1.00)
-  // so this is a no-op there.
+  // Effective attribute value for in-match event resolution. Uses
+  // the same attribute-aware role-fit model as Role OVR: physical
+  // traits are mostly preserved, mental/technical role traits are
+  // penalized more heavily, and GK-specific skills are harshly
+  // penalized for non-keepers.
   _effectiveAttr(player, attrName, fallback = 70) {
-    const raw = player?.[attrName];
-    const base = typeof raw === "number" && raw > 0 ? raw : fallback;
-    const mult =
-      typeof Team !== "undefined" && Team._rolePenalty
-        ? Team._rolePenalty(player, player?.position)
-        : 1.0;
-    return base * mult;
+    return typeof Team !== "undefined" && Team.effectiveRoleAttribute
+      ? Team.effectiveRoleAttribute(player, player?.position, attrName, fallback)
+      : typeof player?.[attrName] === "number" && player[attrName] > 0
+        ? player[attrName]
+        : fallback;
   }
 
   // Credit the last completed passer with a "key pass" if a shot
@@ -15943,7 +24759,7 @@ class FootballSimulator {
         distanceCovered: Math.round((s.distanceCovered || 0) * 10) / 10,
       };
       p.lastMatchStats = snapshot;
-      const onFieldCopy = (teamObj.onField || []).find((x) => x.id === p.id);
+      const onFieldCopy = (teamObj.onField || []).find((x) => x?.id === p.id);
       if (onFieldCopy) onFieldCopy.lastMatchStats = snapshot;
     });
   }
@@ -16069,6 +24885,8 @@ class FootballSimulator {
   // capped at the most recent 10 matches. Persists with the player.
   _recordFormRating(player, rating) {
     if (!player || !rating) return;
+    rating = Math.round(Number(rating) * 10) / 10;
+    if (!Number.isFinite(rating) || rating <= 0) return;
     if (!Array.isArray(player.formRatings)) player.formRatings = [];
     player.formRatings.push(rating);
     if (player.formRatings.length > 10) {
@@ -16076,10 +24894,32 @@ class FootballSimulator {
     }
   }
 
+  _recentFormRatings(player, limit = 5) {
+    if (!player) return [];
+    const historyRows =
+      typeof this._getPlayerMatchHistory === "function"
+        ? this._getPlayerMatchHistory(player)
+        : [];
+    const historyRatings = historyRows
+      .map((row) => Number(row.rating || 0))
+      .filter((r) => Number.isFinite(r) && r > 0)
+      .slice(0, limit)
+      .reverse()
+      .map((r) => Math.round(r * 10) / 10);
+    if (historyRatings.length) return historyRatings;
+
+    const direct = Array.isArray(player.formRatings)
+      ? player.formRatings
+          .filter((r) => Number.isFinite(Number(r)) && Number(r) > 0)
+          .map((r) => Math.round(Number(r) * 10) / 10)
+      : [];
+    return direct.slice(-limit);
+  }
+
   // Average of the player's last N form ratings; null when no history.
   _averageForm(player) {
-    const list = Array.isArray(player?.formRatings) ? player.formRatings : null;
-    if (!list || !list.length) return null;
+    const list = this._recentFormRatings(player, 10);
+    if (!list.length) return null;
     const sum = list.reduce((a, b) => a + b, 0);
     return Math.round((sum / list.length) * 10) / 10;
   }
@@ -16176,13 +25016,95 @@ class FootballSimulator {
     apply(this.cpuTeam, cpuResult);
   }
 
-  // CM 03/04: per-player Mentality / Tackling / Passing override the team setting.
-  // 'default' on the player means "follow team". Returns the effective value.
+  // CM 01/02: every outfield instruction (Mentality, Passing, Tackling,
+  // Closing Down, Marking, Creative Freedom) is per-player. Returns the
+  // player's own value for `key`, with a sensible fallback for legacy
+  // saves that still carry a 'default' sentinel or a missing key.
   _playerTactic(player, key) {
     const v = player?.instructions?.[key];
     if (v && v !== "default") return v;
-    return this.tactics[key];
+    return {
+      mentality: "normal",
+      tackling: "normal",
+      passing: "mixed",
+      closingDown: "normal",
+      marking: "zonal",
+    }[key];
   }
+
+  // Which side ('player' | 'cpu') a given player object belongs to.
+  _sideOfPlayer(player) {
+    if (player && this.cpuTeam) {
+      const onF = this.cpuTeam.onField || [];
+      const sq = this.cpuTeam.players || [];
+      if (onF.indexOf(player) !== -1 || sq.indexOf(player) !== -1) return "cpu";
+    }
+    return "player";
+  }
+
+  // The team-wide tactic object for a side — CM 01/02 team instructions
+  // are only counterAttack / offsideTrap / menBehindBall. The CPU carries
+  // its own; falls back to the player's only before one has been built.
+  _teamTactics(side) {
+    return side === "cpu" ? this.cpuTactics || this.tactics : this.tactics;
+  }
+
+  // Aggregate a per-player instruction into one representative squad
+  // value. The engine's team-level reads (buildup length, pressing,
+  // tackling aggression) need a single value for an eleven-man side;
+  // CM 01/02 set these per player, so we average the outfield.
+  _squadInstr(side, key) {
+    const SCALES = {
+      mentality: ["ultra-def", "defensive", "normal", "attacking", "gung-ho"],
+      creativeFreedom: ["low", "normal", "high"],
+      passing: ["short", "mixed", "direct", "long"],
+      tackling: ["easy", "normal", "hard"],
+      closingDown: ["low", "normal", "high"],
+      marking: ["zonal", "man"],
+    };
+    const scale = SCALES[key];
+    const mid = scale[Math.floor(scale.length / 2)];
+    const teamObj = side === "cpu" ? this.cpuTeam : this.playerTeam;
+    const out = (teamObj?.onField || []).filter(
+      (p) => p && p.position !== "GK",
+    );
+    if (!out.length) return mid;
+    let sum = 0,
+      n = 0;
+    for (const p of out) {
+      const idx = scale.indexOf(p.instructions?.[key]);
+      if (idx >= 0) {
+        sum += idx;
+        n++;
+      }
+    }
+    return n ? scale[Math.round(sum / n)] : mid;
+  }
+
+  // Effective team mentality as a continuous bias in [-2, +2], blending
+  // every outfield player's per-player Mentality. normal = 0,
+  // attacking ≈ +1, gung-ho ≈ +2, defensive ≈ -1.
+  _effTeamMentality(side) {
+    const num = {
+      "ultra-def": -2,
+      defensive: -1,
+      normal: 0,
+      attacking: 1,
+      "gung-ho": 2,
+    };
+    const teamObj = side === "cpu" ? this.cpuTeam : this.playerTeam;
+    const out = (teamObj?.onField || []).filter(
+      (p) => p && p.position !== "GK",
+    );
+    if (!out.length) return 0;
+    let sum = 0;
+    for (const p of out) sum += num[p.instructions?.mentality] ?? 0;
+    return sum / out.length;
+  }
+
+  // (Pressing / tackling / marking band effects now live in
+  // ZoneStrength.tacticMult — folded into the band ratings rather than
+  // applied as separate phase-logic multipliers.)
 
   // Display a player's positional competence as "Natural/Sec1/Sec2".
   // E.g. ST with secondaries [CF, CAM] → "ST/CF/CAM". Falls back to plain natural
@@ -16211,13 +25133,33 @@ class FootballSimulator {
   }
 
   // Compact name for the LIVE-MATCH pitch SVG (tiny chip under
-  // each player circle). Always the last token: for Vietnamese
-  // (last_first) this is the GIVEN name ("Nguyễn Văn An" → "An"),
-  // for first_last cultures the family name ("John Smith" → "Smith").
-  // Tight on space — the full Vietnamese name doesn't fit here.
+  // each player circle). Vietnamese display uses family initial +
+  // given name ("Nguyễn Văn An" → "N. An"). Other names use given
+  // initial + family name ("John Smith" → "J. Smith").
   _pitchName(player) {
     if (!player?.name) return "";
-    return player.name.trim().split(/\s+/).pop();
+    const parts = player.name.trim().split(/\s+/).filter(Boolean);
+    if (!parts.length) return "";
+    const capWord = (word) => {
+      const chars = Array.from(String(word || ""));
+      if (!chars.length) return "";
+      return chars[0].toLocaleUpperCase() + chars.slice(1).join("");
+    };
+    const initial = (word) => {
+      const first = Array.from(String(word || "").trim())[0] || "";
+      return first ? first.toLocaleUpperCase() : "";
+    };
+    const isVietnamese =
+      player.flag === "🇻🇳" ||
+      player.nationality === "Vietnam" ||
+      player.nationality === "Vietnamese" ||
+      player.nationCode === "VN" ||
+      player.nationCode === "VIE";
+    if (parts.length === 1) return capWord(parts[0]);
+    if (isVietnamese) {
+      return `${initial(parts[0])}. ${capWord(parts[parts.length - 1])}`;
+    }
+    return `${initial(parts[0])}. ${capWord(parts[parts.length - 1])}`;
   }
 
   // Plain-text version of the position list — used wherever HTML
@@ -16659,19 +25601,45 @@ class FootballSimulator {
       player.instructions = Team.defaultInstructions(player.position);
     player.instructions[key] = value;
     // Sync the on-field clone (spread copies in setupSquad/subs mean we have two refs)
-    const onField = this.playerTeam?.onField?.find((p) => p.id === player.id);
+    const idStr = String(player.id);
+    const onField = this.playerTeam?.onField?.find(
+      (p) => String(p?.id) === idStr,
+    );
     if (onField && onField !== player) {
       onField.instructions = { ...player.instructions };
     }
-    const bench = this.playerTeam?.bench?.find((p) => p.id === player.id);
+    const bench = this.playerTeam?.bench?.find((p) => String(p.id) === idStr);
     if (bench && bench !== player) {
       bench.instructions = { ...player.instructions };
     }
-    const roster = this.playerTeam?.players?.find((p) => p.id === player.id);
+    const roster = this.playerTeam?.players?.find((p) => String(p.id) === idStr);
     if (roster && roster !== player) {
       roster.instructions = { ...player.instructions };
     }
     this._savePlayerTeam();
+  }
+
+  // CM 01/02 squad-apply: broadcast one instruction value to every player
+  // in the squad. Writes onto every object instance across onField / bench
+  // / roster (setupSquad spreads copies, so the same player can exist as
+  // several objects) and returns the count of distinct players touched.
+  _applyInstructionToSquad(key, value) {
+    if (!this.playerTeam || value == null) return 0;
+    const counted = new Set();
+    for (const list of [
+      this.playerTeam.onField,
+      this.playerTeam.bench,
+      this.playerTeam.players,
+    ]) {
+      for (const p of list || []) {
+        if (!p) continue;
+        Team.normaliseInstructions(p);
+        p.instructions[key] = value;
+        if (p.id != null) counted.add(p.id);
+      }
+    }
+    this._savePlayerTeam();
+    return counted.size;
   }
 
   selectFormation(btn) {
@@ -16725,6 +25693,7 @@ class FootballSimulator {
       if (typeof GameStorage !== "undefined") {
         GameStorage.saveTactics(this.tactics, this.playerFormation);
       }
+      this._savePlayerTeam();
     } catch (error) {
       console.error("Error in selectFormation:", error);
     }
@@ -16783,6 +25752,7 @@ class FootballSimulator {
     );
 
     this.renderManagementPanel();
+    this._savePlayerTeam();
     this._flashMgmtNotice(
       `Formation: ${fmt(oldFormation)} → ${fmt(newFormation)}`,
       "ok",
@@ -16861,6 +25831,22 @@ class FootballSimulator {
       this.cpuTeam.setupSquad(this.cpuFormation);
       console.log("CPU squad set up successfully");
 
+      // CM 01/02 AI: give the CPU its own team instructions + a squad-wide
+      // per-player instruction profile for this match. Also normalise the
+      // player team's instructions so legacy saves carry concrete values.
+      this.cpuTactics = this._buildCpuTactics();
+      this._cpuLastTacticChangeMinute = 0;
+      this._applyCpuSquadProfile();
+      // Assistant Manager settles the squad — a small pre-match morale lift.
+      const asstBonus = this._assistantMoraleBonus();
+      (this.playerTeam.onField || []).forEach((p) => {
+        if (!p) return;
+        Team.normaliseInstructions(p);
+        if (asstBonus && typeof p.moraleScore === "number") {
+          p.moraleScore = Math.min(100, p.moraleScore + asstBonus);
+        }
+      });
+
       console.log("Updating UI...");
       // Inject crests and club names
       document.getElementById("playerTeamDisplay").innerHTML =
@@ -16892,6 +25878,8 @@ class FootballSimulator {
       // scorers / blank subs, instead of last match's leftovers.
       this.updateUI();
       this.isRunning = true;
+      // Sync the under-pitch match controls (Pause / Sound / Speed).
+      this._syncMatchControls();
       console.log("Starting match...");
       this.audio?.whistle(true); // kick-off whistle
       this.dramatic?.play("kickoff", {
@@ -16901,8 +25889,20 @@ class FootballSimulator {
         defendColor: this.cpuTeam?.jerseyColor,
         minute: 1,
       });
-      this.runMatch();
-      console.log("Match running");
+      // Match engine. Matches run on the legacy drift engine (V1 by
+      // default — see _loadEngineVersion). The V5 spatial walker is
+      // used only when _useV5Walker is set true.
+      if (this._useV5Walker && typeof V5Walker === "function") {
+        console.log("Match running — V5 walker");
+        if (!this.walker) this.walker = new V5Walker(this);
+        this.walker.run();
+      } else {
+        console.log(
+          "Match running — legacy engine " +
+            (this.matchFlow?.engineVersion || "V1"),
+        );
+        this.runMatch();
+      }
     } catch (error) {
       console.error("Error in startMatch:", error);
       console.error("Error stack:", error.stack);
@@ -17007,20 +26007,9 @@ class FootballSimulator {
       this._refreshMatchFlowPlayerInfo();
       this.matchFlow.start();
       console.log("MatchFlow started");
-      // Movement engine trial: each match randomly picks V1, V2,
-      // or V4 so blind playthroughs can compare legacy drift,
-      // CM-style drift, and phase-aware movement. Direct assignment
-      // + _rescheduleIntervals bypasses setEngineVersion so the
-      // pick is NOT persisted to localStorage (every match gets a
-      // fresh roll). The DEBUG badge still lets a tester override
-      // the pick mid-match, including V3.
-      const enginePool = ["V1", "V2", "V4"];
-      const abPick = enginePool[Math.floor(Math.random() * enginePool.length)];
-      if (this.matchFlow && abPick !== this.matchFlow.engineVersion) {
-        this.matchFlow.engineVersion = abPick;
-        this.matchFlow._rescheduleIntervals?.();
-      }
-      console.log(`Movement engine trial: ${abPick}`);
+      // Off-ball movement is owned by the V5 walker (it suspends MatchFlow's
+      // legacy drift on run() and drives the agent off-ball step itself), so
+      // there's no separate off-ball engine to pick here anymore.
       // Show / wire the DEBUG-mode movement-engine badge
       // (top-right of the pitch). Idempotent.
       this._refreshEngineVersionBadge();
@@ -17030,8 +26019,12 @@ class FootballSimulator {
       // the entire match — even after subs the starter set
       // is unchanged.
       this._matchStartingIds = {
-        player: new Set((this.playerTeam?.onField || []).map((p) => p.id)),
-        cpu: new Set((this.cpuTeam?.onField || []).map((p) => p.id)),
+        player: new Set(
+          (this.playerTeam?.onField || []).filter(Boolean).map((p) => p.id),
+        ),
+        cpu: new Set(
+          (this.cpuTeam?.onField || []).filter(Boolean).map((p) => p.id),
+        ),
       };
       // Reset match-screen tabs to Live + wire button clicks
       // (idempotent, safe to call on every match start).
@@ -17218,6 +26211,147 @@ class FootballSimulator {
     );
   }
 
+  // CPU squad strength minus the player's, by average on-field Role OVR.
+  _cpuStrengthEdge() {
+    const rate = (team) => {
+      const xi = (team?.onField || []).filter(Boolean);
+      if (!xi.length) return 70;
+      return (
+        xi.reduce(
+          (s, p) =>
+            s +
+            (typeof Team !== "undefined" && Team.formationRoleOverall
+              ? Team.formationRoleOverall(p, p.position)
+              : p.overall || 70),
+          0,
+        ) / xi.length
+      );
+    };
+    return rate(this.cpuTeam) - rate(this.playerTeam); // + = CPU stronger
+  }
+
+  // ─── CPU manager AI: build this match's TEAM instructions ──────────────
+  // CM 01/02 team-wide settings are only Counter Attack / Offside Trap /
+  // Men Behind Ball; everything else is per-player (see _applyCpuSquadProfile).
+  _buildCpuTactics() {
+    const t = {
+      counterAttack: "no",
+      offsideTrap: "no",
+      menBehindBall: "no",
+      autoSubs: { onInjury: "on", onStamina: "off", onPerformance: "off" },
+    };
+    const edge = this._cpuStrengthEdge();
+    if (edge <= -6) {
+      // Underdog — sit in and break.
+      t.counterAttack = "yes";
+    } else if (edge < 6 && Math.random() < 0.4) {
+      t.counterAttack = "yes";
+    }
+    if (Math.random() < 0.25) t.offsideTrap = "yes";
+    return t;
+  }
+
+  // Write one per-player instruction value onto every CPU outfield player.
+  _setCpuSquadInstr(key, value) {
+    for (const p of this.cpuTeam?.onField || []) {
+      if (!p || p.position === "GK") continue;
+      if (!p.instructions) Team.normaliseInstructions(p);
+      p.instructions[key] = value;
+    }
+  }
+
+  // CM 01/02 AI: stamp a squad-wide per-player instruction profile onto
+  // the CPU side at kick-off — Mentality / Tackling / Passing / Closing
+  // Down chosen to suit the game (underdog sits deep, favourite presses).
+  _applyCpuSquadProfile() {
+    const pick = (a) => a[Math.floor(Math.random() * a.length)];
+    for (const p of this.cpuTeam?.onField || []) {
+      if (p) Team.normaliseInstructions(p);
+    }
+    const edge = this._cpuStrengthEdge();
+    let mentality;
+    if (edge >= 6) mentality = pick(["attacking", "attacking", "normal"]);
+    else if (edge <= -6)
+      mentality = pick(["defensive", "defensive", "ultra-def"]);
+    else mentality = pick(["normal", "normal", "attacking", "defensive"]);
+    this._setCpuSquadInstr("mentality", mentality);
+    this._setCpuSquadInstr(
+      "tackling",
+      pick(["normal", "normal", "normal", "hard", "easy"]),
+    );
+    this._setCpuSquadInstr(
+      "passing",
+      pick(["mixed", "mixed", "direct", "short", "long"]),
+    );
+    this._setCpuSquadInstr(
+      "closingDown",
+      edge >= 6
+        ? pick(["high", "normal"])
+        : pick(["normal", "normal", "high", "low"]),
+    );
+    this._cpuSquadMentality = mentality;
+  }
+
+  // ─── CPU manager AI: reactively adjust tactics on the run ──────────────
+  _evaluateCpuTactics() {
+    if (!this.isRunning || this.isPaused || !this.matchFlow) return;
+    if (!this.cpuTactics) return;
+
+    const minute = this.rules.getMatchMinute(this.timeRemaining);
+    const since = minute - this._cpuLastTacticChangeMinute;
+    if (this._cpuLastTacticChangeMinute > 0 && since < 14) return;
+    if (minute < 20 || minute > 86) return;
+
+    const diff = this.cpuScore - this.playerScore; // + = CPU leading
+    const minLeft = 90 - minute;
+    const t = this.cpuTactics;
+    const cur = this._cpuSquadMentality || "normal";
+    let changed = null;
+
+    if (diff <= -1 && minLeft <= 30) {
+      // Chasing the game — throw the whole squad forward.
+      if (cur !== "gung-ho") {
+        const m = diff <= -2 ? "gung-ho" : "attacking";
+        this._setCpuSquadInstr("mentality", m);
+        this._setCpuSquadInstr("closingDown", "high");
+        this._cpuSquadMentality = m;
+        t.counterAttack = "yes";
+        t.menBehindBall = "no";
+        changed = "chasing the game";
+      }
+    } else if (diff >= 1 && minLeft <= 22) {
+      // Protecting a lead — drop the squad deep, men behind the ball.
+      if (t.menBehindBall !== "yes") {
+        const m = diff >= 2 ? "ultra-def" : "defensive";
+        this._setCpuSquadInstr("mentality", m);
+        this._cpuSquadMentality = m;
+        t.menBehindBall = "yes";
+        t.counterAttack = "yes";
+        changed = "protecting the lead";
+      }
+    } else if (diff === 0 && minute >= 65) {
+      // Level late — push for the winner.
+      if (cur === "defensive" || cur === "ultra-def") {
+        this._setCpuSquadInstr("mentality", "normal");
+        this._cpuSquadMentality = "normal";
+        t.menBehindBall = "no";
+        changed = "pushing for a winner";
+      } else if (cur === "normal" && Math.random() < 0.5) {
+        this._setCpuSquadInstr("mentality", "attacking");
+        this._cpuSquadMentality = "attacking";
+        changed = "pushing for a winner";
+      }
+    }
+
+    if (!changed) return;
+    this._cpuLastTacticChangeMinute = minute;
+    this.addEvent(
+      `📋 CPU MANAGER (${minute}'): tactical shift — ${changed}`,
+      "card",
+      "cpu",
+    );
+  }
+
   switchScreen(screenId) {
     document.querySelectorAll(".screen").forEach((s) => {
       s.classList.remove("active");
@@ -17232,9 +26366,20 @@ class FootballSimulator {
     }
   }
 
+
   runMatch() {
-    // Recursive setTimeout so changes to matchSpeed take effect on the next tick.
-    const mult = () => ({ slow: 3, normal: 2.8, fast: 1 })[this.matchSpeed] || 1;
+    // Recursive setTimeout so changes to matchSpeed take effect on the
+    // next tick. Two independent cadences:
+    //   eventMult — paces on-pitch events + animations. Unchanged from
+    //               the long-tuned values so the action stays crisp.
+    //   clockMult — paces the match clock alone. Stretched so a full
+    //               match at Normal runs ~5 wall-minutes (a CM 01/02
+    //               normal-commentary-like span); the longer clock simply
+    //               means more events are watched, not slower animation.
+    const eventMult = () =>
+      ({ slow: 3, normal: 2.8, fast: 1 })[this.matchSpeed] || 1;
+    const clockMult = () =>
+      ({ slow: 8, normal: 5, fast: 2.5 })[this.matchSpeed] || 5;
 
     // Phase B sync — tickEvent is async and awaits the engine's
     // animation chain (via the Promise returned from generateEvent's
@@ -17249,7 +26394,7 @@ class FootballSimulator {
       if (!this.isPaused) {
         try {
           const p = this.generateEvent();
-          if (p && typeof p.then === 'function') {
+          if (p && typeof p.then === "function") {
             awaitedAnim = true;
             await p;
           }
@@ -17266,9 +26411,9 @@ class FootballSimulator {
       // told us exactly how long the chain took — no extra delay
       // needed. Otherwise fall back to the legacy _nextTickDelay
       // (still set by chain events that need cross-phase tension).
-      let nextMs = 500 * mult();
+      let nextMs = 500 * eventMult();
       if (!awaitedAnim && this._nextTickDelay > 0) {
-        nextMs += this._nextTickDelay * mult();
+        nextMs += this._nextTickDelay * eventMult();
       }
       this._nextTickDelay = 0;
       setTimeout(tickEvent, nextMs);
@@ -17284,10 +26429,10 @@ class FootballSimulator {
           return;
         }
       }
-      setTimeout(tickTimer, 1000 * mult());
+      setTimeout(tickTimer, 1000 * clockMult());
     };
-    setTimeout(tickEvent, 500 * mult());
-    setTimeout(tickTimer, 1000 * mult());
+    setTimeout(tickEvent, 500 * eventMult());
+    setTimeout(tickTimer, 1000 * clockMult());
   }
 
   // ─── NonLive engine ──────────────────────────────────────────
@@ -17355,10 +26500,16 @@ class FootballSimulator {
     if (homeTactics) sim.tactics = { ...sim.tactics, ...homeTactics };
     sim.cpuTactics = awayTactics || sim.tactics;
     // Ensure each team has a valid onField XI for stat attribution.
-    if (typeof home.setupSquad === "function" && (!home.onField || !home.onField.length)) {
+    if (
+      typeof home.setupSquad === "function" &&
+      (!home.onField || !home.onField.length)
+    ) {
       home.setupSquad(homeFormation);
     }
-    if (typeof away.setupSquad === "function" && (!away.onField || !away.onField.length)) {
+    if (
+      typeof away.setupSquad === "function" &&
+      (!away.onField || !away.onField.length)
+    ) {
       away.setupSquad(awayFormation);
     }
     sim.timeRemaining = 60;
@@ -17399,7 +26550,13 @@ class FootballSimulator {
   // 3-band engine ratings and the formation-bonus table now live in zone-strength.js
   // — these stay as instance methods so existing call sites work unchanged.
   getZoneRatings(teamObj, formation) {
-    return ZoneStrength.bandRatings(teamObj, formation);
+    // Pass the side's Team Instructions so the band ratings fold in
+    // mentality / pressing / tackling / marking / men-behind-ball.
+    const tactics =
+      teamObj && teamObj === this.cpuTeam
+        ? this.cpuTactics || this.tactics
+        : this.tactics;
+    return ZoneStrength.bandRatings(teamObj, formation, tactics);
   }
 
   getFormationBonus(formation) {
@@ -17474,11 +26631,7 @@ class FootballSimulator {
       this._lastEmitPromise = Promise.resolve();
       return this._lastEmitPromise;
     }
-    const hasCoords = payload.x != null && payload.y != null;
-    const final = hasCoords
-      ? { ...payload, band: this._attackBand, lane: this._attackLane }
-      : { ...this._eventPayload(payload), ...payload, ...this._eventCoords(8) };
-    const p = this.matchFlow.onEvent(type, final) || Promise.resolve();
+    const p = this.matchFlow.onEvent(type, payload) || Promise.resolve();
     this._lastEmitPromise = p;
     return p;
   }
@@ -17512,11 +26665,12 @@ class FootballSimulator {
       const fr = Math.random();
       if (fr < 0.006) return this.streakerEvent();
       if (fr < 0.012) return this.pitchInvaderEvent();
-      if (fr < 0.02)  return this.floodlightEvent();
-      if (fr < 0.03)  return this.weatherEvent();
+      if (fr < 0.02) return this.floodlightEvent();
+      if (fr < 0.03) return this.weatherEvent();
       if (fr < 0.045) return this.ballBoyEvent();
       if (fr < 0.065) return this.crowdChantEvent();
-      if (fr < 0.08)  return this.managerArguesEvent(Math.random() < 0.5 ? "player" : "cpu");
+      if (fr < 0.08)
+        return this.managerArguesEvent(Math.random() < 0.5 ? "player" : "cpu");
 
       if (!this._attackPhase) return this._beginPossession();
       if (this._attackPhase === "buildup") return this._doBuildup();
@@ -17526,7 +26680,7 @@ class FootballSimulator {
 
     // If the handler returned a Promise (async path), use that;
     // otherwise fall back to whatever _emitMatchEvent stashed.
-    return (result && typeof result.then === 'function')
+    return result && typeof result.then === "function"
       ? result
       : this._lastEmitPromise;
   }
@@ -17536,25 +26690,12 @@ class FootballSimulator {
     const pZones = this.getZoneRatings(this.playerTeam, this.playerFormation);
     const cZones = this.getZoneRatings(this.cpuTeam, this.cpuFormation);
 
-    const mentalityInstr = {
-      "ultra-def": -16,
-      defensive: -8,
-      normal: 0,
-      attacking: 8,
-      "gung-ho": 16,
-    };
-    const instrMod = mentalityInstr[this.tactics.mentality] || 0;
-    const closingMod = {
-      always: 8,
-      standard: 0,
-      "stand-off": -5,
-      "own-half": 2,
-    };
-    const pressingBoost = closingMod[this.tactics.closingDown] || 0;
-
-    const pMid =
-      pZones.midfield + instrMod + pressingBoost + (this.momentum - 50) * 0.15;
-    const cMid = cZones.midfield - instrMod;
+    // Midfield battle. The midfield band rating already folds in each
+    // side's Team Instructions (mentality / pressing / tackling / marking /
+    // men-behind-ball) via ZoneStrength.bandRatings, so here we only add
+    // the live momentum swing on top.
+    const pMid = pZones.midfield + (this.momentum - 50) * 0.15;
+    const cMid = cZones.midfield;
     const midTotal = pMid + cMid;
     const playerHasBall =
       Math.random() < (midTotal > 0 ? pMid / midTotal : 0.5);
@@ -17576,8 +26717,15 @@ class FootballSimulator {
       : scoreDiff > 1
         ? 0.03
         : 0;
-    if (Math.random() < 0.04 + chaseMod) {
-      this.cardEvent(possession === "player" ? "cpu" : "player");
+    // The team without the ball is the one likely to foul to break play.
+    // Hard tackling raises their card risk; easy tackling lowers it.
+    const foulingSide = possession === "player" ? "cpu" : "player";
+    const tackCardMul =
+      { hard: 1.8, normal: 1.0, easy: 0.45 }[
+        this._squadInstr(foulingSide, "tackling")
+      ] || 1.0;
+    if (Math.random() < (0.035 + chaseMod) * tackCardMul) {
+      this.cardEvent(foulingSide);
       return; // Phase stays null; next tick re-battles
     }
 
@@ -17596,21 +26744,17 @@ class FootballSimulator {
       this._eventPayload({ team: possession, jitter: 14 }),
     );
 
-    // Gung-ho / direct teams launch immediately, skipping patient buildup.
-    // Counter-Attack tactic adds a big +35 % chance to skip — the team wins it deep
-    // and breaks fast (only applies for the player team for now; CPU baseline is no).
+    // Attacking / direct teams launch immediately, skipping patient
+    // buildup. Counter-Attack adds a big +35 % skip chance — the team
+    // wins it deep and breaks fast. Driven by the possessing side's own
+    // per-player mentality + passing, plus its team Counter Attack toggle.
+    const skMent = this._effTeamMentality(possession); // -2..+2
     const skipChance =
-      possession === "player"
-        ? ({
-            "gung-ho": 0.4,
-            attacking: 0.2,
-            normal: 0,
-            defensive: 0,
-            "ultra-def": 0,
-          }[this.tactics.mentality] || 0) +
-          ({ direct: 0.2, mixed: 0, short: 0 }[this.tactics.passing] || 0) +
-          (this.tactics.counterAttack === "yes" ? 0.35 : 0)
-        : 0;
+      Math.max(0, skMent) * 0.2 +
+      ({ direct: 0.2, long: 0.3, mixed: 0, short: 0 }[
+        this._squadInstr(possession, "passing")
+      ] || 0) +
+      (this._teamTactics(possession).counterAttack === "yes" ? 0.35 : 0);
 
     this._attackPhase = Math.random() < skipChance ? "progression" : "buildup";
     if (this._attackPhase === "progression") this._advanceZone(1);
@@ -17628,17 +26772,10 @@ class FootballSimulator {
       defTeamObj,
       opp === "player" ? this.playerFormation : this.cpuFormation,
     );
-    const pressMod =
-      opp === "player"
-        ? { always: 1.4, standard: 1.0, "stand-off": 0.6, "own-half": 0.75 }[
-            this.tactics.closingDown
-          ] || 1.0
-        : 1.0;
-    // Man-marking sticks tighter to ball-carriers → modest turnover bonus.
-    const markMod =
-      opp === "player" ? (this.tactics.marking === "man" ? 1.1 : 1.0) : 1.0;
-    const turnoverChance =
-      (defZones.midfield / 100) * pressMod * markMod * 0.18;
+    // The defending side's pressing / tackling / marking are already
+    // baked into its midfield band rating (ZoneStrength.bandRatings), so
+    // the turnover chance reads straight off that band.
+    const turnoverChance = (defZones.midfield / 100) * 0.18;
 
     if (Math.random() < turnoverChance) {
       // Sometimes a defensive header wins the duel instead of a tackle
@@ -17651,65 +26788,28 @@ class FootballSimulator {
     }
 
     // (Random throw-in and goal-kick interjections used to fire
-    // here at 6% / 10%. They were the main "out of nowhere"
-    // events the user noticed. Throw-ins + goal kicks now
-    // emerge naturally as outcomes of failed passes (see
-    // passEvent), and goal kicks also follow restart(opp) after
-    // a missed shot / save / blocked attempt in the danger
-    // phase. The time-wasting tactic still gets honoured: a
-    // leading team with timeWasting=often is more likely to
-    // slow play with a slight extra pass-failure tilt below.)
-    const isLeading =
-      team === "player"
-        ? this.playerScore > this.cpuScore
-        : this.cpuScore > this.playerScore;
-    if (
-      team === "player" &&
-      isLeading &&
-      this.tactics.timeWasting === "often"
-    ) {
-      // Tiny chance the buildup is interrupted by a deliberate
-      // ball-out-of-play moment for a throw-in. Cosmetic only
-      // — still hands the ball to the throwing team.
-      if (Math.random() < 0.04) {
-        this.throwInEvent(team);
-        return;
-      }
-    }
+    // here at 6% / 10%. Throw-ins + goal kicks now emerge naturally
+    // as outcomes of failed passes (see passEvent), and goal kicks
+    // also follow restart(opp) after a missed shot / save / blocked
+    // attempt in the danger phase.)
 
-    // How many buildup passes before pushing forward.
+    // How many buildup passes before pushing forward. Two-sided — the
+    // attacking team's own tactics drive this, CPU or player alike.
     //   Base    — team passing style (short / mixed / direct).
     //   Mentality — defensive sides recycle longer, attacking
-    //               sides push earlier.
+    //               sides push earlier (per-player-blended).
     //   Counter — break fast → one fewer touch.
-    //   Forward with holdUpBall: yes → patient link-play (+1).
     //   2+ eager playmakers (throughBalls: often) → quick
     //   release (−1). Floor at 1, cap at 5 so the chain never
     //   degenerates into 0-pass or endless-touch buildups.
     const teamObjBO = team === "player" ? this.playerTeam : this.cpuTeam;
     const buildBase =
-      team === "player"
-        ? { short: 3, mixed: 2, direct: 1 }[this.tactics.passing] || 2
-        : 2;
-    const buildMent =
-      team === "player"
-        ? {
-            "ultra-def": 1,
-            defensive: 1,
-            normal: 0,
-            attacking: -1,
-            "gung-ho": -1,
-          }[this.tactics.mentality] || 0
-        : 0;
+      { short: 3, mixed: 2, direct: 1, long: 1 }[
+        this._squadInstr(team, "passing")
+      ] || 2;
+    const buildMent = Math.round(-this._effTeamMentality(team) * 0.6);
     const buildCntr =
-      team === "player" && this.tactics.counterAttack === "yes" ? -1 : 0;
-    const buildHold = teamObjBO?.onField?.some(
-      (p) =>
-        ["ST", "CF", "CAM"].includes(p.position) &&
-        p.instructions?.holdUpBall === "yes",
-    )
-      ? 1
-      : 0;
+      this._teamTactics(team).counterAttack === "yes" ? -1 : 0;
     const eagerCount =
       teamObjBO?.onField?.filter(
         (p) =>
@@ -17719,7 +26819,7 @@ class FootballSimulator {
     const buildRel = eagerCount >= 2 ? -1 : 0;
     const maxBuildup = Math.max(
       1,
-      Math.min(5, buildBase + buildMent + buildCntr + buildHold + buildRel),
+      Math.min(5, buildBase + buildMent + buildCntr + buildRel),
     );
 
     if (this._phaseTicks >= maxBuildup) {
@@ -17766,24 +26866,27 @@ class FootballSimulator {
       defTeamObj,
       opp === "player" ? this.playerFormation : this.cpuFormation,
     );
-    const pressMod =
-      opp === "player"
-        ? { always: 1.3, standard: 1.0, "stand-off": 0.65, "own-half": 0.8 }[
-            this.tactics.closingDown
-          ] || 1.0
-        : 1.0;
-    const interceptionChance = (defZones.defense / 100) * pressMod * 0.2;
+    // The defending side's pressing / tackling intensity is already baked
+    // into its defence band rating (ZoneStrength.bandRatings), so the
+    // interception chance reads straight off that band.
+    const interceptionChance = (defZones.defense / 100) * 0.2;
 
     const r = Math.random();
 
     if (r < interceptionChance) {
-      if (r < interceptionChance * 0.4) {
+      // Offside trap: a defending team with the trap ON catches far more
+      // attackers offside; with it OFF, an offside flag is rare and the
+      // ball is more often simply tackled away.
+      const trapOn = this._teamTactics(opp).offsideTrap === "yes";
+      const offShare = trapOn ? 0.5 : 0.12;
+      const tackleShare = trapOn ? 0.4 : 0.6;
+      if (r < interceptionChance * offShare) {
         // Defense sprung the offside trap
         this.offsideTrapEvent(opp);
         this._attackTeam = opp;
         this._attackPhase = "buildup";
         this._phaseTicks = 0;
-      } else if (r < interceptionChance * 0.75) {
+      } else if (r < interceptionChance * (offShare + tackleShare)) {
         // Defense wins ball cleanly in the final third
         this.tackleEvent(opp);
         this._attackTeam = opp;
@@ -17811,7 +26914,17 @@ class FootballSimulator {
           ["CM", "CAM", "CDM", "LM", "RM"].includes(p.position) &&
           p.instructions?.longShots === "often",
       ).length || 0;
-    const lsProb = Math.min(0.25, 0.06 + oftenShooters * 0.045);
+    // Creative-freedom players back themselves to try one from distance.
+    const lsCreative =
+      teamObjLS?.onField?.filter(
+        (p) =>
+          ["CM", "CAM", "LM", "RM"].includes(p.position) &&
+          p.instructions?.creativeFreedom === "high",
+      ).length || 0;
+    const lsProb = Math.min(
+      0.28,
+      0.06 + oftenShooters * 0.045 + lsCreative * 0.02,
+    );
     if (Math.random() < lsProb) {
       this.longShotEvent(team);
       this._attackPhase = null;
@@ -17839,22 +26952,22 @@ class FootballSimulator {
           ["LW", "RW", "CAM", "ST", "CF", "LM", "RM"].includes(p.position) &&
           p.instructions?.runWithBall === "often",
       ).length || 0;
+    // Creative-freedom attackers take their man on more often.
+    const cfRunners =
+      teamObjDB?.onField?.filter(
+        (p) =>
+          ["LW", "RW", "CAM", "ST", "CF", "LM", "RM"].includes(p.position) &&
+          p.instructions?.creativeFreedom === "high",
+      ).length || 0;
+    // Two-sided — the attacking team's own passing / mentality / counter
+    // tactics drive the carry, CPU or player alike.
     const passingDrib =
-      team === "player"
-        ? { direct: 0.05, mixed: 0, short: -0.03 }[this.tactics.passing] || 0
-        : 0;
-    const mentalityDrib =
-      team === "player"
-        ? {
-            "gung-ho": 0.05,
-            attacking: 0.03,
-            normal: 0,
-            defensive: -0.02,
-            "ultra-def": -0.04,
-          }[this.tactics.mentality] || 0
-        : 0;
+      { direct: 0.05, long: 0.04, mixed: 0, short: -0.03 }[
+        this._squadInstr(team, "passing")
+      ] || 0;
+    const mentalityDrib = this._effTeamMentality(team) * 0.025;
     const counterDrib =
-      team === "player" && this.tactics.counterAttack === "yes" ? 0.04 : 0;
+      this._teamTactics(team).counterAttack === "yes" ? 0.04 : 0;
     const chainBonus =
       this._dribbleStreak > 0 && this._dribbleStreak < 2 ? 0.12 : 0;
     const dribProb = Math.max(
@@ -17863,6 +26976,7 @@ class FootballSimulator {
         0.4,
         0.08 +
           oftenRunners * 0.025 +
+          cfRunners * 0.012 +
           passingDrib +
           mentalityDrib +
           counterDrib +
@@ -17890,38 +27004,21 @@ class FootballSimulator {
     // carrier to drive at the defence before passing. Fires the
     // dedicated `carry` MatchFlow animation so the ball visibly
     // travels with the player. Stays in progression.
-    if (Math.random() < 0.20) {
+    if (Math.random() < 0.2) {
       this.carryEvent(team);
       return;
     }
 
-    // How long to build in the final third before forcing a shot.
-    // Same tactic / instruction levers as buildup, plus the
-    // CM 01/02 hold-up-ball signal that's been there from day 1.
-    const menMod =
-      team === "player"
-        ? ({
-            "gung-ho": 0,
-            attacking: 0,
-            normal: 1,
-            defensive: 2,
-            "ultra-def": 2,
-          }[this.tactics.mentality] ?? 1)
-        : 1;
+    // How long to build in the final third before forcing a shot. Same
+    // tactic / instruction levers as buildup — two-sided.
+    const menMod = Math.round(1 - this._effTeamMentality(team) * 0.6);
     const pasMod =
-      team === "player"
-        ? ({ direct: 0, mixed: 0, short: 1 }[this.tactics.passing] ?? 0)
-        : 0;
+      { direct: 0, long: -1, mixed: 0, short: 1 }[
+        this._squadInstr(team, "passing")
+      ] ?? 0;
     const counterMod =
-      team === "player" && this.tactics.counterAttack === "yes" ? -1 : 0;
+      this._teamTactics(team).counterAttack === "yes" ? -1 : 0;
     const teamObjForHold = team === "player" ? this.playerTeam : this.cpuTeam;
-    const holdMod = teamObjForHold?.onField?.some(
-      (p) =>
-        ["ST", "CF", "CAM"].includes(p.position) &&
-        p.instructions?.holdUpBall === "yes",
-    )
-      ? 1
-      : 0;
     const progEagerCount =
       teamObjForHold?.onField?.filter(
         (p) =>
@@ -17931,7 +27028,7 @@ class FootballSimulator {
     const releaseMod = progEagerCount >= 2 ? -1 : 0;
     const maxProg = Math.max(
       0,
-      Math.min(4, menMod + pasMod + holdMod + counterMod + releaseMod),
+      Math.min(4, menMod + pasMod + counterMod + releaseMod),
     );
 
     if (this._phaseTicks > maxProg) {
@@ -17959,9 +27056,20 @@ class FootballSimulator {
       // Final ball: header/through-ball always commits to danger;
       // a plain pass can be intercepted, which hands the ball over.
       let ok = true;
+      const defTrap = this._teamTactics(opp).offsideTrap === "yes";
       if (Math.random() < crossProb) this.headerEvent(team, true);
-      else if (Math.random() < tbProb) this.throughBallEvent(team);
-      else ok = this.passEvent(team);
+      else if (Math.random() < tbProb) {
+        // A high defensive line is vulnerable to the ball in behind:
+        // a through-ball that beats the trap releases a runner clean.
+        if (defTrap && Math.random() < 0.4) {
+          this.oneOnOneEvent(team);
+          this._attackPhase = null;
+          this._attackTeam = null;
+          this._phaseTicks = 0;
+          return;
+        }
+        this.throughBallEvent(team);
+      } else ok = this.passEvent(team);
       if (!ok) {
         this._attackTeam = opp;
         this._attackPhase = "buildup";
@@ -18008,34 +27116,19 @@ class FootballSimulator {
     const atkZone = team === "player" ? pZones.attack : cZones.attack;
     const defZone = team === "player" ? cZones.defense : pZones.defense;
 
-    const atkMult =
-      team === "player"
-        ? {
-            "ultra-def": 0.78,
-            defensive: 0.9,
-            normal: 1.0,
-            attacking: 1.12,
-            "gung-ho": 1.28,
-          }[this.tactics.mentality] || 1.0
-        : 1.0;
-    const defMult =
-      team === "player"
-        ? 1.0
-        : {
-            "ultra-def": 1.28,
-            defensive: 1.12,
-            normal: 1.0,
-            attacking: 0.9,
-            "gung-ho": 0.78,
-          }[this.tactics.mentality] || 1.0;
+    // The attacking side's mentality / men-behind-ball and the defending
+    // side's mentality / men-behind-ball are already baked into the
+    // attack & defence band ratings (ZoneStrength.bandRatings), so atkZone
+    // and defZone carry them. Passing directness stays a phase modifier —
+    // it shapes the final ball, not raw zone strength.
     const passMult =
-      team === "player"
-        ? { direct: 1.1, mixed: 1.0, short: 0.92 }[this.tactics.passing] || 1.0
-        : 1.0;
+      { direct: 1.1, long: 1.05, mixed: 1.0, short: 0.92 }[
+        this._squadInstr(team, "passing")
+      ] || 1.0;
 
     const moMod = (this.momentum - 50) * (team === "player" ? 0.2 : -0.2);
-    const effAtk = atkZone * atkMult * passMult + moMod;
-    const effDef = defZone * defMult;
+    const effAtk = atkZone * passMult + moMod;
+    const effDef = defZone;
     const attackScore = effAtk / (effAtk + effDef + 0.01);
 
     const r2 = Math.random();
@@ -18089,65 +27182,32 @@ class FootballSimulator {
       return;
     } // defender's restart
 
-    // A "save" branch is still a shot — increment BOTH shots and
-    // shotsOnTarget. Inlined helper keeps the branch tables compact.
-    const countSave = () => {
-      if (team === "player") {
-        this.stats.playerShots++;
-        this.stats.playerShotsOnTarget++;
-      } else {
-        this.stats.cpuShots++;
-        this.stats.cpuShotsOnTarget++;
-      }
-    };
+    // Shot outcomes (goal / saved / parried / blocked / wide / over)
+    // all resolve inside shotEvent — attribute-driven trajectory +
+    // GK + blocker rolls, not a pre-rolled category. Probabilities
+    // here only weight the EVENT type (shot vs chance vs corner vs
+    // tackle), not the per-shot outcome.
     if (attackScore > 0.62) {
-      if (r2 < 0.28)
-        this.goalEvent(team); // → kickoff
-      else if (r2 < 0.55)
-        this.chanceEvent(team); // → ambiguous (midfield battle)
-      else if (r2 < 0.68) {
-        this.missedChanceEvent(team);
-        restart(opp);
-      } // defender's goal kick
-      else if (r2 < 0.78) {
-        if (!this.barEvent(team)) restart(opp);
-      } // rebound — winner from loose-ball race, else opp clears
-      else if (r2 < 0.86) {
+      if (r2 < 0.65) this.shotEvent(team);
+      else if (r2 < 0.92) this.chanceEvent(team);
+      else {
         this.cornerEvent(team);
         restart(team);
-      } // attacker retains via corner
-      else {
-        countSave();
-        if (!this.saveEvent()) restart(opp);
       }
     } else if (attackScore > 0.48) {
-      if (r2 < 0.12) this.goalEvent(team);
-      else if (r2 < 0.32) this.chanceEvent(team);
-      else if (r2 < 0.5) {
-        this.missedChanceEvent(team);
-        restart(opp);
-      } else if (r2 < 0.64) {
-        countSave();
-        if (!this.saveEvent()) restart(opp);
-      } else if (r2 < 0.76) {
-        if (!this.barEvent(team)) restart(opp);
-      } else if (r2 < 0.88) {
+      if (r2 < 0.56) this.shotEvent(team);
+      else if (r2 < 0.76) this.chanceEvent(team);
+      else if (r2 < 0.88) {
         this.cornerEvent(team);
         restart(team);
       } else {
         this.tackleEvent(opp);
         restart(opp);
-      } // defender wins the ball
+      }
     } else {
-      if (r2 < 0.05) this.goalEvent(team);
-      else if (r2 < 0.16) this.chanceEvent(team);
-      else if (r2 < 0.38) {
-        countSave();
-        if (!this.saveEvent()) restart(opp);
-      } else if (r2 < 0.58) {
-        this.missedChanceEvent(team);
-        restart(opp);
-      } else if (r2 < 0.72) {
+      if (r2 < 0.47) this.shotEvent(team);
+      else if (r2 < 0.58) this.chanceEvent(team);
+      else if (r2 < 0.72) {
         this.cornerEvent(team);
         restart(team);
       } else {
@@ -18155,6 +27215,121 @@ class FootballSimulator {
         restart(opp);
       }
     }
+  }
+
+  // ─── Shot pipeline ─────────────────────────────────────────────
+  // Authoritative entry point for a shot at goal. Computes
+  // trajectory + accuracy from shooter attributes, identifies
+  // potential blockers via line projection (same geometry as the
+  // carrier-pursuit module), rolls a GK save against the resolved
+  // shot end-point, then dispatches the resolved outcome to the
+  // visual + stats layers.
+  //
+  // Outcomes:
+  //   'goal'     — into the net
+  //   'saved'    — GK catches cleanly
+  //   'parried'  — GK deflects; loose-ball race fires
+  //   'blocked'  — defender intercepts the line; loose-ball race
+  //   'wide'    — pulls outside the post
+  //   'over'    — sails over the bar
+  //
+  // Returns the outcome string (so callers can react if needed).
+  // Shot entry point. V5 Live: delegate to walker's full pipeline
+  // (decisions, visual, stats, outcome routing). V4 NonLive: fall
+  // back to the minimal stats-only path below — no visuals, no
+  // walker state, no parry destination math. Two engines, two
+  // paths, intentionally separate.
+  async shotEvent(team, opts = {}) {
+    if (this.walker) return this.walker._shotPipeline(team, opts);
+    return this._shotEventV4(team, opts);
+  }
+
+  // Minimal V4 NonLive shot resolver. Picks a shooter, rolls one
+  // attribute-weighted outcome, updates stats + commentary, returns
+  // the outcome string. No matchFlow access, no walker state, no
+  // parry destination — V4 NonLive sweeps just need stat-shaped
+  // results, not pitch geometry.
+  _shotEventV4(team, opts = {}) {
+    const teamObj = team === "player" ? this.playerTeam : this.cpuTeam;
+    const defTeamObj = team === "player" ? this.cpuTeam : this.playerTeam;
+    if (!teamObj?.onField?.length) return null;
+
+    let shooter = opts.shooter;
+    if (!shooter) {
+      const pool = teamObj.onField.filter(p =>
+        ["ST","CF","CAM","LW","RW","LM","RM"].includes(p.position));
+      const candidates = pool.length ? pool
+        : teamObj.onField.filter(p => p.position !== "GK");
+      shooter = candidates.slice()
+        .sort((a, b) => (b.finishing || 60) - (a.finishing || 60))[0];
+    }
+    if (!shooter) return null;
+
+    if (team === "player") this.stats.playerShots++;
+    else this.stats.cpuShots++;
+    this._addStat(shooter, "shots");
+
+    // Outcome roll. Finishing + composure vs GK reflexes + handling.
+    const gk = defTeamObj.onField.find(p => p.position === "GK");
+    const finishing = this._effectiveAttr(shooter, "finishing", 60);
+    const composure = this._effectiveAttr(shooter, "composure", 60);
+    const gkRating = gk
+      ? ((gk.reflexes || 70) * 0.4 + (gk.handling || 70) * 0.3 + (gk.positioning || 70) * 0.3)
+      : 50;
+    const attackPower = (finishing + composure) / 2;
+
+    // On-target probability ~0.55 baseline, modulated by accuracy.
+    const onTargetProb = Math.max(0.35, Math.min(0.78, 0.45 + (attackPower - 60) / 200));
+    const r1 = Math.random();
+    let outcome;
+    if (r1 > onTargetProb) {
+      outcome = r1 > onTargetProb + (1 - onTargetProb) * 0.6 ? "over" : "wide";
+    } else {
+      const saveProb = Math.max(0.18, Math.min(0.85, gkRating / 100 * 0.95));
+      const r2 = Math.random();
+      if (r2 < saveProb) {
+        outcome = r2 < saveProb * 0.65 ? "saved" : "parried";
+        if (gk) this._addStat(gk, "saves");
+      } else {
+        outcome = "goal";
+      }
+    }
+
+    if (outcome === "goal" || outcome === "saved" || outcome === "parried") {
+      if (team === "player") this.stats.playerShotsOnTarget++;
+      else this.stats.cpuShotsOnTarget++;
+      this._addStat(shooter, "shotsOnTarget");
+    }
+
+    const minute = this.rules.getMatchMinute(this.timeRemaining);
+    const shooterName = `<b class="ev-name">${shooter.name}</b>`;
+    const gkName = gk ? `<b class="ev-name">${gk.name}</b>` : "The keeper";
+    if (outcome === "goal") {
+      if (team === "player") {
+        this.playerScore++;
+        this.momentum = Math.min(100, this.momentum + 16);
+      } else {
+        this.cpuScore++;
+        this.momentum = Math.max(0, this.momentum - 16);
+      }
+      this.goals.push({ team, scorer: shooter.name, assister: null,
+        time: `${minute}'`, kind: "shot" });
+      this._addStat(shooter, "goalsScored");
+      if (typeof shooter.goals === "number") shooter.goals++;
+      this.addEvent(`⚽ GOAL (${minute}')! ${shooterName} scores!`, "goal", team);
+    } else if (outcome === "saved") {
+      this.addEvent(`🧤 SAVED — ${gkName} denies ${shooterName}!`,
+        "save", team === "player" ? "cpu" : "player");
+    } else if (outcome === "parried") {
+      this.addEvent(`↩️ ${gkName} parries ${shooterName}'s shot.`,
+        "save", team === "player" ? "cpu" : "player");
+    } else if (outcome === "wide") {
+      this.addEvent(`❌ ${shooterName} drags it wide.`, "chance", team);
+    } else if (outcome === "over") {
+      this.addEvent(`💨 ${shooterName} blazes over.`, "chance", team);
+    }
+
+    return outcome;
   }
 
   goalEvent(team) {
@@ -18367,8 +27542,9 @@ class FootballSimulator {
 
     if (Math.random() > adjustedSuccess) {
       const minute = this.rules.getMatchMinute(this.timeRemaining);
-      // player tackling style sets foul rate; CPU always uses base 40%
-      const effectiveFoulRate = team === "player" ? foulRate : 0.4;
+      // Tackling style sets the foul rate for BOTH sides — _playerTactic
+      // already resolves the defender's own (player or CPU) setting.
+      const effectiveFoulRate = foulRate;
       if (Math.random() < effectiveFoulRate) {
         this.audio?.foul();
         this._addStat(defender, "fouls");
@@ -18396,18 +27572,26 @@ class FootballSimulator {
         const band = this._attackBand;
         const foulX = (() => {
           if (attTeam === "player") {
-            if (band <= 1) return 12 + Math.random() * 20;   // own third
-            if (band === 2) return 38 + Math.random() * 24;  // midfield
-            return 68 + Math.random() * 20;                  // attacking
+            if (band <= 1) return 12 + Math.random() * 20; // own third
+            if (band === 2) return 38 + Math.random() * 24; // midfield
+            return 68 + Math.random() * 20; // attacking
           }
-          if (band >= 3) return 68 + Math.random() * 20;     // cpu own
+          if (band >= 3) return 68 + Math.random() * 20; // cpu own
           if (band === 2) return 38 + Math.random() * 24;
           return 12 + Math.random() * 20;
         })();
         const foulY = 25 + Math.random() * 50;
         this.freeKickEvent(attTeam, foulX, foulY);
 
-        if (Math.random() < 0.2) this.cardEvent(team, defender); // card the actual fouler
+        // Card risk scales with tackling intensity — hard tackling draws
+        // a lot more bookings (CM 01/02's classic risk/reward).
+        const cardChance =
+          tacklingStyle === "hard"
+            ? 0.34
+            : tacklingStyle === "easy"
+              ? 0.08
+              : 0.18;
+        if (Math.random() < cardChance) this.cardEvent(team, defender); // card the actual fouler
       } else {
         this.addEvent(
           `🛡️ <b class="ev-name">${defender.name}</b> misses the tackle!`,
@@ -18440,16 +27624,6 @@ class FootballSimulator {
     }
     this._emitMatchEvent("tackle", { team });
 
-    // Carrier-pursuit on the new ball-winner — same pipeline as
-    // pass reception. May immediately turn the recovery into an
-    // interception by an opposing presser (which then flips
-    // possession again).
-    const defIdx = teamObj.onField.findIndex((p) => p.id === defender.id);
-    if (defIdx >= 0) {
-      const defSlotId = team === "player" ? defIdx : 100 + defIdx;
-      this._onBallReceived(defSlotId);
-    }
-
     // Tackle costs condition (determination softens it). Drains the
     // rolling `condition` field — the static `stamina` rating stays.
     const detMod = (defender.determination || 70) / 100;
@@ -18464,7 +27638,15 @@ class FootballSimulator {
     const teamObj = team === "player" ? this.playerTeam : this.cpuTeam;
     // Pass animation (~700 ms base) + supporting runs need room.
     this._nextTickDelay = 350;
-    const passer = teamObj.getRandomPlayer(true);
+    let passer = teamObj.getRandomPlayer(true);
+    // CM 01/02 Team Instructions: the designated Playmaker sees more of
+    // the ball — the team looks to route play through him.
+    if (team === "player" && this.tactics?.playmaker != null) {
+      const pm = teamObj.onField.find(
+        (p) => p && p.id === this.tactics.playmaker,
+      );
+      if (pm && pm !== passer && Math.random() < 0.4) passer = pm;
+    }
     // Receiver must be a different teammate. Two independent
     // random picks used to produce the same player ~1-in-10
     // times, leading to "X passes to X" in the commentary.
@@ -18484,15 +27666,29 @@ class FootballSimulator {
     const conditionFactor = (passer.condition ?? 100) / 100;
     let passAccuracy = passSkill * (conditionFactor * 0.3 + 0.7);
 
-    // Passing style — passer's individual setting overrides team via _playerTactic.
-    // short = safer; direct = riskier but enables through-balls.
-    const passerStyle =
-      team === "player"
-        ? this._playerTactic(passer, "passing") || "mixed"
-        : "mixed";
+    // Passing style — passer's individual setting overrides team via
+    // _playerTactic, which resolves to the passer's own side (player or CPU).
+    // short = safer; direct/long = riskier but more incisive / direct.
+    const passerStyle = this._playerTactic(passer, "passing") || "mixed";
     if (passerStyle === "short")
       passAccuracy = Math.min(0.96, passAccuracy * 1.06);
     if (passerStyle === "direct") passAccuracy *= 0.92;
+    if (passerStyle === "long") passAccuracy *= 0.84;
+    // Creative freedom — high-licence passers attempt the riskier ball;
+    // low-licence players keep it simple and safe.
+    const passerCF = passer.instructions?.creativeFreedom;
+    if (passerCF === "high") passAccuracy *= 0.97;
+    else if (passerCF === "low")
+      passAccuracy = Math.min(0.96, passAccuracy * 1.03);
+    // The designated Playmaker is the team's distributor — sharper, more
+    // incisive delivery when he's the one on the ball.
+    if (
+      team === "player" &&
+      this.tactics?.playmaker != null &&
+      passer.id === this.tactics.playmaker
+    ) {
+      passAccuracy = Math.min(0.97, passAccuracy * 1.05);
+    }
 
     if (Math.random() > Math.min(0.96, passAccuracy)) {
       // Count the attempt even though it failed — pass-completion %
@@ -18512,7 +27708,9 @@ class FootballSimulator {
       // on the ball, more likely to fly out).
       const oppTeam = team === "player" ? "cpu" : "player";
       let outcomeRoll = Math.random();
-      if (passerStyle === "direct") outcomeRoll *= 0.85; // skew toward dead ball
+      // Direct / long passes skew toward dead-ball outcomes.
+      if (passerStyle === "direct") outcomeRoll *= 0.85;
+      else if (passerStyle === "long") outcomeRoll *= 0.7;
       const isThrowIn = outcomeRoll >= 0.65 && outcomeRoll < 0.9;
       const isGoalKick = outcomeRoll >= 0.9;
 
@@ -18534,9 +27732,11 @@ class FootballSimulator {
         // In-play interception — credit a defender on the
         // opposing team. Prefers CDM/CB/CM (good readers).
         const lostDesc =
-          passerStyle === "direct"
-            ? `⚪ <b class="ev-name">${passer.name}</b>'s direct pass is intercepted!`
-            : `⚪ <b class="ev-name">${passer.name}</b> gives the ball away!`;
+          passerStyle === "long"
+            ? `⚪ <b class="ev-name">${passer.name}</b>'s long ball is cut out!`
+            : passerStyle === "direct"
+              ? `⚪ <b class="ev-name">${passer.name}</b>'s direct pass is intercepted!`
+              : `⚪ <b class="ev-name">${passer.name}</b> gives the ball away!`;
         this.addEvent(lostDesc, "pass", team);
         const opp =
           (team === "player" ? this.cpuTeam : this.playerTeam)?.onField || [];
@@ -18558,12 +27758,17 @@ class FootballSimulator {
     const baseId = team === "player" ? 0 : 100;
     const recvPitchId = baseId + receiverId;
 
-    // Offside check: forward pass to an attacker who is beyond the last defender.
-    // Only fires 25% of the time — reflects that linesmen don't catch everything.
+    // Offside check: forward pass to an attacker who is beyond the last
+    // defender. The defending side's Offside Trap tactic decides how
+    // alert the back line is — trap ON catches far more, trap OFF lets
+    // most go (linesmen don't catch everything either way).
     const isAttacker = ["ST", "CF", "LW", "RW", "CAM"].includes(
       receiver.position,
     );
-    if (isAttacker && this.matchFlow && Math.random() < 0.25) {
+    const defSideOff = team === "player" ? "cpu" : "player";
+    const offCatchProb =
+      this._teamTactics(defSideOff).offsideTrap === "yes" ? 0.42 : 0.14;
+    if (isAttacker && this.matchFlow && Math.random() < offCatchProb) {
       if (this.matchFlow.checkPassOffside(team, recvPitchId)) {
         const minute = this.rules.getMatchMinute(this.timeRemaining);
         this.addEvent(
@@ -18585,7 +27790,9 @@ class FootballSimulator {
     // Describe pass quality — passerStyle already resolved with per-player override
     const vision = passer.vision || 60;
     const styleLabel =
-      passerStyle === "direct"
+      passerStyle === "long"
+        ? "long ball"
+        : passerStyle === "direct"
         ? "direct ball"
         : passerStyle === "short"
           ? "short pass"
@@ -18636,16 +27843,13 @@ class FootballSimulator {
       });
     }
     this.updatePossession();
-    // Carrier-pursuit pre-roll on the receiver — may turn this into
-    // an immediate interception. No-op in NonLive.
-    this._onBallReceived(recvSlotId);
     return true; // pass completed — caller can continue the attack
   }
 
   saveEvent() {
-    // Save animation (ball → GK → catch/parry + support runs ≈ 1.5 s).
+    // Save animation (shooter wind-up → ball flies → GK catches/parries
+    // + support runs ≈ 1.5 s). Saving team is the one being attacked.
     this._nextTickDelay = 900;
-    // Saving team is the one being attacked
     const team =
       this.momentum > 55
         ? "cpu"
@@ -18655,7 +27859,44 @@ class FootballSimulator {
             ? "player"
             : "cpu";
     const teamObj = team === "player" ? this.playerTeam : this.cpuTeam;
+    const attTeamObj = team === "player" ? this.cpuTeam : this.playerTeam;
     const keeper = teamObj.onField.find((p) => p.position === "GK");
+
+    // Pick a plausible shooter on the attacking team — prefer a
+    // forward (ST/CF/CAM/LW/RW) closest to the defending team's
+    // goal, so the ball animates from someone in shooting range.
+    // Falls back to a random outfielder if positions are unavailable.
+    let shooterId = null;
+    let shotX, shotY;
+    if (this.matchFlow && attTeamObj) {
+      const goalX = team === "player" ? 0 : 100; // saving team's own goal
+      const forwards = (attTeamObj.onField || []).filter((p) =>
+        ["ST", "CF", "CAM", "LW", "RW"].includes(p.position),
+      );
+      const pool = forwards.length
+        ? forwards
+        : (attTeamObj.onField || []).filter((p) => p.position !== "GK");
+      const baseId = team === "player" ? 100 : 0; // attacker slot offset
+      let best = null,
+        bestD = Infinity;
+      for (const p of pool) {
+        const idx = attTeamObj.onField.findIndex((q) => q.id === p.id);
+        if (idx < 0) continue;
+        const slot = baseId + idx;
+        const v = this.matchFlow._vis?.(slot);
+        if (!v) continue;
+        const d = Math.abs(goalX - v.pitchX);
+        if (d < bestD) {
+          bestD = d;
+          best = { slot, x: v.pitchX, y: v.pitchY };
+        }
+      }
+      if (best) {
+        shooterId = best.slot;
+        shotX = best.x;
+        shotY = best.y;
+      }
+    }
 
     this.audio?.save();
     if (keeper) {
@@ -18678,21 +27919,23 @@ class FootballSimulator {
     } else {
       this.addEvent(`🧤 Great save!`, "save", team);
     }
-    this._emitMatchEvent("save", { team });
+    this._emitMatchEvent("save", {
+      team,
+      shooter: shooterId,
+      x: shotX,
+      y: shotY,
+    });
 
-    // Parry sub-roll — 35% of saves spill into the box, the rest
-    // are clean catches. On a parry, race for the loose ball.
-    // Returns the winning side if claimed, null otherwise.
+    // V4-only handler. V5 walker resolves saves/parries inside
+    // _shotPipeline. Parry sub-roll just emits commentary — no
+    // race needed in NonLive sweeps.
     if (Math.random() < 0.35) {
-      const ballX = team === "player" ? 90 : 10;
-      const ballY = 50 + (Math.random() - 0.5) * 14;
       this.addEvent(
         `↩️ <b class="ev-name">${keeper?.name || "The keeper"}</b> parries — loose in the box!`,
         "save",
         team,
         "low",
       );
-      return this._onBallLoose(ballX, ballY);
     }
     return null;
   }
@@ -18808,15 +28051,11 @@ class FootballSimulator {
       kind: isPost ? "post" : "bar",
       postSide,
     });
-
-    // Woodwork hits ALWAYS produce a loose ball — race to the
-    // rebound. Returns the winning side if a winner was claimed,
-    // null otherwise (caller falls back to a deterministic clearance).
-    const ballX = team === "player" ? 98 : 2;
-    const ballY = postSide === "top" ? 46
-                : postSide === "bottom" ? 54
-                : 50;
-    return this._onBallLoose(ballX, ballY);
+    // V4-only handler. V5 walker doesn't reach this — woodwork
+    // outcomes are resolved inside _shotPipeline. V4 NonLive
+    // doesn't race the rebound; caller falls back to a
+    // deterministic clearance.
+    return null;
   }
 
   cornerEvent(team) {
@@ -18826,7 +28065,17 @@ class FootballSimulator {
     const corners = teamObj.onField
       .slice()
       .sort((a, b) => (b.crossing || 50) - (a.crossing || 50));
-    const player = corners[0] || teamObj.getRandomPlayer(true);
+    let player = corners[0] || teamObj.getRandomPlayer(true);
+    // CM 01/02 Team Instructions: a designated corner taker for the
+    // left / right side overrides the best-crosser default.
+    if (team === "player") {
+      const side = Math.random() < 0.5 ? "L" : "R";
+      const id = this.tactics?.["cornerTaker" + side];
+      if (id != null) {
+        const designated = teamObj.onField.find((p) => p && p.id === id);
+        if (designated) player = designated;
+      }
+    }
     this._addStat(player, "cornersTaken");
     this._addStat(player, "crosses");
     if (team === "player") this.stats.playerCorners++;
@@ -18850,7 +28099,7 @@ class FootballSimulator {
     // `this.tactics`; cpu side mirrors them unless cpuTactics is set
     // (NonLive harness wires its own).
     const defTactics =
-      team === "player" ? (this.cpuTactics || this.tactics) : this.tactics;
+      team === "player" ? this.cpuTactics || this.tactics : this.tactics;
     const defenderCounterAttack = defTactics?.counterAttack === "yes";
     this._emitMatchEvent("corner", {
       team,
@@ -18890,8 +28139,7 @@ class FootballSimulator {
       team === "player" ? this.cpuFormation : this.playerFormation;
     const directFms = ["442", "451", "532", "541"];
     const isAttackingThird =
-      (team === "player" && throwX > 67) ||
-      (team === "cpu" && throwX < 33);
+      (team === "player" && throwX > 67) || (team === "cpu" && throwX < 33);
     const isLongThrow =
       directFms.includes(attackerFormation) && isAttackingThird;
 
@@ -18902,13 +28150,7 @@ class FootballSimulator {
     // For attacking-third throws on direct formations (4-4-2 /
     // 4-5-1 / 5-3-2 / 5-4-1), prefer a long-throw specialist —
     // the highest `crossing + strength` player within range.
-    const player = this._pickThrower(
-      teamObj,
-      team,
-      throwX,
-      sideY,
-      isLongThrow,
-    );
+    const player = this._pickThrower(teamObj, team, throwX, sideY, isLongThrow);
     if (!player) return;
 
     this.addEvent(
@@ -18991,7 +28233,8 @@ class FootballSimulator {
         .slice()
         .sort(
           (a, b) =>
-            (b.crossing || 0) + (b.strength || 0) -
+            (b.crossing || 0) +
+            (b.strength || 0) -
             ((a.crossing || 0) + (a.strength || 0)),
         )[0];
       if (specialist) return specialist;
@@ -19014,8 +28257,7 @@ class FootballSimulator {
     const leftRoles = ["LB", "LWB", "LM", "LW"];
     const rightRoles = ["RB", "RWB", "RM", "RW"];
     const wantLeft =
-      (team === "player" && sideY < 50) ||
-      (team === "cpu" && sideY > 50);
+      (team === "player" && sideY < 50) || (team === "cpu" && sideY > 50);
     const wantRoles = wantLeft ? leftRoles : rightRoles;
     const wideMatch = candidates.find((p) => wantRoles.includes(p.position));
     if (wideMatch) return wideMatch;
@@ -19272,25 +28514,37 @@ class FootballSimulator {
     }
 
     // Respect the user's auto-sub policy for the player team. When
-    // 'off', a stretcher-worthy injury still gets the description
-    // but the player keeps playing (the manager will sub them
-    // manually if they want to).
+    // auto-sub is 'off', the engine won't make the substitution itself —
+    // but a stretcher-worthy injury means the player can't continue, so
+    // we pause the match and open the Management Panel for the manager
+    // to bring on a replacement.
     const playerAutoSubOff =
       team === "player" && (this.tactics?.autoSubs?.onInjury || "on") === "off";
     if (playerAutoSubOff) {
-      // Persistent injury still flagged — they shouldn't be in
-      // the next match either way — but stay on the pitch now.
       injuredPlayer.injury = {
         daysRemaining: roll.days,
         startDate: today,
         description: roll.name,
         severity: roll.kind,
       };
-      this.addEvent(
-        `⚠️ <b class="ev-name">${injuredPlayer.name}</b> (${roll.name}) plays on — auto-sub disabled.`,
-        "injury",
-        team,
-      );
+      this._refreshFormationView();
+      const canSub = teamObj.bench.length > 0 && this.rules.canSubstitute(team);
+      if (canSub) {
+        this.addEvent(
+          `🚑 <b class="ev-name">${injuredPlayer.name}</b> (${roll.name}) is down injured (${minute}') and can't continue — make a substitution!`,
+          "injury",
+          team,
+          "critical",
+        );
+        this._promptInjurySub(injuredPlayer);
+      } else {
+        // Nothing the manager can do — no bench or no subs left.
+        this.addEvent(
+          `🚑 <b class="ev-name">${injuredPlayer.name}</b> (${roll.name}) is injured but no substitution is available — plays on.`,
+          "injury",
+          team,
+        );
+      }
       return;
     }
     injuredPlayer.injury = {
@@ -19318,6 +28572,7 @@ class FootballSimulator {
       injuredPlayer.position =
         injuredPlayer.naturalPosition || injuredPlayer.position;
       teamObj.bench.push(injuredPlayer);
+      if (team === "player") this._clearStarterAdjustments(injuredPlayer);
       // Replacement assumes the slot's expected position (efficiency penalty if mismatched)
       teamObj.assignSlotPositions(
         team === "player" ? this.playerFormation : this.cpuFormation,
@@ -19337,6 +28592,7 @@ class FootballSimulator {
         this._dramaticPlayerPayload(team, injuredPlayer),
       );
       this._renderSubsStrip?.(); // instant chip update
+      if (team === "player") this._savePlayerTeam();
       this.addEvent(
         `🚑 <b class="ev-name">${injuredPlayer.name}</b> (${roll.name}) stretchered off (${minute}')! <b class="ev-name">${replacement.name}</b> comes on`,
         "injury",
@@ -19357,6 +28613,21 @@ class FootballSimulator {
         "injury",
         team,
       );
+    }
+  }
+
+  // A player-team injury with auto-subs turned off — the manager handles
+  // substitutions themselves, so pause the match and open the in-match
+  // Management Panel with the injured player pre-selected to come off.
+  _promptInjurySub(injuredPlayer) {
+    try {
+      this.openManagement(); // sets isPaused = true, opens the panel
+      if (injuredPlayer) {
+        this.selectedPlayerOut = injuredPlayer;
+        this.renderManagementPanel();
+      }
+    } catch (e) {
+      console.warn("Injury sub-prompt failed:", e);
     }
   }
 
@@ -19402,14 +28673,16 @@ class FootballSimulator {
       "card",
       team,
     );
-    { const _p = this._emitMatchEvent("penalty", { team, taker });
-      if (!this._nonLive) await _p; }
+    {
+      const _p = this._emitMatchEvent("penalty", { team, taker });
+      if (!this._nonLive) await _p;
+    }
 
     // Tension beat — taker stands over the ball before striking.
     // Skipped under NonLive (no animation, no need to wait for visual).
     if (!this._nonLive) {
       const _speedMult =
-        ({ slow: 3, normal: 2.8, fast: 1 })[this.matchSpeed] || 1;
+        { slow: 3, normal: 2.8, fast: 1 }[this.matchSpeed] || 1;
       await new Promise((r) => setTimeout(r, 1000 * _speedMult));
     }
 
@@ -19426,58 +28699,64 @@ class FootballSimulator {
     this._addStat(taker, "shots");
 
     {
-    if (r < goalP) {
-      if (team === "player") {
-        this.playerScore++;
-        this.momentum = Math.min(100, this.momentum + 18);
-      } else {
-        this.cpuScore++;
-        this.momentum = Math.max(0, this.momentum - 14);
-      }
-      this.goals.push({
-        team,
-        scorer: taker.name,
-        assister: null,
-        time: `${minute}'`,
-        kind: "pen",
-      });
-      // Credit the scorer's per-match + career goal counters so
-      // the team score and the per-player Performance grid /
-      // career stats stay in sync (the old code only bumped
-      // playerScore, leaving stats.goalsScored at 0).
-      this._addStat(taker, "shotsOnTarget");
-      this._addStat(taker, "goalsScored");
-      if (typeof taker.goals === "number") taker.goals++;
-      this._applyPersonality(taker, "goalScored");
-      this.audio?.goalRoar();
-      this.addEvent(
-        `⚽ GOAL — <b class="ev-name">${taker.name}</b> coolly slots home the penalty!`,
-        "goal",
-        team,
-      );
-      { const _p = this._emitMatchEvent("goal", { team });
-        if (!this._nonLive) await _p; }
-      this.showCelebration(taker, team);
-    } else if (r < goalP + (1 - goalP) * 0.55 && gk) {
-      this._addStat(gk, "saves");
-      this.addEvent(
-        `🧤 SAVED! <b class="ev-name">${gk.name}</b> dives to push the penalty away!`,
-        "save",
-        team === "player" ? "cpu" : "player",
-      );
-      { const _p = this._emitMatchEvent("save", {
-          team: team === "player" ? "cpu" : "player",
+      if (r < goalP) {
+        if (team === "player") {
+          this.playerScore++;
+          this.momentum = Math.min(100, this.momentum + 18);
+        } else {
+          this.cpuScore++;
+          this.momentum = Math.max(0, this.momentum - 14);
+        }
+        this.goals.push({
+          team,
+          scorer: taker.name,
+          assister: null,
+          time: `${minute}'`,
+          kind: "pen",
         });
-        if (!this._nonLive) await _p; }
-    } else {
-      this.addEvent(
-        `❌ <b class="ev-name">${taker.name}</b> blazes the penalty over the bar!`,
-        "chance",
-        team,
-      );
-      { const _p = this._emitMatchEvent("miss", { team });
-        if (!this._nonLive) await _p; }
-    }
+        // Credit the scorer's per-match + career goal counters so
+        // the team score and the per-player Performance grid /
+        // career stats stay in sync (the old code only bumped
+        // playerScore, leaving stats.goalsScored at 0).
+        this._addStat(taker, "shotsOnTarget");
+        this._addStat(taker, "goalsScored");
+        if (typeof taker.goals === "number") taker.goals++;
+        this._applyPersonality(taker, "goalScored");
+        this.audio?.goalRoar();
+        this.addEvent(
+          `⚽ GOAL — <b class="ev-name">${taker.name}</b> coolly slots home the penalty!`,
+          "goal",
+          team,
+        );
+        {
+          const _p = this._emitMatchEvent("goal", { team });
+          if (!this._nonLive) await _p;
+        }
+        this.showCelebration(taker, team);
+      } else if (r < goalP + (1 - goalP) * 0.55 && gk) {
+        this._addStat(gk, "saves");
+        this.addEvent(
+          `🧤 SAVED! <b class="ev-name">${gk.name}</b> dives to push the penalty away!`,
+          "save",
+          team === "player" ? "cpu" : "player",
+        );
+        {
+          const _p = this._emitMatchEvent("save", {
+            team: team === "player" ? "cpu" : "player",
+          });
+          if (!this._nonLive) await _p;
+        }
+      } else {
+        this.addEvent(
+          `❌ <b class="ev-name">${taker.name}</b> blazes the penalty over the bar!`,
+          "chance",
+          team,
+        );
+        {
+          const _p = this._emitMatchEvent("miss", { team });
+          if (!this._nonLive) await _p;
+        }
+      }
     }
   }
 
@@ -19491,8 +28770,12 @@ class FootballSimulator {
     // Foul spot — default to a dangerous attacking-third location
     // when the caller doesn't pass one (the random "rare special"
     // path on line ~17482). Real foul-restarts pass real coords.
-    const bx = foulX != null ? foulX
-      : (team === "player" ? 70 + Math.random() * 18 : 12 + Math.random() * 18);
+    const bx =
+      foulX != null
+        ? foulX
+        : team === "player"
+          ? 70 + Math.random() * 18
+          : 12 + Math.random() * 18;
     const by = foulY != null ? foulY : 28 + Math.random() * 44;
 
     // Section from the attacker's perspective. Player attacks RIGHT
@@ -19524,7 +28807,9 @@ class FootballSimulator {
     if (section === "attacking_third") {
       this.addEvent(
         `📐 Dangerous free kick — <b class="ev-name">${taker.name}</b> stands over it...`,
-        "pass", team, "medium",
+        "pass",
+        team,
+        "medium",
       );
       this.dramatic?.play("freekick", {
         takerColor: teamObj.jerseyColor,
@@ -19537,22 +28822,32 @@ class FootballSimulator {
     } else if (section === "middle_third") {
       this.addEvent(
         `🦶 Free kick in midfield — <b class="ev-name">${taker.name}</b> looks for an option.`,
-        "pass", team, "low",
+        "pass",
+        team,
+        "low",
       );
     } else {
       this.addEvent(
         `⚪ Deep free kick — <b class="ev-name">${taker.name}</b> restarts from his own half.`,
-        "pass", team, "low",
+        "pass",
+        team,
+        "low",
       );
     }
 
     // Visual setup (taker walks to the ball, walls / runners as
     // appropriate per section) — engine awaits the walk + a prep
     // beat scaled by distance, so the kick lands AFTER the walk.
-    { const _p = this._emitMatchEvent("freekick", {
-        team, x: bx, y: by, takerId: takerSlotId, section,
+    {
+      const _p = this._emitMatchEvent("freekick", {
+        team,
+        x: bx,
+        y: by,
+        takerId: takerSlotId,
+        section,
       });
-      if (!this._nonLive) await _p; }
+      if (!this._nonLive) await _p;
+    }
 
     this._addStat(taker, "freeKicksTaken");
 
@@ -19570,42 +28865,71 @@ class FootballSimulator {
   //   middle_third    — best-passing midfielder (passing + vision).
   //   own_third       — nearest outfield teammate to the foul spot.
   _pickFreekickTaker(teamObj, team, x, y, section) {
-    const candidates = (teamObj.onField || []).filter((p) => p.position !== "GK");
+    const candidates = (teamObj.onField || []).filter(
+      (p) => p.position !== "GK",
+    );
     if (!candidates.length) return null;
 
+    // CM 01/02 Team Instructions: a designated free-kick taker for the
+    // left / right side of the pitch takes attacking & midfield free
+    // kicks (deep own-half restarts still go to the nearest man).
+    if (team === "player" && section !== "own_third") {
+      const id = this.tactics?.[y < 50 ? "freeKickTakerL" : "freeKickTakerR"];
+      if (id != null) {
+        const designated = candidates.find((p) => p && p.id === id);
+        if (designated) return designated;
+      }
+    }
+
     if (section === "attacking_third") {
-      return candidates.slice().sort((a, b) =>
-        (b.finishing || 0) + (b.crossing || 0)
-        - ((a.finishing || 0) + (a.crossing || 0)))[0];
+      return candidates
+        .slice()
+        .sort(
+          (a, b) =>
+            (b.finishing || 0) +
+            (b.crossing || 0) -
+            ((a.finishing || 0) + (a.crossing || 0)),
+        )[0];
     }
 
     if (section === "middle_third") {
       const mids = candidates.filter((p) =>
-        ["CM", "CAM", "CDM", "LM", "RM"].includes(p.position));
+        ["CM", "CAM", "CDM", "LM", "RM"].includes(p.position),
+      );
       const pool = mids.length ? mids : candidates;
-      return pool.slice().sort((a, b) =>
-        (b.passing || 0) + (b.vision || 0)
-        - ((a.passing || 0) + (a.vision || 0)))[0];
+      return pool
+        .slice()
+        .sort(
+          (a, b) =>
+            (b.passing || 0) +
+            (b.vision || 0) -
+            ((a.passing || 0) + (a.vision || 0)),
+        )[0];
     }
 
     // own_third — nearest teammate to the foul spot, via live pitch
     // coords if the engine is mounted, otherwise a defender as proxy.
     const flow = this.matchFlow;
     if (flow && flow._vis) {
-      const slotIdOf = (idx) => team === "player" ? idx : 100 + idx;
-      let best = null, bestD = Infinity;
+      const slotIdOf = (idx) => (team === "player" ? idx : 100 + idx);
+      let best = null,
+        bestD = Infinity;
       candidates.forEach((p) => {
         const slot = teamObj.onField.findIndex((q) => q.id === p.id);
         if (slot < 0) return;
         const v = flow._vis(slotIdOf(slot));
         if (!v) return;
         const d = Math.hypot(v.pitchX - x, v.pitchY - y);
-        if (d < bestD) { bestD = d; best = p; }
+        if (d < bestD) {
+          bestD = d;
+          best = p;
+        }
       });
       if (best) return best;
     }
     const defenders = candidates.filter((p) =>
-      ["CB", "LB", "RB", "LWB", "RWB", "SW"].includes(p.position));
+      ["CB", "LB", "RB", "LWB", "RWB", "SW"].includes(p.position),
+    );
     return defenders[0] || candidates[0];
   }
 
@@ -19630,8 +28954,11 @@ class FootballSimulator {
         this.momentum = Math.max(0, this.momentum - 12);
       }
       this.goals.push({
-        team, scorer: taker.name, assister: null,
-        time: `${minute}'`, kind: "fk",
+        team,
+        scorer: taker.name,
+        assister: null,
+        time: `${minute}'`,
+        kind: "fk",
       });
       this._addStat(taker, "shotsOnTarget");
       this._addStat(taker, "goalsScored");
@@ -19640,28 +28967,36 @@ class FootballSimulator {
       this.audio?.goalRoar();
       this.addEvent(
         `⚽ GOAL — <b class="ev-name">${taker.name}</b> curls a stunning free kick into the top corner!`,
-        "goal", team,
+        "goal",
+        team,
       );
-      { const _p = this._emitMatchEvent("goal", { team });
-        if (!this._nonLive) await _p; }
+      {
+        const _p = this._emitMatchEvent("goal", { team });
+        if (!this._nonLive) await _p;
+      }
       this.showCelebration(taker, team);
     } else if (r < 0.32) {
       this.addEvent(
         `🧱 The wall blocks <b class="ev-name">${taker.name}</b>'s effort!`,
-        "save", team,
+        "save",
+        team,
       );
     } else if (r < 0.55) {
       if (gk) this._addStat(gk, "saves");
       this.addEvent(
         `🧤 <b class="ev-name">${gk?.name || "The keeper"}</b> tips it over for a corner!`,
-        "save", team === "player" ? "cpu" : "player",
+        "save",
+        team === "player" ? "cpu" : "player",
       );
-      { const _p = this.cornerEvent(team);
-        if (!this._nonLive && _p && typeof _p.then === "function") await _p; }
+      {
+        const _p = this.cornerEvent(team);
+        if (!this._nonLive && _p && typeof _p.then === "function") await _p;
+      }
     } else {
       this.addEvent(
         `❌ <b class="ev-name">${taker.name}</b> launches the free kick high over the bar`,
-        "chance", team,
+        "chance",
+        team,
       );
     }
   }
@@ -19676,10 +29011,14 @@ class FootballSimulator {
 
     if (r < 0.55) {
       // Short pass to a nearby midfielder.
-      const pool = teamObj.onField.filter((p) =>
-        p !== taker && ["CM", "CAM", "CDM", "LM", "RM", "LB", "RB"].includes(p.position));
-      const mate = (pool[Math.floor(Math.random() * pool.length)])
-        || teamObj.onField.find((p) => p !== taker);
+      const pool = teamObj.onField.filter(
+        (p) =>
+          p !== taker &&
+          ["CM", "CAM", "CDM", "LM", "RM", "LB", "RB"].includes(p.position),
+      );
+      const mate =
+        pool[Math.floor(Math.random() * pool.length)] ||
+        teamObj.onField.find((p) => p !== taker);
       this._addStat(taker, "passes");
       if (team === "player") this.stats.playerPasses++;
       else this.stats.cpuPasses++;
@@ -19689,20 +29028,24 @@ class FootballSimulator {
         else this.stats.cpuPassesCompleted++;
         this.addEvent(
           `➡️ <b class="ev-name">${taker.name}</b> rolls it short to <b class="ev-name">${mate?.name || "a teammate"}</b>.`,
-          "pass", team,
+          "pass",
+          team,
         );
       } else {
         this.addEvent(
           `🚫 <b class="ev-name">${taker.name}</b>'s short pass is cut out!`,
-          "tackle", oppTeam,
+          "tackle",
+          oppTeam,
         );
       }
     } else if (r < 0.85) {
       // Through-ball / long pass forward to a forward or attacking mid.
       const fwd = teamObj.onField.filter((p) =>
-        ["ST", "CF", "LW", "RW", "CAM"].includes(p.position));
-      const target = fwd[Math.floor(Math.random() * fwd.length)]
-        || teamObj.getRandomPlayer(true);
+        ["ST", "CF", "LW", "RW", "CAM"].includes(p.position),
+      );
+      const target =
+        fwd[Math.floor(Math.random() * fwd.length)] ||
+        teamObj.getRandomPlayer(true);
       this._addStat(taker, "passes");
       if (team === "player") this.stats.playerPasses++;
       else this.stats.cpuPasses++;
@@ -19713,12 +29056,15 @@ class FootballSimulator {
         this._addStat(taker, "keyPasses");
         this.addEvent(
           `🎯 <b class="ev-name">${taker.name}</b> slides a through-ball for <b class="ev-name">${target?.name || "a runner"}</b>!`,
-          "pass", team, "medium",
+          "pass",
+          team,
+          "medium",
         );
       } else {
         this.addEvent(
           `🚫 <b class="ev-name">${taker.name}</b>'s through-ball is read by the defence.`,
-          "tackle", oppTeam,
+          "tackle",
+          oppTeam,
         );
       }
     } else {
@@ -19737,8 +29083,11 @@ class FootballSimulator {
           this.momentum = Math.max(0, this.momentum - 12);
         }
         this.goals.push({
-          team, scorer: taker.name, assister: null,
-          time: `${minute}'`, kind: "long",
+          team,
+          scorer: taker.name,
+          assister: null,
+          time: `${minute}'`,
+          kind: "long",
         });
         this._addStat(taker, "shotsOnTarget");
         this._addStat(taker, "goalsScored");
@@ -19747,21 +29096,26 @@ class FootballSimulator {
         this.audio?.goalRoar();
         this.addEvent(
           `⚽ INCREDIBLE — <b class="ev-name">${taker.name}</b>'s free kick from distance flies in!`,
-          "goal", team,
+          "goal",
+          team,
         );
-        { const _p = this._emitMatchEvent("goal", { team });
-          if (!this._nonLive) await _p; }
+        {
+          const _p = this._emitMatchEvent("goal", { team });
+          if (!this._nonLive) await _p;
+        }
         this.showCelebration(taker, team);
       } else if (shotR < 0.45) {
         if (gk) this._addStat(gk, "saves");
         this.addEvent(
           `🧤 <b class="ev-name">${gk?.name || "The keeper"}</b> gathers the long-range free kick.`,
-          "save", oppTeam,
+          "save",
+          oppTeam,
         );
       } else {
         this.addEvent(
           `❌ <b class="ev-name">${taker.name}</b>'s long-range free kick sails wide.`,
-          "chance", team,
+          "chance",
+          team,
         );
       }
     }
@@ -19778,34 +29132,44 @@ class FootballSimulator {
     this._addStat(taker, "passes");
 
     if (Math.random() < 0.7) {
-      const pool = teamObj.onField.filter((p) =>
-        p !== taker && ["CB", "LB", "RB", "LWB", "RWB", "CDM", "CM"].includes(p.position));
-      const mate = (pool[Math.floor(Math.random() * pool.length)])
-        || teamObj.onField.find((p) => p !== taker);
+      const pool = teamObj.onField.filter(
+        (p) =>
+          p !== taker &&
+          ["CB", "LB", "RB", "LWB", "RWB", "CDM", "CM"].includes(p.position),
+      );
+      const mate =
+        pool[Math.floor(Math.random() * pool.length)] ||
+        teamObj.onField.find((p) => p !== taker);
       this._addStat(taker, "passesCompleted");
       if (team === "player") this.stats.playerPassesCompleted++;
       else this.stats.cpuPassesCompleted++;
       this.addEvent(
         `⚪ <b class="ev-name">${taker.name}</b> plays it short to <b class="ev-name">${mate?.name || "a teammate"}</b>.`,
-        "pass", team,
+        "pass",
+        team,
       );
     } else {
       const fwd = teamObj.onField.filter((p) =>
-        ["ST", "CF", "LW", "RW", "CAM"].includes(p.position));
-      const target = fwd[Math.floor(Math.random() * fwd.length)]
-        || teamObj.getRandomPlayer(true);
+        ["ST", "CF", "LW", "RW", "CAM"].includes(p.position),
+      );
+      const target =
+        fwd[Math.floor(Math.random() * fwd.length)] ||
+        teamObj.getRandomPlayer(true);
       if (Math.random() < 0.4 + skill * 0.3) {
         this._addStat(taker, "passesCompleted");
         if (team === "player") this.stats.playerPassesCompleted++;
         else this.stats.cpuPassesCompleted++;
         this.addEvent(
           `⚡ <b class="ev-name">${taker.name}</b> launches it long — <b class="ev-name">${target?.name || "a runner"}</b> brings it down!`,
-          "pass", team, "medium",
+          "pass",
+          team,
+          "medium",
         );
       } else {
         this.addEvent(
           `💨 <b class="ev-name">${taker.name}</b>'s long ball is cleared out for a goal kick.`,
-          "pass", oppTeam,
+          "pass",
+          oppTeam,
         );
       }
     }
@@ -19944,22 +29308,31 @@ class FootballSimulator {
       };
 
       // Fire the cross + jump animation, then resolve the outcome.
-      const crosserSlot = teamObj.onField.findIndex((p) => p.id === crosser?.id);
-      const headererSlot = teamObj.onField.findIndex((p) => p.id === headerer?.id);
-      const slotIdOf = (idx) => idx >= 0 ? (team === "player" ? idx : 100 + idx) : null;
-      { const _p = this._emitMatchEvent("header", {
+      const crosserSlot = teamObj.onField.findIndex(
+        (p) => p.id === crosser?.id,
+      );
+      const headererSlot = teamObj.onField.findIndex(
+        (p) => p.id === headerer?.id,
+      );
+      const slotIdOf = (idx) =>
+        idx >= 0 ? (team === "player" ? idx : 100 + idx) : null;
+      {
+        const _p = this._emitMatchEvent("header", {
           crosser: slotIdOf(crosserSlot),
           headerer: slotIdOf(headererSlot),
           attacking: true,
         });
-        if (!this._nonLive) await _p; }
+        if (!this._nonLive) await _p;
+      }
 
       const r = Math.random();
       const head = (headerer.heading || 60) / 100;
       if (r < head * 0.25) {
         // Headed goal — goalEvent owns the team shot counter.
-        { const _p = this.goalEvent(team);
-          if (!this._nonLive && _p && typeof _p.then === "function") await _p; }
+        {
+          const _p = this.goalEvent(team);
+          if (!this._nonLive && _p && typeof _p.then === "function") await _p;
+        }
       } else if (r < 0.55) {
         // Saved by the keeper — counts as a shot on target.
         if (team === "player") {
@@ -19980,8 +29353,12 @@ class FootballSimulator {
           "save",
           team === "player" ? "cpu" : "player",
         );
-        { const _p = this._emitMatchEvent("save", { team: team === "player" ? "cpu" : "player" });
-          if (!this._nonLive) await _p; }
+        {
+          const _p = this._emitMatchEvent("save", {
+            team: team === "player" ? "cpu" : "player",
+          });
+          if (!this._nonLive) await _p;
+        }
       } else {
         // Over the bar — shot, but off target.
         if (team === "player") this.stats.playerShots++;
@@ -19992,8 +29369,10 @@ class FootballSimulator {
           "chance",
           team,
         );
-        { const _p = this._emitMatchEvent("miss", { team });
-          if (!this._nonLive) await _p; }
+        {
+          const _p = this._emitMatchEvent("miss", { team });
+          if (!this._nonLive) await _p;
+        }
       }
     } else {
       const cbs = teamObj.onField.filter((p) =>
@@ -20152,8 +29531,13 @@ class FootballSimulator {
     const slot = teamObj.onField.findIndex((p) => p.id === striker.id);
     const strikerSlotId =
       slot >= 0 ? (team === "player" ? slot : 100 + slot) : null;
-    { const _p = this._emitMatchEvent("one-on-one", { striker: strikerSlotId, team });
-      if (!this._nonLive) await _p; }
+    {
+      const _p = this._emitMatchEvent("one-on-one", {
+        striker: strikerSlotId,
+        team,
+      });
+      if (!this._nonLive) await _p;
+    }
 
     const composure = (striker.composure || 70) / 100;
     const gkRating = gk
@@ -20166,8 +29550,10 @@ class FootballSimulator {
     const willGoal = Math.random() < goalP;
 
     if (willGoal) {
-      { const _p = this.goalEvent(team);
-        if (!this._nonLive && _p && typeof _p.then === "function") await _p; }
+      {
+        const _p = this.goalEvent(team);
+        if (!this._nonLive && _p && typeof _p.then === "function") await _p;
+      }
     } else {
       // GK SMOTHERS — credit the save + fire the save animation so
       // there's a visible "keeper holds on to it" beat instead of just
@@ -20184,8 +29570,10 @@ class FootballSimulator {
         "save",
         teamSaved,
       );
-      { const _p = this._emitMatchEvent("save", { team: teamSaved });
-        if (!this._nonLive) await _p; }
+      {
+        const _p = this._emitMatchEvent("save", { team: teamSaved });
+        if (!this._nonLive) await _p;
+      }
     }
   }
 
@@ -20328,7 +29716,11 @@ class FootballSimulator {
       "pass",
       team,
     );
-    this._nextTickDelay = 1100; // GK walks out + winds up
+    // V4-only handler. V5 walker handles its own goal-kick restarts
+    // via wide/over branch in _shotPipeline (sets currentCarrier to
+    // opp GK). V4 NonLive just emits + paces; no walker race.
+    this._emitMatchEvent("goalkick", { team });
+    this._nextTickDelay = 1800;
   }
 
   offsideTrapEvent(team) {
@@ -20494,8 +29886,8 @@ class FootballSimulator {
       const metres = (75 + pace * 25 + stam * 15) * positionBonus;
       p.stats.distanceCovered = (p.stats.distanceCovered || 0) + metres / 1000;
     };
-    this.playerTeam?.onField?.forEach((p) => p.stats && accrueDist(p));
-    this.cpuTeam?.onField?.forEach((p) => p.stats && accrueDist(p));
+    this.playerTeam?.onField?.forEach((p) => p?.stats && accrueDist(p));
+    this.cpuTeam?.onField?.forEach((p) => p?.stats && accrueDist(p));
 
     // Live-refresh the per-player condition bars on the match pitch.
     // (The renderer's `updateStamina` API name is historical.)
@@ -20552,34 +29944,35 @@ class FootballSimulator {
     // Momentum drifts slowly back to 50 (regression)
     this.momentum += (50 - this.momentum) * 0.02;
 
-    // CPU manager reviews tactics periodically (sampled to avoid every-tick cost)
-    if (Math.random() < 0.15) this._evaluateCpuFormation();
+    // CPU manager reviews formation + tactics periodically (sampled to
+    // avoid every-tick cost)
+    if (Math.random() < 0.15) {
+      this._evaluateCpuFormation();
+      this._evaluateCpuTactics();
+    }
 
     // Keep the debug overlay numbers fresh
     if (this._isDebug()) this._updateDebugOverlay();
   }
 
   updateUI() {
-    document.getElementById("playerScore").textContent = this.playerScore;
-    document.getElementById("cpuScore").textContent = this.cpuScore;
+    const setText = (id, value) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = value;
+    };
+    setText("playerScore", this.playerScore);
+    setText("cpuScore", this.cpuScore);
 
-    document.getElementById("timer").textContent =
-      `${this.rules.getMatchMinute(this.timeRemaining)}'`;
+    setText("timer", `${this.rules.getMatchMinute(this.timeRemaining)}'`);
 
-    document.getElementById("playerShots").textContent = this.stats.playerShots;
-    document.getElementById("cpuShots").textContent = this.stats.cpuShots;
-    document.getElementById("playerTackles").textContent =
-      this.stats.playerTackles;
-    document.getElementById("cpuTackles").textContent = this.stats.cpuTackles;
-    document.getElementById("playerPasses").textContent =
-      this.stats.playerPasses;
-    document.getElementById("cpuPasses").textContent = this.stats.cpuPasses;
-    document.getElementById("playerPoss").textContent = Math.round(
-      this.stats.playerPossession,
-    );
-    document.getElementById("cpuPoss").textContent = Math.round(
-      this.stats.cpuPossession,
-    );
+    setText("playerShots", this.stats.playerShots);
+    setText("cpuShots", this.stats.cpuShots);
+    setText("playerTackles", this.stats.playerTackles);
+    setText("cpuTackles", this.stats.cpuTackles);
+    setText("playerPasses", this.stats.playerPasses);
+    setText("cpuPasses", this.stats.cpuPasses);
+    setText("playerPoss", Math.round(this.stats.playerPossession));
+    setText("cpuPoss", Math.round(this.stats.cpuPossession));
 
     // Top stats strip tiles + scorers + subs tickers
     this._renderTopStatsStrip();
@@ -20695,8 +30088,10 @@ class FootballSimulator {
 
     const startingSet =
       this._matchStartingIds?.[team === this.playerTeam ? "player" : "cpu"] ||
-      new Set((team.onField || []).map((p) => p.id));
-    const onFieldIds = new Set((team.onField || []).map((p) => p.id));
+      new Set((team.onField || []).filter(Boolean).map((p) => p.id));
+    const onFieldIds = new Set(
+      (team.onField || []).filter(Boolean).map((p) => p.id),
+    );
     const allPlayers = (team.players || []).map((p) => ({
       p,
       s: p.stats || {},
@@ -20863,6 +30258,13 @@ class FootballSimulator {
       const el = document.getElementById(id);
       if (el) el.textContent = v;
     };
+    const shortClub = (name, fallback) => {
+      const raw = String(name || fallback || "").trim();
+      if (!raw) return fallback || "";
+      return raw.length > 18 ? raw.slice(0, 17).trimEnd() + "…" : raw;
+    };
+    set("mssHomeLabel", shortClub(this.playerTeam?.clubName, "Home"));
+    set("mssAwayLabel", shortClub(this.cpuTeam?.clubName, "Away"));
     set("mssShotsP", s.playerShots ?? 0);
     set("mssShotsC", s.cpuShots ?? 0);
     set("mssSotP", s.playerShotsOnTarget ?? 0);
@@ -20882,8 +30284,12 @@ class FootballSimulator {
     set("mssRedP", rc("player"));
     set("mssRedC", rc("cpu"));
 
-    set("mssPossP", Math.round(s.playerPossession ?? 50));
-    set("mssPossC", Math.round(s.cpuPossession ?? 50));
+    const playerPoss = Math.max(0, Math.min(100, Math.round(s.playerPossession ?? 50)));
+    const cpuPoss = Math.max(0, Math.min(100, Math.round(s.cpuPossession ?? 50)));
+    set("mssPossP", playerPoss);
+    set("mssPossC", cpuPoss);
+    const bar = document.getElementById("mssPossBar");
+    if (bar) bar.style.setProperty("--home-poss", `${playerPoss}%`);
   }
 
   // Scorers ticker (under the score). Livescore-style chip:
@@ -21036,18 +30442,35 @@ class FootballSimulator {
       chip.style.display = "none";
       return;
     }
-    chip.style.display = "flex";
+    chip.style.display = "grid";
 
-    const { date, match, userClub } = next;
+    const { date, match, league, userClub } = next;
     const userIsHome = match.home === userClub.clubName;
-    const opp = userIsHome ? match.away : match.home;
+    const opponentName = userIsHome ? match.away : match.home;
+    const opponentClub =
+      league?.find((c) => c.clubName === opponentName) ||
+      this._lookupClubByName?.(opponentName) ||
+      null;
     const venue = userIsHome ? "(H)" : "(A)";
 
-    chip.querySelector(".next-match-opponent").textContent =
-      `vs ${opp} ${venue}`;
-    chip.querySelector(".next-match-date").textContent = date
-      ? this._formatDate(date)
-      : "";
+    const setText = (sel, value) => {
+      const el = chip.querySelector(sel);
+      if (el) el.textContent = value || "";
+    };
+    const setHTML = (sel, value) => {
+      const el = chip.querySelector(sel);
+      if (el) el.innerHTML = value || "";
+    };
+
+    setHTML(
+      ".next-match-opponent-crest",
+      this._clubCrestHTML(opponentClub || opponentName, 30),
+    );
+    setText(".next-match-opponent", `${opponentName} ${venue}`);
+    const opponentEl = chip.querySelector(".next-match-opponent");
+    if (opponentEl) opponentEl.dataset.clubName = opponentName;
+    setText(".next-match-date", date ? this._formatDate(date) : "");
+    this._wireClubLinks(chip);
   }
 
   // Default importance tier per coarse event type. Specific call sites can override by
@@ -21141,12 +30564,33 @@ class FootballSimulator {
 
   togglePause() {
     this.isPaused = !this.isPaused;
-    // pauseBtn was retired from the match view (Pause now lives in
-    // the header dropdown). Keep the legacy lookup tolerant so any
-    // remaining ref doesn't throw.
+    // pauseBtn was the original match-view button. Keep the legacy
+    // lookup tolerant so any remaining ref doesn't throw.
     const pauseBtn = document.getElementById("pauseBtn");
     if (pauseBtn) pauseBtn.textContent = this.isPaused ? "Resume" : "Pause";
     this._refreshTopMenuState();
+    this._syncMatchControls();
+  }
+
+  // Refresh the live match-control bar under the pitch (Pause label,
+  // Sound icon, active Speed button) to match current state.
+  _syncMatchControls() {
+    const pb = document.getElementById("matchPauseBtn");
+    if (pb) {
+      pb.textContent = this.isPaused ? "▶ Resume" : "⏸ Pause";
+      pb.disabled = !this.isRunning;
+    }
+    const mb = document.getElementById("matchMuteBtn");
+    if (mb) {
+      const muted = !!this.audio?.muted;
+      mb.textContent = muted ? "🔇" : "🔊";
+      mb.classList.toggle("muted", muted);
+    }
+    document
+      .querySelectorAll("#matchSpeedControls .speed-btn")
+      .forEach((b) => {
+        b.classList.toggle("active", b.dataset.speed === this.matchSpeed);
+      });
   }
 
   // Triple-click counter on the match clock — three clicks within 1500 ms toggles debug.
@@ -21192,15 +30636,22 @@ class FootballSimulator {
     this._refreshEngineVersionBadge?.();
   }
 
-  // Debug-overlay grid strengths — delegates to ZoneStrength.gridStrengths, supplying
-  // the live home-position lookup (matchFlow._home) and the simulator's calculateOverall.
+  // Debug-overlay grid strengths — delegates to ZoneStrength.gridStrengths,
+  // supplying the live home-position lookup (matchFlow._home). Player
+  // ratings are computed inside ZoneStrength via Team.formationRoleOverall.
   _computeGridZoneStrengths(bands = 5, lanes = 3) {
     return ZoneStrength.gridStrengths({
       playerTeam: this.playerTeam,
       cpuTeam: this.cpuTeam,
-      homeLookup: (idx, isPlayer) =>
-        this.matchFlow?._home?.get(isPlayer ? idx : 100 + idx),
-      overallOf: (p) => this.calculateOverall(p),
+      playerTactics: this.tactics,
+      cpuTactics: this.cpuTactics || this.tactics,
+      // Live positions when the walker is running (so the debug heat-map is
+      // the real-time zone-strength field), falling back to formation homes.
+      homeLookup: (idx, isPlayer) => {
+        const id = isPlayer ? idx : 100 + idx;
+        const live = this.walker?._getPos?.(id);
+        return live || this.matchFlow?._home?.get(id);
+      },
       bands,
       lanes,
     });
@@ -21547,6 +30998,18 @@ class FootballSimulator {
         cy: p.customPos ? p.customPos.y : defY,
       };
     });
+    const formationSlots =
+      Team.SLOT_POSITIONS[formation] || Team.SLOT_POSITIONS["442"];
+    const emptySlotPositions = coords.map(([defX, defY], i) =>
+      ordered[i]
+        ? null
+        : {
+            index: i,
+            role: formationSlots[i] || "",
+            defX,
+            defY,
+          },
+    );
 
     // Append sent-off players from the per-match pool as ghost
     // slots, anchored on their last on-pitch position. Rendered
@@ -21677,6 +31140,18 @@ class FootballSimulator {
                     </div>
                     ${debugAreasSvg}
                     ${arrowsSvg}
+                    ${emptySlotPositions
+                      .map((s) => {
+                        if (!s) return "";
+                        return `<button class="fm-empty-slot"
+                                type="button"
+                                style="left:${s.defX}%;top:${s.defY}%;transform:translate(-50%,-50%);"
+                                data-slot-index="${s.index}"
+                                title="Drop a player here">
+                            <span>${s.role}</span>
+                        </button>`;
+                      })
+                      .join("")}
                     ${[...slotPositions, ...sentOffSlots]
                       .map((s) => {
                         if (!s) return "";
@@ -21746,16 +31221,23 @@ class FootballSimulator {
                         // Squad / Player Details continue to show the
                         // intrinsic overall.
                         const intrinsicOvr = this.calculateOverall(p);
-                        const penalty =
-                          typeof Team !== "undefined" && Team._rolePenalty
-                            ? Team._rolePenalty(p, areaPos)
-                            : 1.0;
-                        const ovr = Math.round(intrinsicOvr * penalty);
+                        const roleOvrRaw =
+                          typeof Team !== "undefined" && Team.computeOverall
+                            ? Team.computeOverall(areaPos, p)
+                            : intrinsicOvr;
+                        const roleOvr =
+                          typeof Team !== "undefined" &&
+                          Team.formationRoleOverall
+                            ? Team.formationRoleOverall(p, areaPos)
+                            : intrinsicOvr;
+                        const ovr = Math.round(roleOvr);
                         const ovrColor = this._overallColor(ovr);
+                        const roleFitRatio =
+                          roleOvrRaw > 0 ? Math.min(1, roleOvr / roleOvrRaw) : 1;
                         const ovrTitle =
-                          penalty < 1.0
-                            ? `Overall ${ovr} at ${areaPos} · ${Math.round(penalty * 100)}% role fit (natural ${naturalPos}: ${intrinsicOvr})`
-                            : `Overall ${ovr}`;
+                          roleFitRatio < 0.995
+                            ? `Role OVR ${ovr} at ${areaPos} · ${Math.round(roleFitRatio * 100)}% role fit (natural ${naturalPos}: ${intrinsicOvr})`
+                            : `Role OVR ${ovr} at ${areaPos}`;
 
                         // Secondary-positions line — always visible when the
                         // player actually has any, so the user reads them
@@ -21815,7 +31297,7 @@ class FootballSimulator {
                           !sentOff && p.injury && p.injury.daysRemaining > 0;
                         const injuryBadge =
                           inMatchInjury || persistentInjury
-                            ? `<span class="fm-injury-badge" title="${persistentInjury ? `Injured · ${p.injury.daysRemaining}d` : "Receiving treatment"}">✚</span>`
+                            ? `<span class="fm-injury-badge" title="${persistentInjury ? `Injured · ${this._injuryDaysDisplay(p.injury)}d` : "Receiving treatment"}">✚</span>`
                             : "";
 
                         const cls = ["fm-player-slot"];
@@ -21857,7 +31339,7 @@ class FootballSimulator {
     // _bindClicks defers the single-click action by 240 ms so a dblclick can cancel it.
     pitch.querySelectorAll(".fm-player-slot").forEach((btn) => {
       const lookup = () =>
-        squad.find((pl) => pl.id === parseInt(btn.dataset.playerId));
+        squad.find((pl) => pl?.id === parseInt(btn.dataset.playerId));
       this._bindClicks(
         btn,
         // Single click — pop the context menu in its
@@ -21936,7 +31418,7 @@ class FootballSimulator {
     // Detect whether this is a starter (onField) or a bench player —
     // bench players don't have meaningful Instructions / Arrow actions.
     const isOnField = !!this.playerTeam?.onField?.some(
-      (p) => p.id === player.id,
+      (p) => p?.id === player.id,
     );
 
     title.textContent = `${player.flag ? player.flag + " " : ""}${player.name} (${player.position})`;
@@ -21973,37 +31455,87 @@ class FootballSimulator {
     if (!menu || !body || !player) return;
     this._hideAllPlayerPopovers();
 
-    if (!player.instructions)
-      player.instructions = Team.defaultInstructions(player.position);
+    // CM 01/02: every outfield instruction is per-player. Normalise so
+    // legacy saves (which lacked Marking / Closing Down and used a
+    // 'default' sentinel) show concrete values.
+    Team.normaliseInstructions(player);
     title.textContent = `⚙ ${player.name} — Instructions`;
 
-    const isFwd = ["ST", "CF", "CAM", "LW", "RW"].includes(player.position);
     const isWide = ["LB", "RB", "LWB", "RWB", "LM", "RM", "LW", "RW"].includes(
       player.position,
     );
-    const isDef = ["CB", "CDM", "LB", "RB", "LWB", "RWB", "CM", "CDM"].includes(
-      player.position,
-    );
+    const isGK = player.position === "GK";
+    // CM 01/02 player-instruction order: team-style settings first, then
+    // off-the-ball / on-the-ball movement instructions.
     const rows = [
+      {
+        key: "mentality",
+        label: "Mentality",
+        opts: ["ultra-def", "defensive", "normal", "attacking", "gung-ho"],
+        labels: {
+          "ultra-def": "U.Def",
+          defensive: "Def",
+          normal: "Normal",
+          attacking: "Attack",
+          "gung-ho": "All-Out",
+        },
+      },
+      {
+        key: "creativeFreedom",
+        label: "Creative Freedom",
+        opts: ["low", "normal", "high"],
+      },
+      {
+        key: "passing",
+        label: "Passing",
+        opts: ["short", "mixed", "direct", "long"],
+      },
+      {
+        key: "tackling",
+        label: "Tackling",
+        opts: ["easy", "normal", "hard"],
+        show: !isGK,
+      },
+      {
+        key: "closingDown",
+        label: "Closing Down",
+        opts: ["low", "normal", "high"],
+      },
+      {
+        key: "marking",
+        label: "Marking",
+        opts: ["zonal", "man"],
+        show: !isGK,
+      },
+      {
+        key: "tightMarking",
+        label: "Tight Marking",
+        opts: ["no", "yes"],
+        show: !isGK,
+      },
       {
         key: "forwardRuns",
         label: "Forward Runs",
         opts: ["rarely", "mixed", "often"],
+        show: !isGK,
       },
       {
         key: "runWithBall",
         label: "Run With Ball",
         opts: ["rarely", "mixed", "often"],
+        show: !isGK,
       },
       {
         key: "longShots",
         label: "Long Shots",
         opts: ["rarely", "mixed", "often"],
+        show: !isGK,
       },
       {
         key: "throughBalls",
         label: "Through Balls",
         opts: ["rarely", "mixed", "often"],
+        show: !isGK,
       },
       {
         key: "crossBall",
@@ -22011,47 +31543,13 @@ class FootballSimulator {
         opts: ["rarely", "mixed", "often"],
         show: isWide,
       },
-      {
-        key: "holdUpBall",
-        label: "Hold Up Ball",
-        opts: ["no", "yes"],
-        show: isFwd,
-      },
-      {
-        key: "tightMarking",
-        label: "Tight Marking",
-        opts: ["no", "yes"],
-        show: isDef,
-      },
-      { key: "freeRole", label: "Free Role", opts: ["no", "yes"] },
-      // Per-player overrides of team tactics — 'default' means "follow team"
-      {
-        key: "mentality",
-        label: "Mentality",
-        opts: [
-          "default",
-          "ultra-def",
-          "defensive",
-          "normal",
-          "attacking",
-          "gung-ho",
-        ],
-      },
-      {
-        key: "tackling",
-        label: "Tackling",
-        opts: ["default", "hard", "normal", "easy"],
-      },
-      {
-        key: "passing",
-        label: "Passing",
-        opts: ["default", "direct", "mixed", "short"],
-      },
     ];
-    body.innerHTML = rows
-      .filter((r) => r.show !== false)
-      .map(
-        (row) => `
+    body.innerHTML =
+      `<div class="tactic-squad-hint">Tap <b>⇊</b> on any row to apply that setting to your whole squad.</div>` +
+      rows
+        .filter((r) => r.show !== false)
+        .map(
+          (row) => `
                     <div class="tactic-row">
                         <span class="tactic-label">${row.label}</span>
                         <div class="tactic-options">
@@ -22060,16 +31558,19 @@ class FootballSimulator {
                                 (opt) => `
                                 <button class="tactic-btn${player.instructions[row.key] === opt ? " active" : ""}"
                                         data-inst="${row.key}" data-value="${opt}" type="button">
-                                    ${opt.charAt(0).toUpperCase() + opt.slice(1)}
+                                    ${(row.labels && row.labels[opt]) || opt.charAt(0).toUpperCase() + opt.slice(1)}
                                 </button>
                             `,
                               )
                               .join("")}
                         </div>
+                        <button class="tactic-all-btn" data-inst-all="${row.key}"
+                                data-inst-label="${row.label}" type="button"
+                                title="Apply ${row.label} to the whole squad">⇊</button>
                     </div>
                 `,
-      )
-      .join("");
+        )
+        .join("");
 
     body.querySelectorAll("button[data-inst]").forEach((btn) => {
       btn.onclick = (e) => {
@@ -22080,6 +31581,26 @@ class FootballSimulator {
         body.querySelectorAll(`button[data-inst="${key}"]`).forEach((b) => {
           b.classList.toggle("active", b.dataset.value === value);
         });
+      };
+    });
+
+    // ⇊ Squad-apply — CM 01/02 let you set an instruction for the whole
+    // team at once. Broadcasts the shown player's value for that row to
+    // every player in the squad.
+    body.querySelectorAll("button[data-inst-all]").forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const key = btn.dataset.instAll;
+        const value = player.instructions[key];
+        const n = this._applyInstructionToSquad(key, value);
+        btn.classList.add("applied");
+        setTimeout(() => btn.classList.remove("applied"), 700);
+        const label = btn.dataset.instLabel || "Instruction";
+        title.textContent = `✓ ${label} applied to ${n} player${n === 1 ? "" : "s"}`;
+        clearTimeout(this._instrTitleTimer);
+        this._instrTitleTimer = setTimeout(() => {
+          title.textContent = `⚙ ${player.name} — Instructions`;
+        }, 1400);
       };
     });
 
@@ -22216,8 +31737,12 @@ class FootballSimulator {
 
   // ─── Drag and drop: substitution and on-pitch position adjustment ────────
 
-  // Attach dragstart/dragover/drop/dragend handlers to a player slot or bench item.
-  _bindSlotDrag(el, source /* 'xi' | 'bench' */) {
+  _isBenchLikeSource(source) {
+    return source === "bench" || source === "reserve";
+  }
+
+  // Attach dragstart/dragover/drop/dragend handlers to a player slot, bench item, or reserve item.
+  _bindSlotDrag(el, source /* 'xi' | 'bench' | 'reserve' */) {
     el.addEventListener("dragstart", (e) => {
       const id = parseInt(el.dataset.playerId);
       // Capture the cursor's offset from the element's visual
@@ -22309,6 +31834,68 @@ class FootballSimulator {
     });
   }
 
+  _bindEmptySlotDrop(el) {
+    const slotIndex = parseInt(el.dataset.slotIndex, 10);
+    el.addEventListener("click", (e) => {
+      e.preventDefault();
+      if (!this.selectedPlayerIn) return;
+      this._placeBenchPlayerInSlot(this.selectedPlayerIn.id, slotIndex);
+    });
+    el.addEventListener("dragover", (e) => {
+      if (
+        !this._dndPayload ||
+        !this._isBenchLikeSource(this._dndPayload.source)
+      )
+        return;
+      e.preventDefault();
+      el.classList.add("drop-target");
+    });
+    el.addEventListener("dragleave", () => el.classList.remove("drop-target"));
+    el.addEventListener("drop", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      el.classList.remove("drop-target");
+      if (
+        !this._dndPayload ||
+        !this._isBenchLikeSource(this._dndPayload.source)
+      )
+        return;
+      this._placeBenchPlayerInSlot(this._dndPayload.id, slotIndex);
+      this._dndPayload = null;
+    });
+  }
+
+  _placeBenchPlayerInSlot(playerId, slotIndex) {
+    if (!this.playerTeam || !Number.isInteger(slotIndex)) return;
+    const slots =
+      Team.SLOT_POSITIONS[this.playerFormation] || Team.SLOT_POSITIONS["442"];
+    if (slotIndex < 0 || slotIndex >= slots.length) return;
+    const idStr = String(playerId);
+    const benchIdx = (this.playerTeam.bench || []).findIndex(
+      (p) => String(p.id) === idStr,
+    );
+    if (benchIdx === -1) return;
+    const player = this.playerTeam.bench[benchIdx];
+    const lineup = new Array(slots.length).fill(null);
+    (this.playerTeam.onField || []).forEach((p, i) => {
+      if (i < lineup.length) lineup[i] = p || null;
+    });
+    if (lineup[slotIndex]) return;
+
+    this._resetByScoreCycle();
+    const incoming = { ...player, isOnField: true };
+    delete incoming.customPos;
+    lineup[slotIndex] = incoming;
+    this.playerTeam.onField = lineup;
+    this.playerTeam.startingXI = lineup.filter(Boolean);
+    this.playerTeam.bench.splice(benchIdx, 1);
+    this.playerTeam.assignSlotPositions(this.playerFormation);
+    this.selectedPlayerIn = null;
+    this.selectedPlayerOut = null;
+    this.renderManagementPanel();
+    this._savePlayerTeam();
+  }
+
   _bindBenchDropZone(benchEl) {
     benchEl.addEventListener("dragover", (e) => {
       if (!this._dndPayload) return;
@@ -22323,20 +31910,44 @@ class FootballSimulator {
       benchEl.classList.remove("drop-active");
       if (!this._dndPayload) return;
       if (e.target.closest(".player-item")) return; // a specific bench item handled it
-      // XI → empty bench area: requires a swap partner, so we just no-op
+      if (this._dndPayload.source === "xi" && this.isPreMatch) {
+        this._removeStarterToBench(this._dndPayload.id);
+      }
       this._dndPayload = null;
     });
+  }
+
+  _removeStarterToBench(playerId) {
+    const lineup = this.playerTeam?.onField || [];
+    const idx = lineup.findIndex((p) => p?.id === playerId);
+    if (idx === -1) return;
+    this._resetByScoreCycle();
+    const player = lineup[idx];
+    lineup[idx] = null;
+    this._clearStarterAdjustments(player);
+    player.position = player.naturalPosition || player.position;
+    if (player.customPos) delete player.customPos;
+    player.instructions = Team.defaultInstructions(player.position);
+    this.playerTeam.bench = [...(this.playerTeam.bench || []), player];
+    this.playerTeam.startingXI = lineup.filter(Boolean);
+    this.renderManagementPanel();
+    this._savePlayerTeam();
   }
 
   // Dispatch a completed drag/drop to the right action.
   _handleDragDrop(src, dst) {
     if (!src || !dst || src.id === dst.id) return;
+    const srcBenchLike = this._isBenchLikeSource(src.source);
+    const dstBenchLike = this._isBenchLikeSource(dst.source);
 
-    // XI ↔ bench: substitute
-    if (src.source !== dst.source) {
+    // XI ↔ Bench/Reserve: substitute or pre-match XI swap.
+    if (
+      (src.source === "xi" && dstBenchLike) ||
+      (dst.source === "xi" && srcBenchLike)
+    ) {
       const fromXI = src.source === "xi" ? src : dst;
-      const toBench = src.source === "bench" ? src : dst;
-      const xiPlayer = this.playerTeam.onField.find((p) => p.id === fromXI.id);
+      const toBench = srcBenchLike ? src : dst;
+      const xiPlayer = this.playerTeam.onField.find((p) => p?.id === fromXI.id);
       const bnPlayer = this.playerTeam.bench.find((p) => p.id === toBench.id);
       if (!xiPlayer || !bnPlayer) return;
       this.selectedPlayerOut = xiPlayer;
@@ -22359,7 +31970,7 @@ class FootballSimulator {
     // bench entry promotes the reserve and demotes the
     // displaced bench player. Without this branch, dragging
     // a Reserve card onto a Bench card silently no-ops.
-    if (src.source === "bench" && dst.source === "bench") {
+    if (srcBenchLike && dstBenchLike) {
       const arr = this.playerTeam?.bench;
       if (!Array.isArray(arr)) return;
       const a = arr.findIndex((p) => p.id === src.id);
@@ -22378,8 +31989,8 @@ class FootballSimulator {
     // customPos values between them, so the player who lands
     // in slot a inherits whatever customPos slot a had.
     if (src.source === "xi" && dst.source === "xi") {
-      const a = this.playerTeam.onField.findIndex((p) => p.id === src.id);
-      const b = this.playerTeam.onField.findIndex((p) => p.id === dst.id);
+      const a = this.playerTeam.onField.findIndex((p) => p?.id === src.id);
+      const b = this.playerTeam.onField.findIndex((p) => p?.id === dst.id);
       if (a === -1 || b === -1) return;
       const playerA = this.playerTeam.onField[a];
       const playerB = this.playerTeam.onField[b];
@@ -22394,13 +32005,6 @@ class FootballSimulator {
       const apply = (player, pos) => {
         if (pos) player.customPos = pos;
         else if (player.customPos) delete player.customPos;
-        // Sync across bench/players refs.
-        ["onField", "bench", "players"].forEach((k) => {
-          const ref = this.playerTeam?.[k]?.find((pl) => pl.id === player.id);
-          if (!ref || ref === player) return;
-          if (pos) ref.customPos = { ...pos };
-          else if (ref.customPos) delete ref.customPos;
-        });
       };
       apply(playerA, customB);
       apply(playerB, customA);
@@ -22414,7 +32018,7 @@ class FootballSimulator {
 
   // Clear the formation-slot-bound state a player accumulated while
   // in the Starting XI — their dragged customPos and per-match
-  // instruction overrides (movement arrow, freeRole, etc.). Called
+  // instruction overrides (movement arrow, creative freedom, etc.). Called
   // whenever a player leaves the XI (substituted off, demoted by
   // Auto-XI, sent off). The next time they're selected as a starter
   // they begin with defaults for their natural position.
@@ -22425,10 +32029,19 @@ class FootballSimulator {
       player.naturalPosition || player.position,
     );
     ["onField", "bench", "players"].forEach((k) => {
-      const ref = this.playerTeam?.[k]?.find((p) => p.id === id);
+      const ref = this.playerTeam?.[k]?.find((p) => String(p.id) === String(id));
       if (!ref) return;
       if (ref.customPos) delete ref.customPos;
       ref.instructions = { ...fresh };
+    });
+  }
+
+  _clearNonPitchCustomPositions() {
+    if (!this.playerTeam) return;
+    ["players", "bench", "startingXI"].forEach((k) => {
+      (this.playerTeam[k] || []).forEach((p) => {
+        if (p?.customPos) delete p.customPos;
+      });
     });
   }
 
@@ -22437,7 +32050,9 @@ class FootballSimulator {
   // serialize + localStorage write — so no throttling is needed.
   _savePlayerTeam() {
     try {
+      this._clearNonPitchCustomPositions();
       GameStorage?.savePlayerTeam?.(this.playerTeam.serialize());
+      GameStorage?.saveTactics?.(this.tactics, this.playerFormation);
     } catch (e) {}
   }
 
@@ -22447,18 +32062,16 @@ class FootballSimulator {
   // ±15-from-slot clamp made it impossible to drag e.g. a CM into
   // the CAM area, or a striker into a CF/SS pocket.
   _adjustPlayerCustomPos(playerId, newX, newY) {
-    const p = this.playerTeam?.onField?.find((pl) => pl.id === playerId);
+    const p = this.playerTeam?.onField?.find(
+      (pl) => String(pl.id) === String(playerId),
+    );
     if (!p) return;
     // Manual drag invalidates any in-progress By Score cycle.
     this._resetByScoreCycle();
     const cx = Math.max(2, Math.min(98, newX));
     const cy = Math.max(4, Math.min(96, newY));
     p.customPos = { x: cx, y: cy };
-    // Keep on-field, bench, roster references in sync (instructions share too)
-    ["onField", "bench", "players"].forEach((k) => {
-      const ref = this.playerTeam?.[k]?.find((pl) => pl.id === playerId);
-      if (ref && ref !== p) ref.customPos = { x: cx, y: cy };
-    });
+    this._clearNonPitchCustomPositions();
     this.renderFormationPitch();
     this._savePlayerTeam();
   }
@@ -22569,6 +32182,25 @@ class FootballSimulator {
         this._renderKickoffBlockerBanner(scope, []);
         MgmtComponents.setPrimaryAction(scope, { visible: false });
       }
+
+      // "Back to Clubhouse" escape hatch — shown only on the pre-match
+      // (kickoff) panel so the user can bail out before the match starts
+      // if something needs fixing. Cancels the match-team clone and
+      // returns to the Clubhouse Tactics view.
+      const backBtn = scope.querySelector(".primary-action-back-btn");
+      if (backBtn) {
+        if (mode === "kickoff") {
+          backBtn.style.display = "block";
+          backBtn.onclick = () => {
+            this._exitMatch();
+            this.isPreMatch = false;
+            this._openTacticsView("tactics");
+          };
+        } else {
+          backBtn.style.display = "none";
+          backBtn.onclick = null;
+        }
+      }
     }
 
     // Highlight selected formation button (within this scope only).
@@ -22586,6 +32218,7 @@ class FootballSimulator {
     const isLive = this.isRunning && !this.isPreMatch;
     const autoXIPanel = scope.querySelector('[data-section="auto-xi"]');
     if (autoXIPanel) autoXIPanel.style.display = isLive ? "none" : "";
+    this._syncAutoXIButtons(scope);
 
     // Sync tactic button active states (within this scope only).
     // .tactic-btn[data-tactic]  → team tactic value
@@ -22596,6 +32229,20 @@ class FootballSimulator {
         this.tactics[b.dataset.tactic] === b.dataset.value,
       );
     });
+    // Team Instructions rows reflect the squad's current aggregate value
+    // for each per-player instruction. Pressing maps to Closing Down.
+    scope.querySelectorAll(".tactic-btn[data-team-instr]").forEach((b) => {
+      const k = b.dataset.teamInstr;
+      const cur =
+        k === "pressing"
+          ? this._squadInstr("player", "closingDown") === "high"
+            ? "yes"
+            : "no"
+          : this._squadInstr("player", k);
+      b.classList.toggle("active", cur === b.dataset.value);
+    });
+    // Team Instructions player pickers (free-kick / corner takers, playmaker).
+    this._syncTeamPickers(scope);
     const autoSubs = this.tactics?.autoSubs || {};
     const autoSubDefaults = {
       onInjury: "on",
@@ -22636,10 +32283,26 @@ class FootballSimulator {
       const reserve = all.slice(MAX_BENCH);
       const isTactic = mode === "tactics";
 
-      const renderHead = (label) => {
+      const renderHead = (label, opts = {}) => {
         const head = document.createElement("div");
         head.className = "bench-section-head";
-        head.textContent = label;
+        const title = document.createElement("span");
+        title.textContent = label;
+        head.appendChild(title);
+        if (opts.auto) {
+          const btn = document.createElement("button");
+          btn.className = "bench-auto-btn";
+          btn.type = "button";
+          btn.title =
+            "Auto arrange bench: best available substitute GK, then highest available OVR players";
+          btn.innerHTML = `<span aria-hidden="true">⇅</span><span>Auto</span>`;
+          btn.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            this._autoArrangeBench();
+          });
+          head.appendChild(btn);
+        }
         benchList.appendChild(head);
       };
       const renderPlayers = (players, kind) => {
@@ -22651,12 +32314,12 @@ class FootballSimulator {
             const r = playerEl.getBoundingClientRect();
             this._showPlayerContextMenu(player, r.right, r.top);
           });
-          this._bindSlotDrag(playerEl, "bench");
+          this._bindSlotDrag(playerEl, kind === "reserve" ? "reserve" : "bench");
           benchList.appendChild(playerEl);
         });
       };
 
-      renderHead(`Bench (${bench.length} / ${MAX_BENCH})`);
+      renderHead(`Bench (${bench.length} / ${MAX_BENCH})`, { auto: true });
       if (bench.length) {
         renderPlayers(bench, "bench");
       } else {
@@ -22674,6 +32337,40 @@ class FootballSimulator {
     }
   }
 
+  _autoArrangeBench() {
+    if (!this.playerTeam || !Array.isArray(this.playerTeam.bench)) return;
+    const onFieldIds = new Set(
+      (this.playerTeam.onField || []).map((p) => String(p?.id)),
+    );
+    const fullSquad =
+      this.playerTeam._fullSquadPool?.() || this.playerTeam.players || [];
+    const pool = fullSquad.filter((p) => p && !onFieldIds.has(String(p.id)));
+    const score = (p) => Math.round(p.overall || this.calculateOverall(p) || 0);
+    const available = pool.filter((p) => !this._isPlayerUnavailable(p));
+    const unavailable = pool.filter((p) => this._isPlayerUnavailable(p));
+    const gks = available
+      .filter((p) => (p.naturalPosition || p.position) === "GK")
+      .sort((a, b) => score(b) - score(a) || a.name.localeCompare(b.name));
+    const bestGk = gks[0] || null;
+    const rest = available
+      .filter((p) => !bestGk || String(p.id) !== String(bestGk.id))
+      .sort((a, b) => score(b) - score(a) || a.name.localeCompare(b.name));
+    unavailable.sort((a, b) => score(b) - score(a) || a.name.localeCompare(b.name));
+    this.playerTeam.bench = [...(bestGk ? [bestGk] : []), ...rest, ...unavailable];
+    this.playerTeam.bench.forEach((p) => {
+      p.position = p.naturalPosition || p.position;
+      if (p.customPos) delete p.customPos;
+    });
+    this.renderManagementPanel();
+    this._savePlayerTeam();
+    this._flashMgmtNotice?.(
+      unavailable.length
+        ? `Bench auto-arranged · ${unavailable.length} unavailable moved to Reserve`
+        : "Bench auto-arranged",
+      "ok",
+    );
+  }
+
   createPlayerElement(player, isOnField) {
     const div = document.createElement("div");
     // Suspended / injured players are visually "out" — disabled
@@ -22683,8 +32380,9 @@ class FootballSimulator {
       player.suspension && player.suspension.matchesRemaining > 0
     );
     const isInjured = !!(player.injury && player.injury.daysRemaining > 0);
+    const isAbsent = !!(player.absence && player.absence.matchesRemaining > 0);
     const bookedLastGame = (player.lastMatchStats?.yellowCards || 0) > 0;
-    const unavailable = isSuspended || isInjured;
+    const unavailable = isSuspended || isInjured || isAbsent;
 
     div.className = `player-item ${isOnField ? "onfield" : ""} ${unavailable ? "unavailable" : ""}`;
     div.dataset.playerId = player.id;
@@ -22727,6 +32425,13 @@ class FootballSimulator {
         `<span class="pi-stat ${cls}" title="${tip}">🤕</span>`,
       );
     }
+    if (isAbsent) {
+      const m = player.absence.matchesRemaining;
+      const reason = player.absence.reason || "Unavailable";
+      statusBadges.push(
+        `<span class="pi-stat pi-warn" title="${reason} · ${m} match${m === 1 ? "" : "es"}">🗓️</span>`,
+      );
+    }
     if (bookedLastGame && !isSuspended) {
       statusBadges.push(
         `<span class="pi-stat pi-warn" title="Booked in last match — at risk of suspension">🟨</span>`,
@@ -22761,6 +32466,7 @@ class FootballSimulator {
   // while kickoff validation blocks an illegal XI.
   _isPlayerUnavailable(player) {
     if (!player) return false;
+    if (player.absence && player.absence.matchesRemaining > 0) return true;
     if (
       player.injury &&
       player.injury.daysRemaining > 0 &&
@@ -22834,7 +32540,7 @@ class FootballSimulator {
     if (!this.isPreMatch && !this.rules.canSubstitute("player")) return;
 
     const outIndex = this.playerTeam.onField.findIndex(
-      (p) => p.id === this.selectedPlayerOut.id,
+      (p) => p?.id === this.selectedPlayerOut.id,
     );
     if (outIndex === -1) {
       // Player is no longer on field (e.g. sent off between opening panel and confirming)
@@ -22869,19 +32575,12 @@ class FootballSimulator {
     );
     if (inIndex !== -1) this.playerTeam.bench[inIndex] = this.selectedPlayerOut;
 
-    // Sync customPos across all references for the incoming player.
-    // The outgoing player gets a full reset (customPos + instructions)
+    // Keep customPos on the pitch slot only. The outgoing player gets a full reset
+    // (customPos + instructions)
     // via _clearStarterAdjustments below — formation-slot-bound state
     // doesn't survive being benched.
-    const incomingId = this.selectedPlayerIn.id;
-    ["onField", "bench", "players"].forEach((k) => {
-      const refIn = this.playerTeam?.[k]?.find((pl) => pl.id === incomingId);
-      if (refIn) {
-        if (slotCustomPos) refIn.customPos = { ...slotCustomPos };
-        else if (refIn.customPos) delete refIn.customPos;
-      }
-    });
     this._clearStarterAdjustments(this.selectedPlayerOut);
+    this._clearNonPitchCustomPositions();
 
     // Reset the outgoing player back to their natural position label, and force the
     // incoming player into the slot's expected role (with efficiency penalty if they
@@ -22889,7 +32588,10 @@ class FootballSimulator {
     this.selectedPlayerOut.position =
       this.selectedPlayerOut.naturalPosition || this.selectedPlayerOut.position;
     this.playerTeam.assignSlotPositions(this.playerFormation);
-    if (this.isPreMatch && this._isPlayerUnavailable(this.playerTeam.onField[outIndex])) {
+    if (
+      this.isPreMatch &&
+      this._isPlayerUnavailable(this.playerTeam.onField[outIndex])
+    ) {
       this._flashMgmtNotice?.(
         "Player moved into XI, but they are unavailable for kickoff.",
       );
@@ -23068,11 +32770,12 @@ class FootballSimulator {
 
   endMatch() {
     this.isRunning = false;
+    this._lastManOfTheMatch = null;
     if (this.matchFlow) {
       this.matchFlow.stop();
       this.matchFlow = null;
     }
-    document.getElementById("stats").style.display = "grid";
+    document.getElementById("stats")?.style?.setProperty("display", "grid");
     // pauseBtn + endBtn were removed from the match view in favour of
     // the header Pause control. Lookups stay optional so old DOM (if
     // any caller re-injects it) still works.
@@ -23111,7 +32814,9 @@ class FootballSimulator {
           const lineup = (teamObj.players || [])
             .filter((p) => p.stats?.minutesPlayed > 0)
             .map((p) => ({
+              id: p.id,
               name: p.name,
+              flag: p.flag || "",
               position: p.position,
               number: p.number,
               rating: p.stats?.rating || 0,
@@ -23150,8 +32855,14 @@ class FootballSimulator {
             lineup,
           };
         };
+        const playerLineup = snapTeam(this.playerTeam);
+        const cpuLineup = snapTeam(this.cpuTeam);
+        const manOfTheMatch = this._deriveManOfTheMatch(playerLineup, cpuLineup);
+        this._lastManOfTheMatch = manOfTheMatch;
 
         GameStorage.appendHistory({
+          gameDate: GameStorage.loadCurrentDate?.() || null,
+          seasonNo: (GameStorage.loadSeasonState?.() || {}).seasonNo || 1,
           playerTeam: this.playerTeam?.clubName,
           cpuTeam: this.cpuTeam?.clubName,
           playerScore: this.playerScore,
@@ -23170,8 +32881,9 @@ class FootballSimulator {
           },
           substitutions: (this.substitutions || []).slice(),
           teamStats: { ...this.stats },
-          playerLineup: snapTeam(this.playerTeam),
-          cpuLineup: snapTeam(this.cpuTeam),
+          playerLineup,
+          cpuLineup,
+          manOfTheMatch,
         });
         if (this.playerTeam) {
           // Carry per-match goals/assists onto each player's
@@ -23338,6 +33050,32 @@ class FootballSimulator {
     document.getElementById("finalCpuPasses").textContent =
       this.stats.cpuPasses;
 
+    const motmSection = document.getElementById("motmSection");
+    const motmBox = document.getElementById("motmBox");
+    const motm = this._lastManOfTheMatch || null;
+    if (motmSection && motmBox && motm) {
+      const rating = Number(motm.rating || 0);
+      const meta = [
+        motm.clubName,
+        motm.position,
+        motm.goals ? `${motm.goals}G` : "",
+        motm.assists ? `${motm.assists}A` : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      motmBox.innerHTML = `
+                    <div class="motm-card">
+                        <div>
+                            <div class="motm-name">${motm.flag ? motm.flag + " " : ""}${motm.name}</div>
+                            <div class="motm-meta">${meta}</div>
+                        </div>
+                        <div class="motm-rating">${rating ? rating.toFixed(1) : "–"}</div>
+                    </div>`;
+      motmSection.style.display = "block";
+    } else if (motmSection) {
+      motmSection.style.display = "none";
+    }
+
     // Display goals
     if (this.goals.length > 0) {
       const goalsList = document.getElementById("goalsList");
@@ -23422,6 +33160,7 @@ class FootballSimulator {
       this.matchFlow.stop();
       this.matchFlow = null;
     }
+    this._lastManOfTheMatch = null;
     this.isPreMatch = true;
     this.playerFormation = "442";
     this.cpuFormation = null;
@@ -23445,9 +33184,8 @@ class FootballSimulator {
       this.playerTeam = new Team("You");
     }
     // Honor the saved Clubhouse-Tactic lineup so the post-match
-    // pitch re-loads with the user's chosen XI, not setupSquad's
-    // greedy auto-pick. Falls back to greedy when no lineup is
-    // stored (fresh save, legacy data).
+    // pitch re-loads with the user's chosen XI. Fresh/no-lineup
+    // teams stay blank until the user picks XI or runs Auto-XI.
     if (
       savedTeam?.lineup &&
       Array.isArray(savedTeam.lineup) &&
@@ -23456,9 +33194,13 @@ class FootballSimulator {
       this.playerTeam.setupSquadWithLineup(
         this.playerFormation,
         savedTeam.lineup,
+        {
+          lineupCustomPos: savedTeam.lineupCustomPos,
+          benchIds: savedTeam.bench,
+        },
       );
     } else {
-      this.playerTeam.setupSquad(this.playerFormation);
+      this.playerTeam.clearLineupToBench();
     }
     this.cpuTeam = null;
     this.playerScore = 0;
@@ -23473,14 +33215,16 @@ class FootballSimulator {
     this.cardData = { player: [], cpu: [] };
     this.teamInstruction = "neutral";
     this._cpuLastFormationChangeMinute = 0;
+    this._cpuLastTacticChangeMinute = 0;
     this.tactics = {
-      mentality: "normal",
-      closingDown: "standard",
-      tackling: "normal",
-      passing: "mixed",
-      marking: "zonal",
-      timeWasting: "mixed",
       counterAttack: "no",
+      offsideTrap: "no",
+      menBehindBall: "no",
+      freeKickTakerL: null,
+      freeKickTakerR: null,
+      cornerTakerL: null,
+      cornerTakerR: null,
+      playmaker: null,
       autoSubs: { onInjury: "on", onStamina: "off", onPerformance: "off" },
     };
     if (savedTactics?.tactics)
@@ -23519,18 +33263,17 @@ class FootballSimulator {
     if (pb) pb.textContent = "Pause";
     document.getElementById("manageBtn").style.display = "none";
     document.getElementById("endBtn")?.style?.setProperty("display", "none");
-    document.getElementById("stats").style.display = "none";
+    document.getElementById("stats")?.style?.setProperty("display", "none");
     document.getElementById("eventsLog").innerHTML =
       '<div class="event pass">⚪ Match started! Possession: 50-50</div>';
-    // Reset tactic buttons to defaults
+    // Reset team-tactic buttons to defaults (CM 01/02 team-wide settings).
     document
       .querySelectorAll(".tactic-btn")
       .forEach((b) => b.classList.remove("active"));
     [
-      ["mentality", "normal"],
-      ["closingDown", "standard"],
-      ["tackling", "normal"],
-      ["passing", "mixed"],
+      ["counterAttack", "no"],
+      ["offsideTrap", "no"],
+      ["menBehindBall", "no"],
     ].forEach(([k, v]) => {
       const btn = document.querySelector(
         `.tactic-btn[data-tactic="${k}"][data-value="${v}"]`,
