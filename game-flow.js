@@ -1077,38 +1077,35 @@ class MatchFlow {
                 let nx = b.x + ph.vx * dt;
                 let ny = b.y + ph.vy * dt;
 
-                // Goal-mouth absorber — ball "enters" goal, freeze sim.
-                let absorbed = false;
-                if (ph.goalMouth) {
+                // Goal-mouth: the ball PASSES THROUGH the line into the goal
+                // and the NET stops it — it does not freeze on the line. Once
+                // it enters the mouth (below the bar) we flag inGoal: the side
+                // wall-bounce is skipped so it crosses, then heavy net drag
+                // brings it to rest a couple of units inside the net.
+                if (ph.goalMouth && !ph.inGoal) {
                     const gm = ph.goalMouth;
-                    if ((gm.side === 'left' && nx < 2) || (gm.side === 'right' && nx > 98)) {
-                        // Goal only counts if the ball is BELOW the bar
-                        // (z within crossbar height ~5 units).
-                        if (ny >= gm.yMin && ny <= gm.yMax && ph.z < 6) {
-                            b.physics = null;
-                            absorbed = true;
-                        }
+                    if ((gm.side === 'left' && nx < 1) || (gm.side === 'right' && nx > 99)) {
+                        if (ny >= gm.yMin && ny <= gm.yMax && ph.z < 6) ph.inGoal = true;
                     }
                 }
 
-                if (!absorbed) {
-                    // For shots that go wide / over the bar, the ball
-                    // exits the pitch and shouldn't bounce back off
-                    // an invisible wall. `stopAtPitchExit` lets walker
-                    // request "settle when past the byline".
-                    if (ph.stopAtPitchExit) {
-                        if (nx < -2 || nx > 102 || ny < -2 || ny > 102) {
-                            // Continue a bit but stop physics — ball
-                            // is "out of play".
-                            b.physics = null;
-                        }
-                    } else {
-                        // Wall-bounces (used by parry / spill physics).
-                        if (nx < 1)  { nx = 1;  ph.vx = -ph.vx * ph.bounce; }
-                        if (nx > 99) { nx = 99; ph.vx = -ph.vx * ph.bounce; }
-                        if (ny < 1)  { ny = 1;  ph.vy = -ph.vy * ph.bounce; }
-                        if (ny > 99) { ny = 99; ph.vy = -ph.vy * ph.bounce; }
-                    }
+                if (ph.inGoal) {
+                    // In the net — heavy drag (rippling cloth) stops it just
+                    // behind the line; settle when slow.
+                    ph.vx *= 0.80; ph.vy *= 0.80; ph.vz *= 0.6;
+                    if (Math.hypot(ph.vx, ph.vy) < 2) b.physics = null;
+                    // Clamp net depth so it doesn't sail off-canvas.
+                    if (ph.goalMouth?.side === 'left'  && nx < -4)  { nx = -4;  ph.vx = 0; }
+                    if (ph.goalMouth?.side === 'right' && nx > 104) { nx = 104; ph.vx = 0; }
+                } else if (ph.stopAtPitchExit) {
+                    // Wide / over — ball is out of play once past the byline.
+                    if (nx < -2 || nx > 102 || ny < -2 || ny > 102) b.physics = null;
+                } else {
+                    // Wall-bounces (parry / spill physics).
+                    if (nx < 1)  { nx = 1;  ph.vx = -ph.vx * ph.bounce; }
+                    if (nx > 99) { nx = 99; ph.vx = -ph.vx * ph.bounce; }
+                    if (ny < 1)  { ny = 1;  ph.vy = -ph.vy * ph.bounce; }
+                    if (ny > 99) { ny = 99; ph.vy = -ph.vy * ph.bounce; }
                 }
 
                 pitchX = nx; pitchY = ny;
@@ -1515,16 +1512,30 @@ class MatchFlow {
     // Returns { apex: {x,y}, baseL: {x,y}, baseR: {x,y} } in PITCH coords,
     // or null if the player has no visual yet. Length and half-width default
     // to 30 / 15 pitch units (a 60°-ish cone reaching well into the next zone).
-    _visionCone(id, length = 30, halfWidth = 15) {
+    // The direction a player is facing (radians, pitch frame). The ball carrier
+    // uses his tracked facing angle; everyone else watches the play (faces the
+    // ball); fallback is his attacking goal.
+    _coneFacing(id) {
+        const w = this._walker;
+        if (w && w.currentCarrier === id && w._facing && typeof w._facing[id] === 'number') {
+            return w._facing[id];
+        }
+        const b = this._ballPos(); const v = this._vis(id);
+        if (b && v) return Math.atan2(b.y - v.pitchY, b.x - v.pitchX);
+        return id < 100 ? 0 : Math.PI;
+    }
+
+    // A ~150° vision wedge centred on the player's facing, as a fan polygon.
+    _visionCone(id, length = 24) {
         const v = this._vis(id);
         if (!v) return null;
-        const team   = id < 100 ? 'player' : 'cpu';
-        const dir    = team === 'player' ? 1 : -1;     // attacking +x / −x
-        const apex   = { x: v.pitchX, y: v.pitchY };
-        const baseX  = v.pitchX + dir * length;
-        const baseL  = { x: baseX, y: v.pitchY - halfWidth };
-        const baseR  = { x: baseX, y: v.pitchY + halfWidth };
-        return { apex, baseL, baseR, length, halfWidth, dir };
+        const f = this._coneFacing(id);
+        const half = 75 * Math.PI / 180;               // 150° total
+        const apex  = { x: v.pitchX, y: v.pitchY };
+        const baseL = { x: v.pitchX + Math.cos(f - half) * length, y: v.pitchY + Math.sin(f - half) * length };
+        const baseM = { x: v.pitchX + Math.cos(f) * length * 1.04, y: v.pitchY + Math.sin(f) * length * 1.04 };
+        const baseR = { x: v.pitchX + Math.cos(f + half) * length, y: v.pitchY + Math.sin(f + half) * length };
+        return { apex, baseL, baseM, baseR };
     }
 
     // Is point (px,py) inside the cone of `carrierId`? Cone is checked by
@@ -1585,8 +1596,10 @@ class MatchFlow {
         }
         const host = this._coneHost;
 
+        // Vision cone is a DECISION PARAMETER (blind-pass logic), not a drawn
+        // overlay — only render when debug is on.
         if (!debug) {
-            if (host.firstChild) host.textContent = '';   // empty out
+            if (host.firstChild) host.textContent = '';
             host.style.display = 'none';
             return;
         }
@@ -1600,12 +1613,13 @@ class MatchFlow {
             if (!cone) continue;
             const apex = this.pitch.getPixelCoords(cone.apex.x, cone.apex.y);
             const bL   = this.pitch.getPixelCoords(cone.baseL.x, cone.baseL.y);
+            const bM   = this.pitch.getPixelCoords(cone.baseM.x, cone.baseM.y);
             const bR   = this.pitch.getPixelCoords(cone.baseR.x, cone.baseR.y);
             const poly = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
-            poly.setAttribute('points', `${apex.x},${apex.y} ${bL.x},${bL.y} ${bR.x},${bR.y}`);
-            poly.setAttribute('fill',  id < 100 ? 'rgba(96,165,250,0.10)' : 'rgba(252,165,165,0.10)');
-            poly.setAttribute('stroke', id < 100 ? 'rgba(96,165,250,0.45)' : 'rgba(252,165,165,0.45)');
-            poly.setAttribute('stroke-width', '0.6');
+            poly.setAttribute('points', `${apex.x},${apex.y} ${bL.x},${bL.y} ${bM.x},${bM.y} ${bR.x},${bR.y}`);
+            poly.setAttribute('fill',  id < 100 ? 'rgba(96,165,250,0.07)' : 'rgba(252,165,165,0.07)');
+            poly.setAttribute('stroke', id < 100 ? 'rgba(96,165,250,0.30)' : 'rgba(252,165,165,0.30)');
+            poly.setAttribute('stroke-width', '0.5');
             poly.style.pointerEvents = 'none';
             host.appendChild(poly);
         }
@@ -2824,7 +2838,7 @@ class MatchFlow {
 
     // ─── Event handlers ───────────────────────────────────────────────────────────
 
-    _evPass({ passer, receiver, team, x, y, lofted = false }) {
+    _evPass({ passer, receiver, team, x, y, lofted = false, blind = false }) {
         if (!team) return;
 
         // Prefer players near the event zone (x,y) when picking a passer/receiver if the
@@ -2922,6 +2936,10 @@ class MatchFlow {
         // point (the first-touch spot), so they meet — the ball is NOT played
         // to where the receiver was standing while he steps off elsewhere.
         const touch = this._firstTouchTarget(recvId, rv, team);
+        if (blind) {                 // played without facing — looser placement
+            touch.x = this._clamp(touch.x + (Math.random() - 0.5) * 7);
+            touch.y = this._clamp(touch.y + (Math.random() - 0.5) * 7);
+        }
         const ballDist  = Math.hypot(touch.x - pv.pitchX, touch.y - pv.pitchY);
         // Loft ONLY a genuine long ball (a longPass decision) that is also far.
         // A short/medium pass — or any through ball — stays a DRIVEN GROUND ball
@@ -3749,14 +3767,33 @@ class MatchFlow {
                     friction: 22,
                     stopAtPitchExit: true,
                 });
+            } else if (outcome === 'goal' && walker?.shootPhysical) {
+                // GOAL — a DRIVEN strike that passes THROUGH the goal into the
+                // net, not a lob that lands on the line (the key difference from
+                // a long pass, which is a symmetric parabola to a ground spot).
+                // Aim past the line, near-flat and fast, with an optional curl
+                // (Magnus) for a bending finish. The goal-mouth absorber stops
+                // it in the net.
+                const goalLineX = team === 'player' ? 100 : 0;
+                const sdir = team === 'player' ? 1 : -1;
+                const sInfo = this._playerInfo?.[shooter] || {};
+                const curveAttr = sInfo.curve ?? sInfo.technique ?? 55;
+                const curl = (Math.random() - 0.5) * (curveAttr / 100) * 9;   // sideways bend
+                walker.placeBall(ox, oy);
+                walker.shootPhysical(goalLineX + sdir * 4, this._clamp(flightTo.y), {
+                    power: Math.max(62, shotMps * 4.7),
+                    height: 0.18,            // driven, near-flat — not a lob
+                    friction: 11,            // low → keeps pace through the goal
+                    curl,
+                    bounce: 0.2,
+                    stopAtPitchExit: false,
+                    goalMouth: { side: team === 'player' ? 'right' : 'left', yMin: 44, yMax: 56 },
+                });
             } else {
-                // Driven low for on-target, slightly more for "wide"
-                // that stays low. arcH tuning preserved.
-                const shotArcH = outcome === 'goal'   ? 0.5
-                              : outcome === 'saved'  ? 0.45
-                              : outcome === 'parried'? 0.45
-                              : outcome === 'blocked'? 0.30
-                              :                        0.6;
+                // Saved / parried / blocked — a DRIVEN shot to the precise reach
+                // point of the keeper/blocker. Flat (low arc), so it reads as a
+                // strike to be stopped, not a floated ball.
+                const shotArcH = outcome === 'blocked' ? 0.10 : 0.18;
                 this._animBall(flightTo.x, flightTo.y, shotMs, true, shotArcH);
             }
             // Shooter follow-through — small drift in the shot

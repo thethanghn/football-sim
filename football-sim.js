@@ -136,6 +136,7 @@ class V5Walker {
         this.halfTimeFired = false;
         this.lastSubCheck = 0;
         this.recoveryGraceUntil = {};
+        this._facing = {};   // carrier orientation: +1 forward, -1 back to goal
         // Single-writer guard: the current legitimate move source ('agent' |
         // 'deadball' | null) plus an 'event'-animation depth counter.
         // _debugWrites=true logs any un-declared (puppet) move. See movePlayer.
@@ -758,13 +759,15 @@ class V5Walker {
     // `vision` attribute, so high-vision players literally see more
     // candidates to evaluate; low-vision players have tunnel-vision
     // and miss the wide / behind options.
-    _visionConeFor(carrier, pos, side, scanMode = false) {
-        const dir = side === 'player' ? +1 : -1;
-        // Scan-mode: own-half + unpressed. Wide-open survey of the
-        // attacking direction — gives access to long-ball options
-        // (CM / forward / opposite flank) regardless of vision attr.
+    _visionConeFor(carrier, pos, side, scanMode = false, facing = 1) {
+        const attack = side === 'player' ? +1 : -1;
+        // The cone points where the player FACES (attack × facing): forward by
+        // default, but toward his own goal when he's received back-to-goal.
+        const dir = attack * facing;
+        // Scan-mode: own-half + unpressed. Wide-open survey (he has time to look
+        // around), regardless of facing.
         if (scanMode) {
-            return { apex: pos, dir, length: 100, halfWidth: 45 };
+            return { apex: pos, dir: attack, length: 100, halfWidth: 45 };
         }
         const vision = carrier?.vision ?? 60;
         return {
@@ -814,6 +817,7 @@ class V5Walker {
         const slotBase = side === 'player' ? 0 : 100;
         const carrier = this._playerFromSlot(carrierId);
         const radius = this._perceptionRadius(carrier, scanMode);
+        const dir = side === 'player' ? 1 : -1;   // attacking direction
         const out = [];
         for (let i = 1; i < onField.length; i++) {  // skip GK
             const id = slotBase + i;
@@ -821,7 +825,12 @@ class V5Walker {
             const pos = this._getPos(id);
             if (!pos) continue;
             const dist = Math.hypot(pos.x - cone.apex.x, pos.y - cone.apex.y);
-            if (dist > radius) continue;
+            // SEE EVERYONE: a football pitch is small enough that a player can
+            // see all his team-mates. Perception no longer gates by distance —
+            // every team-mate is an option. What varies is whether he's FACING
+            // them: a target inside his vision cone is a normal pass; one
+            // outside is a BLIND pass (less accurate + riskier — handled in
+            // decideV5). `inCone` records that for downstream use.
             out.push({
                 id, player: onField[i], pos, dist,
                 inCone: this._inCone(pos, cone),
@@ -911,13 +920,21 @@ class V5Walker {
         const ownHalf = side === 'player' ? pos.x < 50 : pos.x > 50;
         const scanMode = ownHalf && pressure > 12;
 
-        const cone = this._visionConeFor(carrier, pos, side, scanMode);
+        // ORIENTATION as an ANGLE (radians, pitch frame: 0 = +x toward x=100).
+        // Set on reception toward the passer; defaults to facing his attacking
+        // goal. The cone points roughly where he faces.
+        const attackAngle = dir > 0 ? 0 : Math.PI;
+        const fAngle = this._facing?.[carrierId] ?? attackAngle;
+        ctx.facing = fAngle;
+        const facingSign = Math.cos(fAngle - attackAngle) >= 0 ? 1 : -1;
+
+        const cone = this._visionConeFor(carrier, pos, side, scanMode, facingSign);
         const teammates = this._perceiveTeammates(carrierId, cone, scanMode);
         const opponents = this._perceiveOpponents(carrierId, cone, scanMode);
 
         const candidates = [
             ...this._candidatesShortPass(carrier, pos, ctx, teammates, pressure, carrierId),
-            ...this._candidatesLongPass(carrier, pos, ctx, teammates, carrierId),
+            ...this._candidatesLongPass(carrier, pos, ctx, teammates, carrierId, pressure),
             ...this._candidatesThroughBall(carrier, pos, ctx, teammates, carrierId),
             ...this._candidatesDribble(carrier, pos, ctx, opponents, carrierId),
             ...this._candidatesCarry(carrier, pos, ctx, opponents, carrierId),
@@ -926,6 +943,30 @@ class V5Walker {
             ...this._candidateBackPassGK(carrier, pos, ctx, pressure, carrierId),
             this._candidateHold(carrier, pos, ctx),
         ];
+
+        // Cost of acting toward a target depends on the angle from his facing:
+        //   • PASS to a target INSIDE the ~150° vision cone (≤75°) → normal.
+        //   • PASS to a target OUTSIDE it → a BLIND pass: no turn (he plays it
+        //     first-time / round his body) but LESS ACCURATE + riskier. Penalty
+        //     grows the further behind and the more pressed he is; flagged so
+        //     execution scatters it.
+        //   • CARRY / DRIBBLE / SHOT → he must FACE where he drives/shoots, so
+        //     these pay the TURN cost (time spent in execute, risk en route).
+        const VISION_HALF = 75 * Math.PI / 180;     // 1.309 rad → 150° cone
+        const pressedTurn = Math.max(0, (6 - pressure) / 6);
+        const needsFacing = (e) => e === 'carry' || e === 'dribble' || e === 'shot';
+        for (const c of candidates) {
+            if (!c || !c.target || c.event === 'hold' || c.event === 'turn') continue;
+            const dirTo = Math.atan2(c.target.y - pos.y, c.target.x - pos.x);
+            const delta = Math.abs(this._angleDiff(dirTo, fAngle));   // 0..π
+            if (needsFacing(c.event)) {
+                c.EV = (c.EV ?? 0) - (delta / Math.PI) * (0.05 + pressedTurn * 0.10);
+            } else if (delta > VISION_HALF) {
+                const beyond = (delta - VISION_HALF) / (Math.PI - VISION_HALF);  // 0..1
+                c.EV = (c.EV ?? 0) - beyond * (0.06 + pressedTurn * 0.10);
+                c.blind = true;
+            }
+        }
 
         const chosen = this._softmaxPickV5(candidates, carrier);
 
@@ -1007,6 +1048,17 @@ class V5Walker {
         const valueSuccess = xtValue(resultPos.x, resultPos.y, side);
         const valueFailure = xtValue(resultPos.x, resultPos.y, oppSide);
         return successProb * valueSuccess - (1 - successProb) * valueFailure;
+    }
+
+    // Possession-retention value of a SAFE pass when the carrier is pressed.
+    // `pressure` is the nearest-opponent distance (small = pressed). A safe,
+    // high-completion outlet (e.g. a free centre-back) is worth keeping under
+    // pressure — this lifts it above the keeper (which only gets a smaller,
+    // last-resort version of the same bonus), so the carrier recycles to a
+    // free, higher defender rather than always dropping it to the GK.
+    _safeOutletBonus(pressure, successProb) {
+        const pressed = Math.max(0, (6 - (pressure ?? 99)) / 6);   // 1 at 0u … 0 at ≥6u
+        return pressed * 0.06 * (successProb ?? 0);
     }
 
     // ─── Geometric lane analysis (V5) ────────────────────────────
@@ -1100,7 +1152,8 @@ class V5Walker {
             const interceptP = this._aggInterceptProb(lp);
             const successProb = clamp(1 - skillErr - distErr - interceptP, 0.25, 0.99);
             const EV = this._evFromPositions(t.pos, ctx.side, ctx.oppSide, successProb)
-                     + this._zoneExploitBonus(carrier, t.pos, ctx);   // high-vision: exploit thin zones
+                     + this._zoneExploitBonus(carrier, t.pos, ctx)     // high-vision: exploit thin zones
+                     + this._safeOutletBonus(pressure, successProb);   // retain possession under pressure
             out.push({
                 event: 'shortPass', target: t.pos, receiverId: t.id,
                 successProb, EV, pursuers: lp.length,
@@ -1111,7 +1164,7 @@ class V5Walker {
     }
 
     // ── Long pass ───────────────────────────────────────────────
-    _candidatesLongPass(carrier, pos, ctx, teammates, carrierId) {
+    _candidatesLongPass(carrier, pos, ctx, teammates, carrierId, pressure) {
         const out = [];
         for (const t of teammates) {
             if (t.dist <= 18 || t.dist > 40) continue;
@@ -1126,7 +1179,8 @@ class V5Walker {
             const interceptP = this._aggInterceptProb(lp);
             const successProb = clamp(1 - skillErr - distErr - interceptP, 0.20, 0.92);
             const EV = this._evFromPositions(t.pos, ctx.side, ctx.oppSide, successProb)
-                     + this._zoneExploitBonus(carrier, t.pos, ctx);   // high-vision: exploit thin zones
+                     + this._zoneExploitBonus(carrier, t.pos, ctx)     // high-vision: exploit thin zones
+                     + this._safeOutletBonus(pressure, successProb);   // retain possession under pressure
             out.push({
                 event: 'longPass', target: t.pos, receiverId: t.id,
                 successProb, EV, pursuers: lp.length,
@@ -1386,13 +1440,13 @@ class V5Walker {
             0.30, 0.985,
         );
         const baseEV = this._evFromPositions(gkPos, ctx.side, ctx.oppSide, successProb);
-        // Retention worth of a safe recycle — ONLY when genuinely pressed.
-        // `pressure` is the nearest-opponent DISTANCE (small = pressed), so the
-        // bonus must rise as it SHRINKS: full within ~1u, gone by ~6u. (It was
-        // inverted before — rewarding a back-pass when the carrier was free,
-        // which made them recycle to the keeper far too often.)
+        // Retention worth of a safe recycle — ONLY when genuinely pressed, and
+        // SMALL: the keeper is the LAST-resort outlet. A back pass to a free
+        // centre-back (closer, higher, safer) should win over this — it's a
+        // normal short/long-pass candidate with a higher EV. Keep this bonus
+        // low enough that the GK is chosen only when no free defender is on.
         const pressedness = clamp((6 - pressure) / 6, 0, 1);
-        const retention = pressedness * 0.06 * successProb;
+        const retention = pressedness * 0.02 * successProb;
         const EV = baseEV + retention;
         return [{
             event: dist > 18 ? 'longPass' : 'shortPass',
@@ -1400,6 +1454,78 @@ class V5Walker {
             successProb, EV, pursuers: lp.length,
             reason: `pass back to keeper${lp.length ? ` (${lp.length} in lane)` : ''}`,
         }];
+    }
+
+    // ── Turn (to face forward) ──────────────────────────────────
+    // Only offered when back-to-goal. Reorients to face the opponent goal,
+    // unlocking forward play next beat. Worth more the higher up the pitch and
+    // the more composed/agile the player; risky (worth less) under pressure —
+    // a defender can nick it during the turn (resolved in execTurn).
+    _candidateTurn(carrier, pos, ctx, pressure) {
+        const advance = ctx.side === 'player' ? pos.x : 100 - pos.x;   // 0..100 toward opp goal
+        const agility = carrier.agility ?? carrier.balance ?? 55;
+        const composure = carrier.composure ?? 55;
+        const turnSkill = (agility + composure) / 200;                 // 0..1
+        const pressed = Math.max(0, (6 - pressure) / 6);               // 1 pressed .. 0 free
+        // Value of being able to attack forward (rises up the pitch); risk
+        // subtracts under pressure for a clumsy turner.
+        const base = 0.08 + advance / 100 * 0.12;
+        const risk = pressed * (1 - turnSkill) * 0.20;
+        const EV = base * (0.6 + turnSkill * 0.4) - risk;
+        return {
+            event: 'turn',
+            target: { x: pos.x, y: pos.y },
+            successProb: clamp(1 - pressed * (1 - turnSkill) * 0.55, 0.3, 0.98),
+            EV,
+            reason: 'turn to face goal',
+        };
+    }
+
+    // Set a player's facing on reception: he turns to meet the ball, so he
+    // faces TOWARD where it came from. A build-up ball from behind → back to
+    // goal; a ball from ahead → facing forward. (+1 forward, -1 back.)
+    // Normalised signed angle difference a−b in [−π, π].
+    _angleDiff(a, b) { return Math.atan2(Math.sin(a - b), Math.cos(a - b)); }
+
+    // Facing on reception: he turns to meet the ball, so he faces TOWARD where
+    // it came from — stored as an angle (radians, pitch frame).
+    _setFacing(receiverId, fromX, fromY) {
+        const rp = this._getPos(receiverId);
+        if (!rp) return;
+        (this._facing || (this._facing = {}))[receiverId] =
+            Math.atan2((fromY ?? rp.y) - rp.y, fromX - rp.x);
+    }
+
+    // Rotate to FACE the action's target before executing. Turn time ∝ the
+    // angle to turn (a back pass ≈ 180° takes far longer than a side pass),
+    // scaled by agility, and spent over the minor ticks (await). He is exposed
+    // during the turn — a closing defender can nick it (contact-duel reach
+    // race). Returns a duration if dispossessed mid-turn (action aborts), else
+    // null. Sets facing to the target direction on success.
+    async _turnToTarget(decision) {
+        const carrierId = this.currentCarrier;
+        const t = decision && decision.target;
+        const pos = this._getPos(carrierId);
+        if (!t || !pos) return null;
+        const dir = carrierId < 100 ? 1 : -1;
+        const cur = this._facing?.[carrierId] ?? (dir > 0 ? 0 : Math.PI);
+        const dirTo = Math.atan2(t.y - pos.y, t.x - pos.x);
+        const delta = Math.abs(this._angleDiff(dirTo, cur));   // 0..π
+        if (delta < 0.40) {   // ~23° — negligible, no real turn
+            (this._facing || (this._facing = {}))[carrierId] = dirTo;
+            return null;
+        }
+        const carrier = this._playerFromSlot(carrierId);
+        const agility = carrier?.agility ?? carrier?.balance ?? 55;
+        const turnRate = (Math.PI / 640) * (0.75 + agility / 100 * 0.5);  // rad/base-ms
+        const baseMs = delta / turnRate;                                   // ~213ms (60°) .. ~640ms (180°)
+        const flow = this.sim.matchFlow;
+        const wallMs = flow?._ms ? flow._ms(baseMs) : baseMs;
+        const duel = await this._carrierContactDuel(carrierId, 0, wallMs, false);
+        if (duel != null) return duel;     // caught turning
+        (this._facing || (this._facing = {}))[carrierId] = dirTo;   // now aligned
+        await new Promise(res => setTimeout(res, wallMs));           // the turn takes time
+        return null;
     }
 
     // ── Hold ────────────────────────────────────────────────────
@@ -1479,6 +1605,7 @@ class V5Walker {
       flowRef?._suspendAutoMovers?.();
       this._carrierBusy = false;
       this._deadball = false;   // fresh match — not in a set-piece
+      this._facing = {};        // fresh match — everyone faces forward
 
       // ── Independent clock tick (Phase 6) ───────────────────────
       // Match-time is no longer driven by event durations. A separate
@@ -1892,6 +2019,15 @@ class V5Walker {
     // ── Action execution dispatcher ─────────────────────────────
     // Returns the action's duration in ms (added to match clock).
     async execute(decision) {
+      // Rotate to face the target FIRST only for actions that need to be aimed
+      // with the body — carry, dribble, shot. Passes can be played blind (no
+      // turn) at reduced accuracy (see decideV5 / the blind flag), so they are
+      // not gated on a turn. Time ∝ angle, exposed to a tackle, aborts if lost.
+      if (decision && decision.target &&
+          (decision.event === "carry" || decision.event === "dribble" || decision.event === "shot")) {
+        const lost = await this._turnToTarget(decision);
+        if (lost != null) return lost;
+      }
       switch (decision.event) {
         case "shortPass":   return this.execPass(decision, false);
         case "longPass":    return this.execPass(decision, true);
@@ -1900,9 +2036,29 @@ class V5Walker {
         case "carry":       return this.execCarry(decision);
         case "cross":       return this.execCross(decision);
         case "shot":        return this.execShot(decision);
+        case "turn":        return this.execTurn(decision);
         case "hold":        return this.execHold(decision);
         default:            return 1000;
       }
+    }
+
+    // Turn to face the opponent goal. Costs a beat and is risky under pressure
+    // — a defender can nick it during the turn (reuses the contact-duel reach
+    // race). On success the carrier faces forward, unlocking attacking play.
+    async execTurn(decision) {
+      const carrierId = this.currentCarrier;
+      const carrier = this._playerFromSlot(carrierId);
+      if (!carrier) return 400;
+      const flow = this.sim.matchFlow;
+      const turnMs = flow?._ms ? flow._ms(420) : 420;
+      const duel = await this._carrierContactDuel(carrierId, 0, turnMs, false);
+      if (duel != null) return duel;                          // nicked mid-turn
+      (this._facing || (this._facing = {}))[carrierId] = 1;   // now facing forward
+      this.sim.addEvent?.(
+        `\u{1F504} <b class="ev-name">${carrier.name}</b> turns to face goal.`,
+        "pass", carrierId < 100 ? "player" : "cpu", "low",
+      );
+      return 500;
     }
 
     // Possession-tree recorder. Called from the walker loop after
@@ -2571,7 +2727,7 @@ class V5Walker {
         "pass", team,
       );
       const emitP = this._animate("_evPass", {
-        passer: carrierId, receiver: receiverId, team, lofted: isLong,
+        passer: carrierId, receiver: receiverId, team, lofted: isLong, blind: !!decision.blind,
       });
       // ── PHASE A: real-time flight ──────────────────────────────
       // Watch the ball travel and let a body that actually reaches it decide
@@ -2586,6 +2742,7 @@ class V5Walker {
         this.sim._addStat(carrier, "passesCompleted");
         this.currentCarrier = receiverId;
         this.sim._attackTeam = team;
+        { const pp = this._getPos(carrierId); this._setFacing(receiverId, pp?.x ?? 50, pp?.y ?? 50); }  // faces the passer
         return isLong ? 2200 : 1400;
       }
 
@@ -2699,7 +2856,7 @@ class V5Walker {
       const skill = ((carrier.passing || 55) + (carrier.technique || carrier.passing || 55)) / 2;
       // Scatter radius: ~12% of distance for an average kicker, ~8% great,
       // ~16% poor. (skill 90 → ×0.076, 55 → ×0.132, 40 → ×0.156.)
-      const scatterR = Math.max(2.5, aimDist * (0.22 - skill / 100 * 0.16));
+      const scatterR = Math.max(2.5, aimDist * (0.22 - skill / 100 * 0.16)) * (decision.blind ? 1.7 : 1);
       const ang = Math.random() * Math.PI * 2;
       const rr = scatterR * (0.4 + 0.6 * Math.random());
       const lx = Math.max(-3, Math.min(103, tgt.x + Math.cos(ang) * rr));
@@ -12387,14 +12544,20 @@ class FootballSimulator {
   // with isOnField:true; outgoing keeps its original reference on the
   // bench so its stats survive intact.
   _executeAutoSub(playerOut, playerIn, reason, minute) {
-    const outIndex = this.playerTeam.onField.findIndex(
-      (p) => p?.id === playerOut.id,
-    );
+    // Identity-first lookup — see confirmSubstitution for why an id
+    // search alone is unsafe (non-unique player ids).
+    let outIndex = this.playerTeam.onField.indexOf(playerOut);
+    if (outIndex === -1) {
+      outIndex = this.playerTeam.onField.findIndex(
+        (p) => p?.id === playerOut.id,
+      );
+    }
     if (outIndex === -1) return;
     this.playerTeam.onField[outIndex] = { ...playerIn, isOnField: true };
-    const inIndex = this.playerTeam.bench.findIndex(
-      (p) => p.id === playerIn.id,
-    );
+    let inIndex = this.playerTeam.bench.indexOf(playerIn);
+    if (inIndex === -1) {
+      inIndex = this.playerTeam.bench.findIndex((p) => p?.id === playerIn.id);
+    }
     if (inIndex !== -1) this.playerTeam.bench[inIndex] = playerOut;
     playerOut.position = playerOut.naturalPosition || playerOut.position;
     this._clearStarterAdjustments(playerOut);
@@ -14375,9 +14538,10 @@ class FootballSimulator {
     });
   }
 
-  // ─── Search view (right pane, three tabs) ──────────────────────
-  // Three tabs:
+  // ─── Search view (right pane tabs) ─────────────────────────────
+  // Tabs:
   //   - Players: free-agent pool (GameStorage.loadFreeAgents)
+  //   - Favourite: saved player watchlist
   //   - Clubs:   every league club (click → visit clubhouse)
   //   - Nations: SEA_NATIONS reference list
   // Tab state lives on the instance (`_searchTab`) so re-entering
@@ -14403,8 +14567,123 @@ class FootballSimulator {
     });
 
     if (active === "players") this._renderSearchPlayers(body);
+    else if (active === "favourites") this._renderSearchFavourites(body);
     else if (active === "clubs") this._renderSearchClubs(body);
     else this._renderSearchNations(body);
+  }
+
+  _playerFavouriteKey(player, opts = {}) {
+    if (opts.favouriteKey) return opts.favouriteKey;
+    if (!player) return "";
+    const clubInfo = opts.sellingClub
+      ? {
+          name: this._clubTransferName(opts.sellingClub),
+          kind: opts.sellingClubScope || "league",
+        }
+      : opts.clubName
+        ? { name: opts.clubName, kind: opts.clubKind || "league" }
+        : opts.canOfferContract
+          ? { name: "Free agent", kind: "free" }
+          : this._resolvePlayerClub(player) || {};
+    return [
+      clubInfo.kind || "unknown",
+      clubInfo.name || "",
+      player.id ?? "",
+      player.name || "",
+    ].join("::");
+  }
+
+  _favouriteSnapshot(player, opts = {}) {
+    const clubInfo = opts.sellingClub
+      ? {
+          name: this._clubTransferName(opts.sellingClub),
+          kind: opts.sellingClubScope || "league",
+        }
+      : opts.clubName
+        ? { name: opts.clubName, kind: opts.clubKind || "league" }
+        : opts.canOfferContract
+          ? { name: "Free agent", kind: "free" }
+          : this._resolvePlayerClub(player) || {};
+    return {
+      key: this._playerFavouriteKey(player, opts),
+      playerId: player.id ?? null,
+      name: player.name || "",
+      clubName: clubInfo.name || "",
+      clubKind: clubInfo.kind || "unknown",
+      player: { ...player },
+      addedDate:
+        (typeof GameStorage !== "undefined" && GameStorage.loadCurrentDate?.()) ||
+        new Date().toISOString().slice(0, 10),
+    };
+  }
+
+  _loadFavouritePlayers() {
+    return typeof GameStorage !== "undefined"
+      ? GameStorage.loadFavouritePlayers?.() || []
+      : [];
+  }
+
+  _saveFavouritePlayers(entries) {
+    if (typeof GameStorage === "undefined") return;
+    GameStorage.saveFavouritePlayers?.(entries || []);
+  }
+
+  _isPlayerFavourited(player, opts = {}) {
+    const key = this._playerFavouriteKey(player, opts);
+    if (!key) return false;
+    return this._loadFavouritePlayers().some((entry) => entry?.key === key);
+  }
+
+  _togglePlayerFavourite(player, opts = {}) {
+    const key = this._playerFavouriteKey(player, opts);
+    if (!key) return false;
+    const existing = this._loadFavouritePlayers();
+    const idx = existing.findIndex((entry) => entry?.key === key);
+    if (idx >= 0) {
+      existing.splice(idx, 1);
+      this._saveFavouritePlayers(existing);
+      return false;
+    }
+    existing.push(this._favouriteSnapshot(player, opts));
+    this._saveFavouritePlayers(existing.slice(-200));
+    return true;
+  }
+
+  _resolveFavouritePlayer(entry) {
+    if (!entry?.key) return null;
+    const pools = [];
+    (this.playerTeam?.players || []).forEach((player) =>
+      pools.push({ player, club: this.playerTeam, scope: "own", own: true }),
+    );
+    this._collectAllPlayers().forEach((rec) => pools.push(rec));
+    this._searchFreeAgentPool().forEach((player) =>
+      pools.push({ player, club: null, scope: "free" }),
+    );
+    const resolved = pools.find((rec) => {
+      const opts = rec.own
+        ? {}
+        : rec.club
+        ? {
+            sellingClub: rec.club,
+            sellingClubScope: rec.scope || "league",
+          }
+        : { canOfferContract: true };
+      return this._playerFavouriteKey(rec.player, opts) === entry.key;
+    });
+    if (resolved) return resolved;
+    return {
+      player: {
+        ...(entry.player || {}),
+        id: entry.playerId,
+        name: entry.name,
+        clubName: entry.clubName || entry.player?.clubName || "",
+        overall: entry.player?.overall || entry.overall || 60,
+      },
+      club: null,
+      scope: entry.clubKind || "unknown",
+      favouriteKey: entry.key,
+      stale: true,
+    };
   }
 
   // Transfer-list helpers used by Search → Players and the match-day
@@ -14605,8 +14884,9 @@ class FootballSimulator {
       if (!club || club.isUserClub || !Array.isArray(club.players)) return;
       for (const player of club.players) {
         if (!player || player.isGhost || player.id == null) continue;
-        if (seen.has(player.id)) continue;
-        seen.add(player.id);
+        const key = `${scope || "club"}::${this._clubTransferName(club)}::${player.id}::${player.name || ""}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
         out.push({ player, club, scope });
       }
     };
@@ -14697,7 +14977,11 @@ class FootballSimulator {
   // shell (tabs + filter bar) once; the results list re-renders on its
   // own so typing in the filter bar never loses input focus.
   _renderSearchPlayers(body) {
-    const mode = this._searchPlayersMode || "all";
+    const mode =
+      this._searchPlayersMode && this._searchPlayersMode !== "favourite"
+        ? this._searchPlayersMode
+        : "all";
+    this._searchPlayersMode = mode;
     if (!this._searchFilters) this._searchFilters = {};
     this._searchPlayersBody = body;
     this._searchDisplayCache = null; // fresh pool on (re-)entry / tab switch
@@ -14741,6 +15025,36 @@ class FootballSimulator {
     this._renderSearchPlayerList();
   }
 
+  _renderSearchFavourites(body) {
+    if (!this._searchFilters) this._searchFilters = {};
+    this._searchPlayersBody = body;
+    this._searchPlayersMode = "favourite";
+    this._searchDisplayCache = null;
+    body.innerHTML =
+      this._searchFilterBarHTML(this._searchFilters) +
+      `<div class="ch-pf-results"></div>`;
+    body.querySelectorAll("[data-pf]").forEach((el) => {
+      const evt = el.tagName === "SELECT" ? "change" : "input";
+      el.addEventListener(evt, () => {
+        const k = el.dataset.pf;
+        const raw = el.value.trim();
+        if (k === "name" || k === "pos" || k === "nation") {
+          this._searchFilters[k] = raw;
+        } else {
+          this._searchFilters[k] = raw === "" ? null : Number(raw);
+        }
+        this._searchPlayersPage = 0;
+        this._renderSearchPlayerList();
+      });
+    });
+    body.querySelector(".ch-pf-clear")?.addEventListener("click", () => {
+      this._searchFilters = {};
+      this._searchPlayersPage = 0;
+      this._renderSearchFavourites(body);
+    });
+    this._renderSearchPlayerList();
+  }
+
   // Re-renders only the results block (count + grid + pager).
   _renderSearchPlayerList() {
     const body = this._searchPlayersBody;
@@ -14753,7 +15067,12 @@ class FootballSimulator {
     // Build (and cache, per mode) the display-record pool.
     if (!this._searchDisplayCache || this._searchDisplayCache.mode !== mode) {
       const records = [];
-      if (mode === "listed") {
+      if (mode === "favourite") {
+        this._loadFavouritePlayers()
+          .map((entry) => this._resolveFavouritePlayer(entry))
+          .filter(Boolean)
+          .forEach((rec) => records.push(rec));
+      } else if (mode === "listed") {
         this._ensureTransferListedMarket().forEach((r) => records.push(r));
       } else {
         if (mode === "all") {
@@ -14770,9 +15089,22 @@ class FootballSimulator {
         return {
           ...p,
           _player: p,
-          _marketType: r.club ? (listed ? "listed" : "club") : "free",
+          _marketType: r.stale
+            ? "favourite"
+            : r.own
+              ? "own"
+            : r.club
+              ? listed
+                ? "listed"
+                : "club"
+              : "free",
           _club: r.club || null,
-          _sellingClubName: r.club ? this._clubTransferName(r.club) : "",
+          _favouriteKey: r.favouriteKey || "",
+          _sellingClubName: r.club
+            ? this._clubTransferName(r.club)
+            : r.stale
+              ? r.player?.clubName || ""
+              : "",
           _sellingClubScope: r.scope || (r.club ? "league" : "free"),
           _askingPrice: listed ? p.transferListed.askingPrice || est : 0,
           _estValue: est,
@@ -14835,16 +15167,18 @@ class FootballSimulator {
     const cellHtml = (p, [key, _lbl, group]) => {
       if (group === "id") {
         if (key === "num")
-          return `<span class="csc-num">${p._marketType === "listed" ? "TL" : (p.number ?? "-")}</span>`;
+          return `<span class="csc-num">${p._marketType === "listed" ? "TL" : p._marketType === "favourite" ? "★" : (p.number ?? "-")}</span>`;
         if (key === "name") {
           const flag = p.flag ? `<span class="csc-flag">${p.flag}</span>` : "";
           const status = this._playerStatusIcons(p);
           let sub = "";
-          if (p._marketType === "listed" && p._sellingClubName)
+          if (p._marketType === "favourite" && p._sellingClubName)
+            sub = `<span class="csc-sub">${p._sellingClubName} · saved favourite</span>`;
+          else if (p._marketType === "listed" && p._sellingClubName)
             sub = `<span class="csc-sub">${p._sellingClubName} · Asking £${this._fmtMoney(p._askingPrice || 0)}</span>`;
           else if (p._marketType === "club" && p._sellingClubName)
             sub = `<span class="csc-sub">${p._sellingClubName} · Est £${this._fmtMoney(p._estValue || 0)}</span>`;
-          return `<span class="csc-name player-link" data-player-id="${p.id}" data-market-type="${p._marketType || "free"}" data-club-name="${p._sellingClubName || ""}" data-club-scope="${p._sellingClubScope || ""}">${flag}${p.name}${status}${sub}</span>`;
+          return `<span class="csc-name player-link" data-player-id="${p._searchKey || p.id}" data-market-type="${p._marketType || "free"}" data-club-name="${p._sellingClubName || ""}" data-club-scope="${p._sellingClubScope || ""}">${flag}${p.name}${status}${sub}</span>`;
         }
         if (key === "pos")
           return `<span class="csc-pos">${this._positionDisplay(p)}</span>`;
@@ -14919,7 +15253,10 @@ class FootballSimulator {
     );
 
     // id → display-record lookup for the player-link resolver.
-    this._searchRecById = new Map(sorted.map((p) => [String(p.id), p]));
+    sorted.forEach((p, idx) => {
+      p._searchKey = String(idx);
+    });
+    this._searchRecById = new Map(sorted.map((p) => [p._searchKey, p]));
 
     const headerHtml =
       `<div class="ch-squad-head">` +
@@ -14989,6 +15326,12 @@ class FootballSimulator {
         resolveOptions: (id) => {
           const rec = this._searchRecById.get(String(id));
           if (!rec) return {};
+          if (rec._marketType === "favourite")
+            return {
+              favouriteKey: rec._favouriteKey,
+              clubName: rec._sellingClubName,
+              clubKind: rec._sellingClubScope || "unknown",
+            };
           if (rec._marketType === "free") return { canOfferContract: true };
           if (rec._club)
             return {
@@ -15021,6 +15364,7 @@ class FootballSimulator {
     if (titleEl) titleEl.textContent = player.name;
     body.innerHTML = this._buildPlayerDetailHTML(player, opts);
     this._wirePerformancePagination(player);
+    this._appendFavouritePlayerAction(body, player, opts);
 
     // Show / hide Offer Contract button + wire it.
     if (footer) {
@@ -15061,6 +15405,24 @@ class FootballSimulator {
     // Nation name + "Plays for <club>" are both links.
     this._wireNationLinks(body);
     this._wireClubLinks(body);
+  }
+
+  _appendFavouritePlayerAction(body, player, opts = {}) {
+    if (!body || !player) return;
+    const isFavourited = this._isPlayerFavourited(player, opts);
+    const actionBar = document.createElement("div");
+    actionBar.className = "ch-contract-actions";
+    actionBar.innerHTML = `
+      <button type="button" class="ch-cta-btn ${isFavourited ? "ch-cta-secondary" : "ch-cta-primary"}" id="chFavouritePlayerBtn">
+        ${isFavourited ? "★ Favourited" : "☆ Favourite"}
+      </button>`;
+    body.appendChild(actionBar);
+    actionBar
+      .querySelector("#chFavouritePlayerBtn")
+      ?.addEventListener("click", () => {
+        this._togglePlayerFavourite(player, opts);
+        this._renderPlayerDetailView(player, opts);
+      });
   }
 
   _appendTransferBidAction(body, player, sellingClub, opts = {}) {
@@ -17319,7 +17681,7 @@ class FootballSimulator {
             trainingInjuries.push({
               name: p.name,
               flag: p.flag,
-              days: result.injury.daysRemaining || 0,
+              days: this._injuryDaysDisplay(result.injury),
               description: result.injury.description || "training knock",
             });
           }
@@ -17916,7 +18278,6 @@ class FootballSimulator {
 
   _applySeniorTransferListed(playerId, fee) {
     if (!this.playerTeam || typeof GameStorage === "undefined") return false;
-    if (!this._isTransferWindowOpen(null, this.playerTeam)) return false;
     const idStr = String(playerId);
     const player = (this.playerTeam.players || []).find(
       (p) => String(p.id) === idStr,
@@ -17948,12 +18309,6 @@ class FootballSimulator {
       (p) => String(p.id) === idStr,
     );
     if (!player) return;
-    if (!this._isTransferWindowOpen(null, this.playerTeam)) {
-      alert(
-        `The transfer window is closed. You can list players again from ${this._nextTransferWindowLabel(null, this.playerTeam)}.`,
-      );
-      return;
-    }
     const cooldown = this._playerTransferCooldownInfo(player);
     if (cooldown.blocked) {
       alert(
@@ -20174,6 +20529,11 @@ class FootballSimulator {
       // squad-view section that holds anyone not in the
       // current Starting 11) — the manager promotes them
       // manually from the Tactic view if/when they want.
+      // A signing keeps the id from their old club, which is only
+      // unique within that club — reassign so it can't collide with
+      // an existing squad member (collisions break substitutions and
+      // every other id-keyed lookup).
+      this._ensureUniqueSeniorPlayerId(signed);
       this.playerTeam.players.push(signed);
       if (Array.isArray(this.playerTeam.bench)) {
         this.playerTeam.bench.push(signed);
@@ -20349,8 +20709,12 @@ class FootballSimulator {
       );
       delete signed.transferListed;
 
-      // Move player.
+      // Move player. Reassign the id first — the player keeps the id
+      // from their old club, which is only unique there and can
+      // collide with an existing squad member (collisions break
+      // substitutions and every other id-keyed lookup).
       sellerPlayers.splice(idx, 1);
+      this._ensureUniqueSeniorPlayerId(signed);
       this.playerTeam.players.push(signed);
       if (Array.isArray(this.playerTeam.bench)) {
         this.playerTeam.bench.push(signed);
@@ -20485,6 +20849,10 @@ class FootballSimulator {
         today,
       );
       delete signed.transferListed;
+      // Reassign the id — see the other transfer-in paths: an old
+      // club's id is not unique in the new squad and a collision
+      // breaks substitutions and every id-keyed lookup.
+      this._ensureUniqueSeniorPlayerId(signed);
       this.playerTeam.players.push(signed);
       if (Array.isArray(this.playerTeam.bench)) this.playerTeam.bench.push(signed);
       if (userClub) userClub.players = this.playerTeam.players;
@@ -21165,6 +21533,107 @@ class FootballSimulator {
           ` font-weight="bold" font-size="9" fill="#f0d066" stroke="#7a5e16" stroke-width="0.3">×${titleCount}</text>`;
     }
 
+    // ── Desk name plate — the manager's name engraved in brass,
+    // standing on the LEFT of the desk surface (beside the monitor,
+    // not directly in front of the manager). Font auto-fits the
+    // plate; long names fall back to a horizontal squeeze.
+    const rawName =
+      String((mgr && mgr.name) || "Manager").trim() || "Manager";
+    const plateName = rawName.toUpperCase();
+    const escSvg = (s) =>
+      String(s)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+    const pcx = 67; // plate centre — front-left of the desk surface
+    const pl = 43; // plate left edge
+    const pw = 48; // plate width (right edge clears the monitor)
+    const innerW = pw - 8; // engraving target width
+    const approxW = (f) => plateName.length * f * 0.6;
+    let plateFont = 5.4;
+    if (approxW(plateFont) > innerW) {
+      plateFont = Math.max(3.0, innerW / (plateName.length * 0.6));
+    }
+    const plateFit =
+      approxW(plateFont) > innerW
+        ? ` textLength="${innerW}" lengthAdjust="spacingAndGlyphs"`
+        : "";
+    const namePlate =
+      `<rect x="${pl}" y="87" width="${pw}" height="9" rx="1" fill="#c8a544" stroke="#6f521a" stroke-width="0.8"/>` +
+      `<text x="${pcx}" y="93.4" text-anchor="middle" font-family="Georgia,'Times New Roman',serif"` +
+      ` font-weight="bold" font-size="${plateFont.toFixed(2)}" fill="#241a06"${plateFit}>${escSvg(plateName)}</text>`;
+
+    // ── Hanging photo frame on the wall (replaces the old pennant).
+    // The photo shows one of three flat scenes — the manager
+    // shaking hands, with his family, or playing golf — picked
+    // deterministically from his name so it's stable per save.
+    const guestSkin = "#d49b76";
+    const guestHair = "#9b9a95";
+
+    // Scene 1 — shaking hands with a guest.
+    const sceneHandshake =
+      `<rect x="127" y="8.4" width="46" height="21.4" fill="#aebfce"/>` +
+      `<rect x="127" y="24.4" width="46" height="5.4" fill="#8a99a9"/>` +
+      `<polygon points="134,29.8 134.7,18.6 141,17 147.3,18.6 148,29.8" fill="#33343d"/>` +
+      `<polygon points="152,29.8 152.7,18.6 159,17 165.3,18.6 166,29.8" fill="#2e3a4c"/>` +
+      `<polygon points="141,17 139.2,20 142.8,20" fill="#eef0f3"/>` +
+      `<polygon points="159,17 157.2,20 160.8,20" fill="#eef0f3"/>` +
+      `<polygon points="140.2,17.6 141.8,17.6 141.35,22.6 141,23 140.65,22.6" fill="${kit}"/>` +
+      `<polygon points="158.2,17.6 159.8,17.6 159.35,22.6 159,23 158.65,22.6" fill="#b23b3b"/>` +
+      `<path d="M146.2,19.4 L150,21" stroke="#33343d" stroke-width="2.8" stroke-linecap="round"/>` +
+      `<path d="M153.8,19.4 L150,21" stroke="#2e3a4c" stroke-width="2.8" stroke-linecap="round"/>` +
+      `<ellipse cx="150" cy="21" rx="2.7" ry="2.1" fill="${skin}"/>` +
+      `<circle cx="141" cy="13.8" r="3.2" fill="${skin}"/>` +
+      `<path d="M137.9,13.6 Q138.2,9.6 141,9.5 Q143.8,9.6 144.1,13.6 Q142.5,11.5 141,11.5 Q139.5,11.5 137.9,13.6 Z" fill="${hairCol}"/>` +
+      `<circle cx="159" cy="13.8" r="3.2" fill="${guestSkin}"/>` +
+      `<path d="M155.9,13.6 Q156.2,9.6 159,9.5 Q161.8,9.6 162.1,13.6 Q160.5,11.5 159,11.5 Q157.5,11.5 155.9,13.6 Z" fill="${guestHair}"/>`;
+
+    // Scene 2 — a family photo (manager, partner, child).
+    const sceneFamily =
+      `<rect x="127" y="8.4" width="46" height="21.4" fill="#b3cfe2"/>` +
+      `<rect x="127" y="24" width="46" height="5.8" fill="#76aa5c"/>` +
+      `<polygon points="131,29.8 131.6,18.8 136,17.4 140.4,18.8 141,29.8" fill="#33343d"/>` +
+      `<circle cx="136" cy="14.2" r="3" fill="${skin}"/>` +
+      `<path d="M133,14 Q133.3,10.2 136,10.1 Q138.7,10.2 139,14 Q137.6,12.1 136,12.1 Q134.4,12.1 133,14 Z" fill="${hairCol}"/>` +
+      `<polygon points="157,29.8 157.6,18.8 162,17.4 166.4,18.8 167,29.8" fill="#a85a7a"/>` +
+      `<ellipse cx="162" cy="14" rx="3.9" ry="4.2" fill="#5b4631"/>` +
+      `<circle cx="162" cy="14.4" r="3" fill="${guestSkin}"/>` +
+      `<polygon points="145.6,29.8 146,23 149,21.9 152,23 152.4,29.8" fill="#4f9d52"/>` +
+      `<circle cx="149" cy="19" r="2.5" fill="#e6b089"/>` +
+      `<path d="M146.6,19.2 Q146.9,15.8 149,15.7 Q151.1,15.8 151.4,19.2 Q150,17.6 149,17.6 Q148,17.6 146.6,19.2 Z" fill="#2c2018"/>`;
+
+    // Scene 3 — playing golf (mid-swing, ball + pin flag).
+    const sceneGolf =
+      `<rect x="127" y="8.4" width="46" height="21.4" fill="#a9d2ea"/>` +
+      `<rect x="127" y="21.6" width="46" height="8.2" fill="#6fa84e"/>` +
+      `<line x1="164" y1="29" x2="164" y2="12.5" stroke="#cfcfcf" stroke-width="0.9"/>` +
+      `<polygon points="164,12.7 171,14.6 164,16.5" fill="#cf3b3b"/>` +
+      `<ellipse cx="164" cy="29" rx="2.6" ry="1.1" fill="#3c3c40"/>` +
+      `<polygon points="138.4,29.8 139.6,18.8 143,17.4 146.4,18.8 147.6,29.8" fill="${kit}"/>` +
+      `<path d="M145,18.8 L150,21.4" stroke="${skin}" stroke-width="2.2" stroke-linecap="round"/>` +
+      `<path d="M150,21.4 L160.5,9.5" stroke="#9a9a9a" stroke-width="1.2" stroke-linecap="round"/>` +
+      `<path d="M160.5,9.5 L162.4,11.1" stroke="#cfcfcf" stroke-width="2.4" stroke-linecap="round"/>` +
+      `<circle cx="143" cy="14" r="3.1" fill="${skin}"/>` +
+      `<path d="M139.9,13.8 Q140.2,10 143,9.9 Q145.8,10 146.1,13.8 Q144.6,11.9 143,11.9 Q141.4,11.9 139.9,13.8 Z" fill="${hairCol}"/>` +
+      `<circle cx="133" cy="27.2" r="1.15" fill="#f4f4f4" stroke="#b9b9b9" stroke-width="0.3"/>`;
+
+    const photoScenes = [sceneHandshake, sceneFamily, sceneGolf];
+    const _pfNm = String((mgr && mgr.name) || "Manager");
+    let _pfHash = 9;
+    for (let i = 0; i < _pfNm.length; i++)
+      _pfHash = (_pfHash * 31 + _pfNm.charCodeAt(i)) >>> 0;
+    const photoScene = photoScenes[_pfHash % photoScenes.length];
+
+    const photoFrame =
+      // nail + hanging wires
+      `<circle cx="150" cy="2" r="1" fill="#3a3a42"/>` +
+      `<path d="M150,2.6 L128,5.4 M150,2.6 L172,5.4" stroke="#26262c" stroke-width="0.7"/>` +
+      // frame + cream mat
+      `<rect x="123" y="4.6" width="54" height="29" rx="1.3" fill="#3a2a18" stroke="#1d1209" stroke-width="0.9"/>` +
+      `<rect x="125.6" y="7.2" width="48.8" height="23.8" fill="#dad3c2"/>` +
+      // the photo itself
+      photoScene;
+
     return `
       <svg viewBox="0 0 300 140" xmlns="http://www.w3.org/2000/svg" style="width:100%;display:block;border-radius:8px 8px 0 0;">
         <rect width="300" height="140" fill="#45444f"/>
@@ -21184,11 +21653,11 @@ class FootballSimulator {
         <path d="M275,44.6 L279,44.6 L277,49 Z" fill="#3a3a44"/>
         ${crest}
         ${trophies}
-        <line x1="150" y1="13" x2="150" y2="30" stroke="#5a5963" stroke-width="1.2"/>
-        <polygon points="150,14 172,19 150,24" fill="${kit}" stroke="${ink}" stroke-width="0.5"/>
+        ${photoFrame}
         ${m}
         <rect x="40" y="96" width="220" height="9" rx="1.5" fill="#7a5436"/>
         <rect x="40" y="96" width="220" height="2.4" fill="#8f6643"/>
+        ${namePlate}
         <rect x="48" y="105" width="204" height="31" fill="#5f3f28"/>
         <rect x="48" y="105" width="204" height="31" fill="none" stroke="#3a2716" stroke-width="0.8"/>
         <rect x="92" y="92" width="24" height="4" rx="0.8" fill="#2d2d35"/>
@@ -23684,6 +24153,12 @@ class FootballSimulator {
     if (typeof GameStorage === "undefined" || !Array.isArray(league)) return;
     const entry = this._buildAwardSet(league, sorted, today);
     entry.type = "season";
+    entry.clubAwardsByClub = (league || [])
+      .filter((club) => club?.clubName)
+      .map((club) => ({
+        clubName: club.clubName,
+        awards: this._buildAwardSet(league, sorted, today, club).clubAwards || [],
+      }));
     if (!entry?.seasonKey) return;
     const existing = GameStorage.loadHallOfFame?.() || [];
     const next = existing.filter(
@@ -24095,6 +24570,20 @@ class FootballSimulator {
       .reverse();
     const latest = seasons[0] || null;
     const latestMonth = months[0] || this._buildMonthlyAwardSet(league, sorted, current.date);
+    const focusClubName = focusClub?.clubName || "";
+    const belongsToFocusClub = (award) =>
+      !focusClubName ||
+      award?.clubName === focusClubName ||
+      award?.winner === focusClubName;
+    const latestMonthAwards = (latestMonth?.monthlyAwards || []).filter(belongsToFocusClub);
+    const latestClubEntry = (latest?.clubAwardsByClub || []).find(
+      (entry) => entry?.clubName === focusClubName,
+    );
+    const latestClubAwards = latestClubEntry
+      ? latestClubEntry.awards || []
+      : latest?.clubName === focusClubName
+        ? latest.clubAwards || []
+        : [];
     const rows = (items, empty = "No award data yet.") =>
       items?.length
         ? items
@@ -24120,7 +24609,7 @@ class FootballSimulator {
                             <div class="ch-hof-panel-title">Monthly Awards · ${esc(
                               latestMonth?.title || "Current Month",
                             )}</div>
-                            ${rows(latestMonth?.monthlyAwards || [], "Play matches this month to generate award winners.")}
+                            ${rows(latestMonthAwards, "Play matches this month to generate award winners.")}
                         </div>
                         <div class="ch-hof-panel">
                             <div class="ch-hof-panel-title">Current Tournament Leaders</div>
@@ -24138,7 +24627,7 @@ class FootballSimulator {
                         </div>
                         <div class="ch-hof-panel">
                             <div class="ch-hof-panel-title">Club Hall</div>
-                            ${rows(latest?.clubAwards || [], "Complete a season to induct club award winners.")}
+                            ${rows(latestClubAwards, "Complete a season to induct this club's award winners.")}
                         </div>
                     </div>
                 `;
@@ -31340,6 +31829,9 @@ class FootballSimulator {
     pitch.querySelectorAll(".fm-player-slot").forEach((btn) => {
       const lookup = () =>
         squad.find((pl) => pl?.id === parseInt(btn.dataset.playerId));
+      // Hold the exact onField object so drag/drop swaps by identity,
+      // not by (non-unique) id.
+      btn._playerRef = lookup() || null;
       this._bindClicks(
         btn,
         // Single click — pop the context menu in its
@@ -31351,7 +31843,8 @@ class FootballSimulator {
           const p = lookup();
           if (!p) return;
           const r = btn.getBoundingClientRect();
-          this._showPlayerContextMenu(p, r.right, r.top);
+          // A .fm-player-slot is always a pitch starter.
+          this._showPlayerContextMenu(p, r.right, r.top, true);
         },
         // double click — open details overlay directly
         () => {
@@ -31407,7 +31900,7 @@ class FootballSimulator {
 
   // ─── Player context menu (shown on click of a starting-XI slot) ──────────
 
-  _showPlayerContextMenu(player, clientX, clientY) {
+  _showPlayerContextMenu(player, clientX, clientY, isOnFieldHint) {
     const menu = document.getElementById("playerContextMenu");
     const title = document.getElementById("playerContextMenuTitle");
     if (!menu || !player) return;
@@ -31415,11 +31908,24 @@ class FootballSimulator {
     // Always close any sibling popover first so only one is visible at a time
     this._hideAllPlayerPopovers();
 
-    // Detect whether this is a starter (onField) or a bench player —
-    // bench players don't have meaningful Instructions / Arrow actions.
-    const isOnField = !!this.playerTeam?.onField?.some(
-      (p) => p?.id === player.id,
-    );
+    // Whether this is a starter (onField) or a bench player — bench
+    // players don't have meaningful Instructions / Arrow actions and
+    // must be selectable as the INCOMING side of a substitution.
+    //
+    // The caller knows exactly which list the player came from (a
+    // pitch slot vs a bench row), so it passes that in. We only fall
+    // back to an id search when no hint is given — and even then we
+    // match by object identity first, because player ids are NOT
+    // globally unique (a transferred-in player keeps their old club's
+    // id and can collide with an existing squad member). A pure
+    // id search would mis-detect a benched player as on-field and
+    // make it impossible to sub them back on.
+    const isOnField =
+      typeof isOnFieldHint === "boolean"
+        ? isOnFieldHint
+        : !!this.playerTeam?.onField?.some(
+            (p) => p === player || p?.id === player.id,
+          );
 
     title.textContent = `${player.flag ? player.flag + " " : ""}${player.name} (${player.position})`;
 
@@ -31756,6 +32262,9 @@ class FootballSimulator {
       this._dndPayload = {
         id,
         source,
+        // Exact player object — used by _handleDragDrop so a swap
+        // resolves by identity rather than by (non-unique) id.
+        ref: el._playerRef || null,
         offX: e.clientX - (r.left + r.width / 2),
         offY: e.clientY - (r.top + r.height / 2),
       };
@@ -31785,7 +32294,11 @@ class FootballSimulator {
       if (!this._dndPayload) return;
       const dstId = parseInt(el.dataset.playerId);
       const dst = source;
-      this._handleDragDrop(this._dndPayload, { id: dstId, source: dst });
+      this._handleDragDrop(this._dndPayload, {
+        id: dstId,
+        source: dst,
+        ref: el._playerRef || null,
+      });
       this._dndPayload = null;
     });
   }
@@ -31947,8 +32460,17 @@ class FootballSimulator {
     ) {
       const fromXI = src.source === "xi" ? src : dst;
       const toBench = srcBenchLike ? src : dst;
-      const xiPlayer = this.playerTeam.onField.find((p) => p?.id === fromXI.id);
-      const bnPlayer = this.playerTeam.bench.find((p) => p.id === toBench.id);
+      // Resolve by object identity when the drag carried a player
+      // reference — ids are not globally unique, so an id search can
+      // pick the wrong player. Fall back to an id search otherwise.
+      const onField = this.playerTeam.onField || [];
+      const bench = this.playerTeam.bench || [];
+      const xiPlayer =
+        (fromXI.ref && onField.includes(fromXI.ref) ? fromXI.ref : null) ||
+        onField.find((p) => p?.id === fromXI.id);
+      const bnPlayer =
+        (toBench.ref && bench.includes(toBench.ref) ? toBench.ref : null) ||
+        bench.find((p) => p?.id === toBench.id);
       if (!xiPlayer || !bnPlayer) return;
       this.selectedPlayerOut = xiPlayer;
       this.selectedPlayerIn = bnPlayer;
@@ -31973,8 +32495,11 @@ class FootballSimulator {
     if (srcBenchLike && dstBenchLike) {
       const arr = this.playerTeam?.bench;
       if (!Array.isArray(arr)) return;
-      const a = arr.findIndex((p) => p.id === src.id);
-      const b = arr.findIndex((p) => p.id === dst.id);
+      // Identity-first (ids are not globally unique).
+      let a = src.ref ? arr.indexOf(src.ref) : -1;
+      if (a === -1) a = arr.findIndex((p) => p?.id === src.id);
+      let b = dst.ref ? arr.indexOf(dst.ref) : -1;
+      if (b === -1) b = arr.findIndex((p) => p?.id === dst.id);
       if (a === -1 || b === -1 || a === b) return;
       [arr[a], arr[b]] = [arr[b], arr[a]];
       this.renderManagementPanel();
@@ -31989,9 +32514,13 @@ class FootballSimulator {
     // customPos values between them, so the player who lands
     // in slot a inherits whatever customPos slot a had.
     if (src.source === "xi" && dst.source === "xi") {
-      const a = this.playerTeam.onField.findIndex((p) => p?.id === src.id);
-      const b = this.playerTeam.onField.findIndex((p) => p?.id === dst.id);
-      if (a === -1 || b === -1) return;
+      const xi = this.playerTeam.onField;
+      // Identity-first (ids are not globally unique).
+      let a = src.ref ? xi.indexOf(src.ref) : -1;
+      if (a === -1) a = xi.findIndex((p) => p?.id === src.id);
+      let b = dst.ref ? xi.indexOf(dst.ref) : -1;
+      if (b === -1) b = xi.findIndex((p) => p?.id === dst.id);
+      if (a === -1 || b === -1 || a === b) return;
       const playerA = this.playerTeam.onField[a];
       const playerB = this.playerTeam.onField[b];
       // Capture each slot's customPos before swapping.
@@ -32312,7 +32841,8 @@ class FootballSimulator {
           if (kind === "reserve") playerEl.classList.add("reserve");
           playerEl.addEventListener("click", () => {
             const r = playerEl.getBoundingClientRect();
-            this._showPlayerContextMenu(player, r.right, r.top);
+            // Bench / reserve rows are never on the pitch.
+            this._showPlayerContextMenu(player, r.right, r.top, false);
           });
           this._bindSlotDrag(playerEl, kind === "reserve" ? "reserve" : "bench");
           benchList.appendChild(playerEl);
@@ -32373,6 +32903,9 @@ class FootballSimulator {
 
   createPlayerElement(player, isOnField) {
     const div = document.createElement("div");
+    // Hold the exact player object so drag/drop can swap by identity
+    // rather than by id (player ids are not globally unique).
+    div._playerRef = player;
     // Suspended / injured players are visually "out" — disabled
     // for selection and rendered blurry. Booking from last match
     // is a soft warning (still selectable).
@@ -32412,7 +32945,7 @@ class FootballSimulator {
       );
     }
     if (isInjured) {
-      const d = player.injury.daysRemaining;
+      const d = this._injuryDaysDisplay(player.injury);
       const isMinorInjury = player.injury.severity === "minor";
       const cls = isMinorInjury ? "pi-injured pi-warn" : "pi-injured";
       const desc = player.injury.description
@@ -32539,9 +33072,17 @@ class FootballSimulator {
     // During a live match, enforce the substitution quota
     if (!this.isPreMatch && !this.rules.canSubstitute("player")) return;
 
-    const outIndex = this.playerTeam.onField.findIndex(
-      (p) => p?.id === this.selectedPlayerOut.id,
-    );
+    // Locate the outgoing player by OBJECT IDENTITY first — player
+    // ids are not globally unique (transferred-in players keep their
+    // old club's id), so an id search can land on the wrong man and
+    // silently swap / lose a player. indexOf is exact; the id search
+    // is only a fallback for a stale selection reference.
+    let outIndex = this.playerTeam.onField.indexOf(this.selectedPlayerOut);
+    if (outIndex === -1) {
+      outIndex = this.playerTeam.onField.findIndex(
+        (p) => p?.id === this.selectedPlayerOut.id,
+      );
+    }
     if (outIndex === -1) {
       // Player is no longer on field (e.g. sent off between opening panel and confirming)
       this.selectedPlayerOut = null;
@@ -32570,9 +33111,15 @@ class FootballSimulator {
       delete this.playerTeam.onField[outIndex].customPos;
     }
 
-    const inIndex = this.playerTeam.bench.findIndex(
-      (p) => p.id === this.selectedPlayerIn.id,
-    );
+    // Same identity-first lookup for the bench slot the incoming
+    // player vacates — the outgoing player drops into exactly that
+    // slot so the bench keeps a stable length and ordering.
+    let inIndex = this.playerTeam.bench.indexOf(this.selectedPlayerIn);
+    if (inIndex === -1) {
+      inIndex = this.playerTeam.bench.findIndex(
+        (p) => p?.id === this.selectedPlayerIn.id,
+      );
+    }
     if (inIndex !== -1) this.playerTeam.bench[inIndex] = this.selectedPlayerOut;
 
     // Keep customPos on the pitch slot only. The outgoing player gets a full reset
