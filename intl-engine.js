@@ -252,9 +252,27 @@
         // by overall desc, so the call-up number assigned downstream
         // (idx + 1) becomes a sensible shirt-number ordering (1 = #1 GK,
         // 2-9 typically defenders, etc.).
-        static pickSquad(pool, ntName, size = SQUAD_SIZE) {
+        static pickSquad(pool, ntName, size = SQUAD_SIZE, style = 'meritocrat') {
             const eligible = this.collectEligible(pool, ntName);
             if (!eligible.length) return [];
+
+            // Manager-style selection: re-rank the eligible pool by a
+            // style-adjusted score before the quota fill below.
+            //   • meritocrat — pure ability (the default)
+            //   • loyalist   — values capped, experienced regulars
+            //   • youthful   — favours emerging young players
+            const selScore = (w) => {
+                const p = w.player;
+                const ovr = p.overall || 0;
+                if (style === 'loyalist')
+                    return ovr + Math.min(8, (p.caps || 0) * 0.15);
+                if (style === 'youthful') {
+                    const a = p.age || 25;
+                    return ovr + (a <= 23 ? 6 : a >= 30 ? -5 : 0);
+                }
+                return ovr;
+            };
+            const ranked = eligible.slice().sort((a, b) => selScore(b) - selScore(a));
 
             const groupOf = (pos) => {
                 if (pos === 'GK') return 'gk';
@@ -286,8 +304,8 @@
             const counts = { gk: 0, def: 0, mid: 0, fwd: 0 };
             const used   = new Set();
 
-            // Pass 1 — fill quotas in eligibility (overall-desc) order.
-            for (const w of eligible) {
+            // Pass 1 — fill quotas in manager-ranked order.
+            for (const w of ranked) {
                 if (picked.length >= size) break;
                 const g = groupOf(w.player.position);
                 if (counts[g] < quotas[g]) {
@@ -299,7 +317,7 @@
 
             // Pass 2 — open seats, fill with the best remaining. Respects
             // any HARD_MAX so a GK-rich pool can't keep adding keepers.
-            for (const w of eligible) {
+            for (const w of ranked) {
                 if (picked.length >= size) break;
                 if (used.has(w)) continue;
                 const g = groupOf(w.player.position);
@@ -377,8 +395,12 @@
             const away = ntsByCode.get(match.away);
             if (!home || !away) return match;
 
-            const homeSquad = this.pickSquad(pool, home.name);
-            const awaySquad = this.pickSquad(pool, away.name);
+            const homeSquad = this.pickSquad(
+                pool, home.name, SQUAD_SIZE, home.manager && home.manager.style,
+            );
+            const awaySquad = this.pickSquad(
+                pool, away.name, SQUAD_SIZE, away.manager && away.manager.style,
+            );
 
             const homeStr = this.computeStrength(home, homeSquad);
             const awayStr = this.computeStrength(away, awaySquad);

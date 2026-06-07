@@ -18,7 +18,7 @@ for P in 8000 8001 8080 8765 8123; do
 done
 [ -z "$PORT" ] && PORT=8000
 
-URL="http://localhost:$PORT/tests/_avatar-test.html"
+URL="http://localhost:$PORT/_avatar-test.html"
 echo "=============================================================="
 echo " football-sim test server"
 echo " Folder : $(pwd)"

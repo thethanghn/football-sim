@@ -154,6 +154,37 @@ class SocialEvents {
           body: 'Local media are billing the next fixture as a season-defining derby.',
           eventType: 'derbyWeekHype', scope: 'team' },
 
+        { id: 'viral_training_clip', category: 'media', icon: '📱',
+          headline: '{playerName} training clip goes viral',
+          body: 'A short video of {playerName} humiliating teammates in a rondo has spread across football feeds.',
+          eventType: 'viralClip', scope: 'player',
+          effects: { reputationDelta: 1, commercialDelta: 1, mediaPressureDelta: 1 },
+          playerEligible: (p) => SocialEvents._featured(p) || SocialEvents._starQuality(p, 68),
+          chance: 0.55 },
+
+        { id: 'podcast_quote', category: 'media', icon: '🎧',
+          headline: '{playerName} opens up on football podcast',
+          body: '{playerName} gave a thoughtful long-form interview that won praise from supporters and pundits.',
+          eventType: 'podcastAppearance', scope: 'player',
+          effects: { reputationDelta: 1, commercialDelta: 1 },
+          playerEligible: (p) => SocialEvents._featured(p),
+          chance: 0.35 },
+
+        { id: 'interview_backfire', category: 'media', icon: '🎙️',
+          headline: '{playerName} interview answer backfires',
+          body: 'A clipped answer from {playerName} has been replayed all day, with pundits calling it careless.',
+          eventType: 'interviewBackfire', scope: 'player',
+          effects: { reputationDelta: -1, mediaPressureDelta: 2 },
+          chance: 0.32 },
+
+        { id: 'fashion_week_spotlight', category: 'media', icon: '🕶️',
+          headline: '{playerName} appears at fashion week',
+          body: '{playerName} drew cameras at a high-profile fashion event, boosting their off-pitch profile.',
+          eventType: 'redCarpetAppearance', scope: 'player',
+          effects: { reputationDelta: 1, commercialDelta: 2, mediaPressureDelta: 1 },
+          playerEligible: (p) => SocialEvents._featured(p) || SocialEvents._starQuality(p, 70),
+          chance: 0.25 },
+
         // ── PERSONAL ──
         // Off-pitch life events — no on-field prerequisite. These fire
         // independently of form / minutes / rating.
@@ -181,6 +212,80 @@ class SocialEvents {
           headline: '{playerName} sparks social media row',
           body: 'A poorly-judged post by {playerName} has stirred debate online.',
           eventType: 'nightclubPhoto', scope: 'player' },
+
+        { id: 'pop_star_rumor', category: 'personal', icon: '💘',
+          headline: '{playerName} linked with pop star',
+          body: 'Entertainment sites are running with rumours that {playerName} is dating one of the country\'s biggest singers.',
+          eventType: 'celebrityRomance', scope: 'player',
+          effects: { reputationDelta: 1, commercialDelta: 2, mediaPressureDelta: 2 },
+          chance: 0.28 },
+
+        { id: 'red_carpet_debut', category: 'personal', icon: '📸',
+          headline: '{playerName} makes red-carpet debut',
+          body: '{playerName} and a celebrity partner appeared together at a film premiere, drawing huge attention.',
+          eventType: 'redCarpetAppearance', scope: 'player',
+          effects: { reputationDelta: 1, commercialDelta: 2, mediaPressureDelta: 1 },
+          chance: 0.2 },
+
+        { id: 'breakup_headlines', category: 'personal', icon: '💔',
+          headline: '{playerName} caught in breakup headlines',
+          body: 'A public split has put {playerName} under the entertainment press microscope all week.',
+          eventType: 'celebrityBreakup', scope: 'player',
+          effects: { reputationDelta: -1, mediaPressureDelta: 2 },
+          chance: 0.14 },
+
+        { id: 'music_video_cameo', category: 'personal', icon: '🎬',
+          headline: '{playerName} appears in music video',
+          body: '{playerName} made a surprise cameo in a hit music video, sending fans into a frenzy online.',
+          eventType: 'celebritySupport', scope: 'player',
+          effects: { reputationDelta: 1, commercialDelta: 2 },
+          chance: 0.18 },
+
+        { id: 'compassionate_leave', category: 'personal', icon: '🏠',
+          headline: '{playerName} granted compassionate leave',
+          body: '{clubName} have given {playerName} time away from the squad to handle a private family matter.',
+          eventType: 'compassionateLeave', scope: 'player',
+          absence: { matches: 1, reason: 'compassionate leave', category: 'personal' },
+          chance: 0.018 },
+
+        { id: 'passport_issue', category: 'personal', icon: '🛂',
+          headline: '{playerName} delayed by passport issue',
+          body: 'A documentation problem has delayed {playerName}\'s return from international travel.',
+          eventType: 'travelProblem', scope: 'player',
+          effects: { reputationDelta: -1 },
+          absence: { matches: 1, reason: 'passport issue', category: 'travel' },
+          chance: 0.01 },
+
+        { id: 'missed_team_bus', category: 'personal', icon: '🚌',
+          headline: '{playerName} misses team bus',
+          body: '{playerName} was left out of the matchday group after arriving too late for the team bus.',
+          eventType: 'missedTraining', scope: 'player',
+          effects: { reputationDelta: -1, professionalismDelta: -2 },
+          absence: { matches: 1, reason: 'missed team bus', category: 'discipline' },
+          chance: 0.012 },
+
+        { id: 'court_appearance', category: 'personal', icon: '⚖️',
+          headline: '{playerName} unavailable for legal appointment',
+          body: '{clubName} confirmed {playerName} will miss the next matchday squad due to a scheduled legal appointment.',
+          eventType: 'legalIssue', scope: 'player',
+          effects: { reputationDelta: -2, mediaPressureDelta: 2 },
+          absence: { matches: 1, reason: 'legal appointment', category: 'personal' },
+          chance: 0.006 },
+
+        { id: 'short_illness_absence', category: 'personal', icon: '🤒',
+          headline: '{playerName} sent home with illness',
+          body: 'Club doctors have kept {playerName} away from the squad as a precaution after they reported unwell.',
+          eventType: 'illnessAbsence', scope: 'player',
+          absence: { matches: 1, reason: 'illness precaution', category: 'medical' },
+          chance: 0.018 },
+
+        { id: 'club_discipline_absence', category: 'personal', icon: '🚫',
+          headline: '{playerName} omitted for disciplinary reasons',
+          body: '{clubName} have internally disciplined {playerName} after a breach of squad standards.',
+          eventType: 'clubDiscipline', scope: 'player',
+          effects: { reputationDelta: -2, professionalismDelta: -3, mediaPressureDelta: 1 },
+          absence: { matches: 1, reason: 'club discipline', category: 'discipline' },
+          chance: 0.008 },
     ];
 
     /**
@@ -199,7 +304,8 @@ class SocialEvents {
         };
         // Pre-filter pool to templates whose team-level gate passes.
         const pool = this.POOL.filter(tpl =>
-            !tpl.teamRequires || tpl.teamRequires(team, eventCtx)
+            (!tpl.teamRequires || tpl.teamRequires(team, eventCtx)) &&
+            (tpl.chance == null || Math.random() < tpl.chance)
         );
 
         const remaining = pool.slice();
@@ -253,6 +359,21 @@ class SocialEvents {
             if (!target) return null;     // no eligible candidate — drop event
             interpolateCtx.playerName = target.name;
         }
+        const headline = this._interpolate(tpl.headline, interpolateCtx);
+        const body = this._interpolate(tpl.body, interpolateCtx);
+        if (tpl.eventType === 'contractOffer' && target) {
+            const currentWage = target.contract?.wage || 0;
+            const askWage = Math.max(
+                currentWage + 1,
+                Math.round((currentWage || 1000) * 1.2),
+            );
+            return this.buildContractDemand(target, {
+                reasonText: body,
+                askWage,
+                currentWage,
+                headline,
+            });
+        }
         return {
             id:        tpl.id,
             category:  tpl.category,
@@ -260,8 +381,10 @@ class SocialEvents {
             scope:     tpl.scope,
             eventType: tpl.eventType,
             player:    target,
-            headline:  this._interpolate(tpl.headline, interpolateCtx),
-            body:      this._interpolate(tpl.body,     interpolateCtx),
+            effects:   tpl.effects || null,
+            absence:   tpl.absence || null,
+            headline,
+            body,
         };
     }
 
@@ -290,6 +413,106 @@ class SocialEvents {
     static _interpolate(template, ctx) {
         return String(template).replace(/\{(\w+)\}/g, (_, key) =>
             (ctx[key] != null ? ctx[key] : `{${key}}`));
+    }
+
+    // ── Interaction events (manager conversations) ───────────────────────
+    // Unlike the passive bulletins above, these carry an `interaction` block
+    // and are resolved by the user picking a response. eventType is the
+    // neutral 'managerInteraction' so no automatic morale is applied — the
+    // outcome comes entirely from PlayerPersonality.resolveInteraction.
+
+    // A reaction conversation built from a player's most recent match. The
+    // manager responds to a standout display, a red card or a poor showing.
+    // Returns null when the last match was unremarkable.
+    static buildReactionEvent(player) {
+        const s = player && player.lastMatchStats;
+        if (!s || (s.minutes || 0) < 30) return null;
+        const name = player.name || 'The player';
+        const sentOff = (s.redCards || 0) >= 1 || !!s.sentOff;
+        const rating = s.rating || 0;
+
+        let valence, headline, body, options;
+        if (sentOff) {
+            valence = 'negative';
+            headline = `${name} sees red`;
+            body = `${name} was sent off and left his teammates a man short. ` +
+                `The dressing room is waiting to see how you handle it.`;
+        } else if (rating >= 7.6) {
+            valence = 'positive';
+            headline = `${name} dazzles in the latest match`;
+            body = `${name} turned in a standout performance and the press ` +
+                `want to know whether you'll single him out for praise.`;
+        } else if (rating > 0 && rating <= 5.6) {
+            valence = 'negative';
+            headline = `${name} struggles badly`;
+            body = `${name} was well below his level in the latest match — ` +
+                `the fans noticed, and so did the media.`;
+        } else {
+            return null; // unremarkable
+        }
+
+        options = valence === 'positive'
+            ? [
+                { id: 'praise', label: 'Praise him publicly' },
+                { id: 'silent', label: 'Stay out of it' },
+              ]
+            : [
+                { id: 'discipline', label: 'Discipline him' },
+                { id: 'back', label: 'Back him publicly' },
+                { id: 'silent', label: 'Stay out of it' },
+              ];
+
+        return {
+            id: 'interaction_reaction_' + player.id + '_' + Date.now(),
+            category: 'personal',
+            icon: '🗣️',
+            scope: 'player',
+            eventType: 'managerInteraction',
+            player,
+            headline,
+            body,
+            interaction: {
+                kind: 'reaction',
+                valence,
+                playerId: player.id,
+                prompt: 'How do you respond?',
+                options,
+            },
+        };
+    }
+
+    // A contract-demand conversation. `opts` carries the reason text and the
+    // wage the player is angling for.
+    static buildContractDemand(player, opts = {}) {
+        if (!player) return null;
+        const name = player.name || 'The player';
+        const reasonText = opts.reasonText ||
+            `${name} feels his current deal no longer reflects his value ` +
+            `and has asked to talk terms.`;
+        return {
+            id: 'interaction_contract_' + player.id + '_' + Date.now(),
+            category: 'board',
+            icon: '✍️',
+            scope: 'player',
+            eventType: 'managerInteraction',
+            player,
+            headline: opts.headline || `${name} wants to talk contract`,
+            body: reasonText,
+            interaction: {
+                kind: 'contractDemand',
+                playerId: player.id,
+                prompt: 'How do you respond?',
+                demand: {
+                    askWage: opts.askWage || null,
+                    currentWage: opts.currentWage || null,
+                },
+                options: [
+                    { id: 'openTalks', label: 'Open contract talks' },
+                    { id: 'promise', label: 'Promise to revisit it' },
+                    { id: 'decline', label: 'Decline the request' },
+                ],
+            },
+        };
     }
 }
 

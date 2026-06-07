@@ -150,11 +150,15 @@
         // keeper keeps his 'spread' ready stance; everyone else gets a mix
         // of hands-at-side, hands-on-hips and hands-on-head.
         const GPOOL = ['default', 'hips', 'default', 'onHead', 'hips', 'default'];
+        const SPOOL = ['default', 'default', 'stride', 'default', 'stride', 'default'];
         all.forEach((o, i) => {
             const g = draw.group().opacity(0);
-            const gesture = o.gesture ||
-                GPOOL[(((o.player && o.player.number) || (i + 1)) % GPOOL.length)];
-            NS._figure(g, o.x, o.y, o.player, o.color, figScaleOf(o.y, o.player), gesture);
+            const num = ((o.player && o.player.number) || (i + 1));
+            const gesture = o.gesture || GPOOL[num % GPOOL.length];
+            // Keeper keeps his planted ready stance; outfielders get a
+            // little weight-shift variety so the line-up isn't 22 clones.
+            const stance = o.gesture === 'spread' ? 'default' : SPOOL[num % SPOOL.length];
+            NS._figure(g, o.x, o.y, o.player, o.color, figScaleOf(o.y, o.player), gesture, stance);
             setTimeout(() => g.animate(220).opacity(0.95), 320 + i * 22);
         });
 

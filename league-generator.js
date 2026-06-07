@@ -63,7 +63,7 @@ class LeagueGenerator {
         return Math.round(Math.max(12, Math.min(180, base * noise)));
     }
 
-    static _buildClub(city, isUser, colour, suffix, sizeIndex, citiesTotal) {
+    static _buildClub(city, isUser, colour, suffix, sizeIndex, citiesTotal, nation = null) {
         // Compute the away-kit colour at creation time so it persists with the
         // league snapshot. Falls back to the home colour if Team isn't loaded
         // (e.g. unit test) — _buildCpuOpponent will lazy-fix on first use.
@@ -79,6 +79,9 @@ class LeagueGenerator {
             crestSeed:   Math.floor(Math.random() * 99999),
             isUserClub:  !!isUser,
             budget:      this._rollBudget(sizeIndex, citiesTotal),
+            country:     nation?.code || null,
+            countryName: nation?.name || null,
+            homeNation:  nation || null,
             ...this._emptyTableRow(),
         };
     }
@@ -101,19 +104,22 @@ class LeagueGenerator {
         const total   = nation.cities.length;
         const user    = indexed.find(e => e.city.name === userCity) || indexed[0];
 
-        // Pick 9 other cities (or fewer if the nation lists fewer than 10).
+        // ONE CLUB PER CITY — Vietnam's 13 cities → 13 clubs; Thailand's
+        // 11 → 11; etc. The old hard cap at LEAGUE_SIZE=10 truncated the
+        // larger leagues and shadowed the user's city pool with stubs.
+        // Fixture / finance code already handles any even N (and odd N
+        // via a bye round), so no other callers need to change.
         const others = indexed
-            .filter(e => e.city.name !== user.city.name)
-            .slice(0, this.LEAGUE_SIZE - 1);
+            .filter(e => e.city.name !== user.city.name);
 
         // Distinct suffix + colour per club so the table isn't a sea of duplicates.
         const colours  = this._sample(this.PALETTE,  others.length + 1);
         const suffixes = this._sample(this.SUFFIXES, others.length + 1);
 
         const clubs = [];
-        clubs.push(this._buildClub(user.city, true, colours[0], suffixes[0], user.sizeIndex, total));
+        clubs.push(this._buildClub(user.city, true, colours[0], suffixes[0], user.sizeIndex, total, nation));
         others.forEach((e, i) => {
-            clubs.push(this._buildClub(e.city, false, colours[i + 1], suffixes[i + 1], e.sizeIndex, total));
+            clubs.push(this._buildClub(e.city, false, colours[i + 1], suffixes[i + 1], e.sizeIndex, total, nation));
         });
 
         return clubs;
@@ -244,12 +250,12 @@ class LeagueGenerator {
     // Mutates and returns the input rounds for convenience.
     static scheduleFixtures(rounds, kickoffDate) {
         if (!Array.isArray(rounds) || !rounds.length) return rounds;
-        const start = new Date(kickoffDate);
+        const start = new Date(kickoffDate + 'T00:00:00Z');
         if (isNaN(start.getTime())) return rounds;
         rounds.forEach((round, i) => {
             const d = new Date(start);
             // Weekly cadence + alternate Sat/Sun by adding +1 day on odd rounds.
-            d.setDate(d.getDate() + i * 7 + (i % 2 === 1 ? 1 : 0));
+            d.setUTCDate(d.getUTCDate() + i * 7 + (i % 2 === 1 ? 1 : 0));
             round.date = d.toISOString().slice(0, 10);   // YYYY-MM-DD
         });
         return rounds;
@@ -264,11 +270,17 @@ class LeagueGenerator {
         if (!cal) return null;
         const from = new Date(fromDate);
         if (isNaN(from.getTime())) return null;
-        let d = new Date(from.getFullYear(), cal.month - 1, cal.day);
-        if (d < from) d = new Date(from.getFullYear() + 1, cal.month - 1, cal.day);
+        let d = new Date(
+            Date.UTC(from.getUTCFullYear(), cal.month - 1, cal.day),
+        );
+        if (d < from) {
+            d = new Date(
+                Date.UTC(from.getUTCFullYear() + 1, cal.month - 1, cal.day),
+            );
+        }
         // Snap forward to the nearest Saturday (getDay: 0=Sun..6=Sat)
-        const delta = (6 - d.getDay() + 7) % 7;
-        d.setDate(d.getDate() + delta);
+        const delta = (6 - d.getUTCDay() + 7) % 7;
+        d.setUTCDate(d.getUTCDate() + delta);
         return d.toISOString().slice(0, 10);
     }
 
@@ -337,10 +349,15 @@ class LeagueGenerator {
                 budget:     club.budget || 60,
                 clubSeeds:  club.seeds || null,    // null → derive from nation FIFA rank
             });
-            roster.forEach((p, idx) => {
-                p.id      = idx;                    // local-to-club id space
+            // Keep the unique string id Team.createPlayer minted via
+            // Team.newPlayerId — overwriting it with the loop index
+            // (the v1-era "local-to-club id space") would re-introduce
+            // cross-club collisions and break the schema-v2 invariants
+            // (signings, free-agent dedup, _samePlayerRecord, etc.).
+            roster.forEach((p) => {
                 p.goals   = p.goals   || 0;
                 p.assists = p.assists || 0;
+                if (!p.code && p.id) p.code = p.id;
             });
             club.players = roster;
             return;

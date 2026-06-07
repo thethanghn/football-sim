@@ -226,6 +226,19 @@ class PlayerPersonality {
             'charityWork':      5,
             'gymInjury':       -6,
             'derbyWeekHype':    4,
+            'viralClip':        5,
+            'podcastAppearance': 4,
+            'interviewBackfire': -7,
+            'redCarpetAppearance': 3,
+            'celebrityRomance': 4,
+            'celebrityBreakup': -6,
+            'celebritySupport': 5,
+            'compassionateLeave': 0,
+            'travelProblem':   -4,
+            'missedTraining':  -8,
+            'legalIssue':      -9,
+            'illnessAbsence':  -3,
+            'clubDiscipline': -12,
         };
         return bases[eventType] ?? 0;
     }
@@ -268,6 +281,19 @@ class PlayerPersonality {
             'charityWork':      1.0 + (t.sociability / 100) * 0.4,
             'gymInjury':        1.0 + (1 - t.professionalism / 100) * 0.3,
             'derbyWeekHype':    1.0 + (t.hunger / 100) * 0.5,
+            'viralClip':        1.0 + (t.ego / 100) * 0.3,
+            'podcastAppearance': 1.0 + (t.sociability / 100) * 0.3,
+            'interviewBackfire': 1.0 + (t.ego / 100) * 1.0,
+            'redCarpetAppearance': 1.0 + (t.sociability / 100) * 0.3,
+            'celebrityRomance': 1.0 + (t.sociability / 100) * 0.2,
+            'celebrityBreakup': 1.0 + (t.ego / 100) * 0.4,
+            'celebritySupport': 1.0 + (t.sociability / 100) * 0.3,
+            'compassionateLeave': 1.0,
+            'travelProblem':    1.0 + (1 - t.professionalism / 100) * 0.5,
+            'missedTraining':   1.0 + (1 - t.professionalism / 100) * 0.8,
+            'legalIssue':       1.0 + (t.temperament / 100) * 0.4,
+            'illnessAbsence':   1.0 - (t.professionalism / 100) * 0.2,
+            'clubDiscipline':   1.0 + (1 - t.professionalism / 100) * 1.0,
         };
 
         return modifiers[eventType] ?? 1.0;
@@ -330,6 +356,157 @@ class PlayerPersonality {
             archetype: data.archetype,
             recentEvents: data.recentEvents || [],
         });
+    }
+
+    // ========================================================================
+    // Manager–player interactions
+    // ========================================================================
+    // Two families of interactive conversation:
+    //   • reaction      — the manager responds to something a player did
+    //                     (a standout game, a red card, a poor run). Options:
+    //                     praise / back publicly / stay silent / discipline.
+    //   • contractDemand — the player asks for a better deal. Options:
+    //                      open talks / promise to revisit / decline.
+    // The OUTCOME is appropriateness-of-response × personality, mirroring the
+    // Football Manager model: professionals take criticism on board, volatile
+    // or big-ego players bite back at it.
+
+    // Starting manager rapport for a player (0-100). Loyal, professional
+    // players begin a touch more bought-in.
+    static defaultRelationship(player) {
+        const t =
+            (player && player.personality && player.personality.traits) || {};
+        const loy = typeof t.loyalty === 'number' ? t.loyalty : 50;
+        const pro = typeof t.professionalism === 'number' ? t.professionalism : 50;
+        return Math.max(35, Math.min(80, Math.round(48 + loy * 0.18 + pro * 0.08)));
+    }
+
+    /**
+     * Resolve a manager–player interaction. Pure — reads the player's traits
+     * and returns the outcome; the caller applies morale / relationship and
+     * acts on sideEffects.
+     *
+     * @param {Object} player      - uses .personality.traits and .name
+     * @param {Object} interaction - { kind:'reaction'|'contractDemand', valence }
+     * @param {string} optionId    - praise|back|silent|discipline|openTalks|promise|decline
+     * @returns {Object} { optionId, moraleDelta, relationshipDelta, tone, outcome, sideEffects }
+     */
+    static resolveInteraction(player, interaction, optionId) {
+        const traits =
+            (player && player.personality && player.personality.traits) || {};
+        const T = (n) => (typeof traits[n] === 'number' ? traits[n] : 50);
+        const name = (player && player.name) || 'The player';
+        const res = {
+            optionId,
+            moraleDelta: 0,
+            relationshipDelta: 0,
+            tone: 'neutral',
+            outcome: '',
+            sideEffects: {},
+        };
+        const kind = (interaction && interaction.kind) || 'reaction';
+        const valence = (interaction && interaction.valence) || 'positive';
+
+        if (kind === 'contractDemand') {
+            if (optionId === 'openTalks') {
+                res.moraleDelta = 12;
+                res.relationshipDelta = 9;
+                res.tone = 'good';
+                res.outcome =
+                    `${name} is delighted you have agreed to sit down and talk terms.`;
+                res.sideEffects.openContract = true;
+            } else if (optionId === 'promise') {
+                res.moraleDelta = 4;
+                res.relationshipDelta = 2;
+                res.tone = 'neutral';
+                res.outcome =
+                    `${name} will wait — but he expects you to honour your word.`;
+                res.sideEffects.promise = { type: 'contractReview', days: 42 };
+            } else {
+                // decline
+                const greed = T('greed'), amb = T('ambition'), ego = T('ego');
+                res.moraleDelta = -Math.round(7 + greed * 0.07 + amb * 0.04);
+                res.relationshipDelta = -Math.round(6 + ego * 0.05);
+                res.tone = 'bad';
+                res.outcome =
+                    `${name} is unhappy his request was turned down flat.`;
+                res.sideEffects.unhappy = true;
+            }
+            return res;
+        }
+
+        // ── reaction ──────────────────────────────────────────────────────
+        if (optionId === 'praise') {
+            const ego = T('ego');
+            if (ego >= 78) {
+                res.moraleDelta = 5;
+                res.relationshipDelta = 5;
+                res.tone = 'good';
+                res.outcome =
+                    `${name} lapped up the praise — with an ego that size he expected nothing less.`;
+                res.sideEffects.complacencyRisk = true;
+            } else {
+                res.moraleDelta = 9;
+                res.relationshipDelta = 7;
+                res.tone = 'good';
+                res.outcome =
+                    `${name} was visibly lifted by the public recognition.`;
+            }
+        } else if (optionId === 'back') {
+            const pro = T('professionalism');
+            if (pro >= 65) {
+                res.moraleDelta = 5;
+                res.relationshipDelta = 5;
+                res.tone = 'good';
+                res.outcome =
+                    `${name} appreciated the public backing — and knows he owes you a response.`;
+            } else {
+                res.moraleDelta = 9;
+                res.relationshipDelta = 12;
+                res.tone = 'good';
+                res.outcome =
+                    `${name} was grateful you shielded him from the criticism — he won't forget it.`;
+            }
+        } else if (optionId === 'discipline') {
+            const pro = T('professionalism'), temp = T('temperament'), ego = T('ego');
+            if (pro >= 60 && temp >= 45) {
+                res.moraleDelta = -2;
+                res.relationshipDelta = 4;
+                res.tone = 'good';
+                res.outcome =
+                    `${name} took the criticism on the chin and vowed to put it right.`;
+                res.sideEffects.motivated = true;
+            } else if (temp < 40 || ego >= 72) {
+                res.moraleDelta = -(12 + (ego >= 72 ? 3 : 0));
+                res.relationshipDelta = -10;
+                res.tone = 'bad';
+                res.outcome =
+                    `${name} bristled at being singled out — the relationship has taken a hit.`;
+                res.sideEffects.resentment = true;
+            } else {
+                res.moraleDelta = -6;
+                res.relationshipDelta = -2;
+                res.tone = 'neutral';
+                res.outcome =
+                    `${name} accepted the dressing-down quietly, if not happily.`;
+            }
+        } else {
+            // silent
+            if (valence === 'positive') {
+                const ego = T('ego');
+                res.moraleDelta = ego >= 70 ? -4 : -1;
+                res.relationshipDelta = -2;
+                res.outcome =
+                    `You let the moment pass. ${name} noticed the lack of acknowledgement.`;
+            } else {
+                res.moraleDelta = 0;
+                res.relationshipDelta = -1;
+                res.outcome =
+                    `You kept your counsel. ${name} is left to draw his own conclusions.`;
+            }
+            res.tone = 'neutral';
+        }
+        return res;
     }
 }
 

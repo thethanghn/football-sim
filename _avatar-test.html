@@ -100,7 +100,7 @@
   Couldn't load <code>football-sim.js</code> via <code>fetch()</code>.
   Browsers block <code>fetch</code> from <code>file://</code> pages, so open this test through a
   local server instead &mdash; e.g. run <code>python3 -m http.server</code> in the project folder
-  and visit <code>http://localhost:8000/tests/_avatar-test.html</code>.
+  and visit <code>http://localhost:8000/_avatar-test.html</code>.
 </div>
 
 <div id="grid"></div>
@@ -108,7 +108,7 @@
 <div id="ov"><div class="ovcard" id="ovcard"></div></div>
 
 <script src="https://cdn.jsdelivr.net/npm/@svgdotjs/svg.js@3.2.4/dist/svg.min.js"></script>
-<script src="../random.js"></script>
+<script src="random.js"></script>
 <script>
 (async function () {
   "use strict";
@@ -124,7 +124,7 @@
   try {
     if (typeof SVG === "undefined") throw new Error("SVG.js failed to load (offline?)");
     if (typeof Random === "undefined") throw new Error("random.js failed to load");
-    const src = await fetch("../football-sim.js").then((r) => {
+    const src = await fetch("football-sim.js").then((r) => {
       if (!r.ok) throw new Error("HTTP " + r.status);
       return r.text();
     });

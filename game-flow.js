@@ -455,7 +455,7 @@ class MatchFlow {
         this._ballOwner = null;
 
         // Per-id player info (position, instructions) — set by the simulator after init().
-        // Used by _pushMult, _driftTick to apply individual instructions.
+        // Used by the agent off-ball step to apply individual instructions.
         this._playerInfo = {};
 
         // When true, the kickoff is being set up / hasn't been taken yet.
@@ -465,23 +465,8 @@ class MatchFlow {
         // 'hold' → FWDs hover just behind the defensive line (onside).
         // 'run'  → FWDs are making a timed run past the line (off the ball or through ball).
 
-        // ── Movement engine A/B ────────────────────────────────────────
-        // V1 — legacy drift: 4 random outfielders per team per tick, fixed
-        //      base amplitudes, 1900ms cadence. Original CM-01/02-style.
-        // V2 — CM 03/04-style: all 22 outfielders drift each tick with
-        //      pace-scaled amplitude + team-phase nudge, 1300ms cadence,
-        //      ball owner skipped so event animations aren't cancelled.
-        // V3 — V2 + vision cones + dribble swerve + GK rush + ball juggle.
-        // V4 — phase-aware shape + autonomous ball-carrier decisions
-        //      (shoot / through-ball / pass / dribble / carry).
-        // The choice persists in localStorage so the user can A/B across
-        // reloads.
-        this.engineVersion = this._loadEngineVersion();
-
-        // Scripted scenarios (test-match.html) add IDs here so their
-        // explicit _move calls don't fight V4 drift. Drift / winger /
-        // GK ticks all skip IDs in this set. Empty by default — pure
-        // V4 / V3 / V2 / V1 behaviour for every player.
+        // Scripted scenarios (test-match.html) add IDs here so their explicit
+        // _move calls aren't fought by autonomous movement. Empty by default.
         this._scriptedIds = new Set();
 
         // Per-player in-flight drift target — { x, y, eta }. Used by
@@ -760,34 +745,21 @@ class MatchFlow {
         const ms = Math.max(250, baseMs);
 
         this._activeTarget[id] = { x: tx, y: ty, eta: now + this._ms(ms) };
-        this.anim.animateMove(id, v.pitchX, v.pitchY, tx, ty, this._ms(ms));
+        // DECLARE the move — the walker's tick resolver (_resolveMoves) is the
+        // single writer that applies it. Off-ball / restart movement never
+        // mutates player state directly. Legacy fallback (no walker) animates.
+        if (this._walker?.requestMove) {
+            this._walker.requestMove(id, tx, ty, this._ms(ms));
+        } else {
+            this.anim.animateMove(id, v.pitchX, v.pitchY, tx, ty, this._ms(ms));
+        }
     }
 
-    _loadEngineVersion() {
-        // The match runs on the V1 drift engine. The debug engine badge
-        // can still switch V1/V2/V3 live within a match for A/B testing.
-        return 'V1';
-    }
-
-    // Switch the LEGACY drift engine live (only relevant when no V5 walker
-    // is mounted — the walker drives off-ball movement itself via the agent
-    // step, see _agentOffBallStep). Reschedules the drift cadence and
-    // persists the choice. Versions:
-    //   V1 — legacy 4-of-10 random drift around home positions
-    //   V2 — full-team CM 03/04 drift with ball-pull + tactic amplitude
-    //   V3 — V2 + vision cones, dribble swerve, GK rush, ball juggle
-    setEngineVersion(v) {
-        const next = (v === 'V1' || v === 'V2' || v === 'V3') ? v : 'V3';
-        if (next === this.engineVersion) return;
-        this.engineVersion = next;
-        try { window?.localStorage?.setItem('fsim_engine', next); } catch (e) {}
-        if (this._idle) this._rescheduleIntervals();
-    }
-
-    // Suspend MatchFlow's autonomous movers (legacy drift + GK homing).
-    // Called by the V5 walker when it mounts: the walker is the single
-    // engine and moves every player itself via the unified per-player tick,
-    // so these standalone intervals must stand down.
+    // Suspend MatchFlow's autonomous GK-homing mover. Called by the V5 walker
+    // when it mounts: the walker is the single engine and moves every player
+    // itself via the unified per-player tick, so the standalone interval stands
+    // down. (_idle is the legacy drift interval — no longer created, but cleared
+    // here defensively in case an old start() left one running.)
     _suspendAutoMovers() {
         clearInterval(this._idle);    this._idle    = null;
         clearInterval(this._gkTimer); this._gkTimer = null;
@@ -836,6 +808,9 @@ class MatchFlow {
         if (!had) this._beginTickSnapshot();
         this._forceReroll = true;   // an event changed the state → re-roll intents now
         try { this._agentOffBallStep(); } catch (e) {}
+        // This runs OUTSIDE the tick, so resolve the declared intents now —
+        // otherwise the immediate reaction wouldn't move until the next beat.
+        this._walker?._resolveMoves?.();
         if (!had) this._endTickSnapshot();
     }
 
@@ -865,18 +840,12 @@ class MatchFlow {
         const m = Number(mult) || 1;
         const old = this._speedMult;
         this._speedMult = Math.max(0.25, Math.min(8, m));
-        // Reset drift / winger / GK intervals so their cadence scales too.
-        if (old !== this._speedMult && this._idle) this._rescheduleIntervals();
+        // Reset the GK-homing interval so its cadence scales too.
+        if (old !== this._speedMult && this._gkTimer) this._rescheduleIntervals();
     }
     _ms(base) { return Math.round(base * this._speedMult); }
     _rescheduleIntervals() {
-        // V1 uses the original 1900ms drift cadence (4-of-10 random sample).
-        // V2 ticks at 1300ms so the next round of tweens overlaps the
-        // previous ones — the continuous-motion feel.
-        // V2 & V3 share the same drift cadence (1300 ms); V1 keeps its 1900.
-        const driftMs = (this.engineVersion === 'V1') ? 1900 : 700;
-        clearInterval(this._idle);   this._idle   = setInterval(() => this._driftTick(),  this._ms(driftMs));
-        clearInterval(this._gkTimer);this._gkTimer= setInterval(() => this._gkTick(),     this._ms( 850));
+        clearInterval(this._gkTimer); this._gkTimer = setInterval(() => this._gkTick(), this._ms(850));
     }
 
     start() {
@@ -896,11 +865,9 @@ class MatchFlow {
         this._agentStun = {};     // fresh match — drop stale stun timers
         this._agentLastOwnerTeam = null;
         this._agentTurnoverMs = 0;
-        // Cadence depends on engine version (see _rescheduleIntervals).
-        // V2 & V3 share the same drift cadence (1300 ms); V1 keeps its 1900.
-        const driftMs = (this.engineVersion === 'V1') ? 1900 : 700;
-        this._idle    = setInterval(() => this._driftTick(),  this._ms(driftMs));
-        this._gkTimer = setInterval(() => this._gkTick(),     this._ms( 850));
+        // GK-homing interval (the only standalone autonomous mover left; the V5
+        // walker suspends it on mount and moves the keeper itself).
+        this._gkTimer = setInterval(() => this._gkTick(), this._ms(850));
         // Initial kickoff is V5 walker's job — walker.run() calls
         // walker.kickoff() at match start. Scheduling _doKickoff here
         // would duplicate it ~150 ms in and re-position the ball.
@@ -915,7 +882,17 @@ class MatchFlow {
     // Cancels itself when matchFlow.stop() is called.
     _startBallFrameLoop() {
         if (this._ballFrameRaf) cancelAnimationFrame(this._ballFrameRaf);
-        const tick = () => {
+        const tick = (now) => {
+            // Continuous-control engine: integrate movement + ball + possession
+            // every frame BEFORE painting. dt is real wall-ms.
+            const w = this._walker;
+            if (w?._hybridStep) {
+                const dt = this._lastHybridT ? now - this._lastHybridT : 16;
+                this._lastHybridT = now;
+                try { w._hybridStep(dt); } catch (e) {}
+            } else {
+                this._lastHybridT = 0;
+            }
             this._playerFrameTick();
             this._ballFrameTick();
             this._ballFrameRaf = requestAnimationFrame(tick);
@@ -940,16 +917,15 @@ class MatchFlow {
         for (const idStr in walker.players) {
             const p = walker.players[idStr];
             if (!p) continue;
-            let x = p.x, y = p.y;
+            // Same interpolation the game logic reads (V5Walker.interpAt) — one
+            // formula, so the painted dot can't diverge from the logical pos.
+            const pos = (walker.constructor.interpAt
+                ? walker.constructor.interpAt(p, now)
+                : { x: p.x, y: p.y });
+            const x = pos.x, y = pos.y;
             if (p.to && p.from) {
-                const dur = Math.max(1, p.to.t - p.from.t);
-                const t = Math.min(1, Math.max(0, (now - p.from.t) / dur));
-                // Linear interpolation — constant speed (matches
-                // AnimationEngine.animateMove characteristic).
-                x = p.from.x + (p.to.x - p.from.x) * t;
-                y = p.from.y + (p.to.y - p.from.y) * t;
-                p.x = x; p.y = y;
-                if (t >= 1) { p.from = null; p.to = null; p.state = 'idle'; }
+                p.x = x; p.y = y;                 // commit cache for serialize / debug
+                if (now >= p.to.t) { p.from = null; p.to = null; p.state = 'idle'; }
             }
             this.pitch.updatePlayerPosition(+idStr, x, y);
             if (debug) this._updateSpeedLabel(+idStr, x, y, p, now);
@@ -1013,6 +989,9 @@ class MatchFlow {
         const walker = this._walker || (window.sim && window.sim.walker);
         if (!walker || !walker.ball) return;
         const b = walker.ball;
+        // Keep the on-pitch ball-carrier highlight in sync with the live owner
+        // (was driven by the now-removed legacy drift tick; per-frame is crisper).
+        this.pitch?.setBallCarrier?.(b.ownerId ?? this._ballOwner ?? null);
         const ballEl = this.pitch?.ballElement;
         if (!ballEl) return;
 
@@ -1470,8 +1449,10 @@ class MatchFlow {
     _vis(id)  {
         const w = this._walker;
         if (w && w.players[id]) {
-            const p = w.players[id];
-            return { ...this.pitch.playerVisuals[id], pitchX: p.x, pitchY: p.y };
+            // Live interpolated position from the walker (single source) — not
+            // the cached x/y, so logic agrees with the painted dot mid-tween.
+            const pos = w._getPos(id);
+            return { ...this.pitch.playerVisuals[id], pitchX: pos.x, pitchY: pos.y };
         }
         return this.pitch.playerVisuals[id];
     }
@@ -1661,21 +1642,23 @@ class MatchFlow {
     _pushMult(id) {
         const h = this._home.get(id);
         if (!h) return 0;
-        // How much of the team vertical shift each role takes. Defenders now
-        // step up meaningfully (so the back line reaches ~halfway when the
-        // team attacks, and drops onto its own box when defending); forwards
-        // take the most (pin the last line / drop to midfield).
+        // How much of the team vertical shift each role takes. The block stays
+        // COMPACT and slides as a near-rigid unit (weights near 1.0), rather
+        // than stretching: when the ball is in the opponent box the WHOLE back
+        // line steps up to ~halfway (where the offside line they set keeps the
+        // attack ahead of them), and when defending the forwards track back to
+        // ~halfway. Only the deepest covering defender lags a little.
         let base;
         if (id < 100) {
-            if      (h.x < 15) base = 0.35;   // deepest CB / sweeper
-            else if (h.x < 35) base = 0.85;   // centre-backs, full-backs
-            else if (h.x < 60) base = 1.00;   // midfield
-            else               base = 1.30;   // forwards
+            if      (h.x < 16) base = 0.70;   // deepest CB / sweeper — covers a touch deeper
+            else if (h.x < 38) base = 1.00;   // centre-backs, full-backs — step up to halfway
+            else if (h.x < 60) base = 1.05;   // midfield
+            else               base = 1.10;   // forwards (offside-pinned at the front)
         } else {
-            if      (h.x > 85) base = 0.35;
-            else if (h.x > 65) base = 0.85;
-            else if (h.x > 40) base = 1.00;
-            else               base = 1.30;
+            if      (h.x > 84) base = 0.70;
+            else if (h.x > 62) base = 1.00;
+            else if (h.x > 40) base = 1.05;
+            else               base = 1.10;
         }
         // CM 01/02 forwardRuns instruction: 'often' players push 25 % harder past their home X
         // when the team is attacking; 'rarely' players hold their ground (×0.65).
@@ -1710,6 +1693,12 @@ class MatchFlow {
         return x;
     }
 
+    // The player's LINE ANCHOR — where his formation slot sits right now, given
+    // the team's vertical line (the eased _push accordion, shared by role via
+    // _pushMult so the block stays compact) plus any tactical arrow, capped by
+    // the offside line. This is the single "home" everything positions around:
+    // the in-possession model (_positioningTarget) optimises a spot near it, and
+    // the defensive intents leash to it. No phase-delta / preset layers.
     _targetPos(id) {
         const h = this._home.get(id);
         if (!h) return null;
@@ -1769,8 +1758,8 @@ class MatchFlow {
     // a small transient bump on an event.)
     _applyPush(team, delta) {
         const opp = team === 'player' ? 'cpu' : 'player';
-        this._push[team] = Math.max(-22, Math.min(26, this._push[team] + delta));
-        this._push[opp]  = Math.max(-22, Math.min(26, this._push[opp]  - delta * 0.45));
+        this._push[team] = Math.max(-24, Math.min(30, this._push[team] + delta));
+        this._push[opp]  = Math.max(-24, Math.min(30, this._push[opp]  - delta * 0.45));
     }
 
     // ─── Idle drift ───────────────────────────────────────────────────────────────
@@ -1789,19 +1778,6 @@ class MatchFlow {
         const wide    = h.y < 28 || h.y > 72;
         const forward = id < 100 ? h.x >= 55 : h.x <= 45;
         return wide && forward;
-    }
-
-    // Dispatch — picks the V1/V2/V3 implementation each tick.
-    _driftTick() {
-        // Keep the on-pitch ball-carrier highlight in sync with whoever
-        // currently owns the ball (no-ops when the carrier is unchanged).
-        this.pitch?.setBallCarrier?.(this._ballOwner);
-        // Legacy drift movement stands down when the V5 walker is the engine
-        // (it moves every outfielder itself via _agentOffBallStep).
-        if (this._walker) return;
-        if (this.engineVersion === 'V1')      this._driftTickV1();
-        else if (this.engineVersion === 'V2') this._driftTickV2();
-        else                                  this._driftTickV3();
     }
 
     // ════════════════════════════════════════════════════════════════════
@@ -2016,6 +1992,278 @@ class MatchFlow {
         return { x: this._clamp(fx), y: this._clamp(fy) };
     }
 
+    // ── Off-ball positioning utility (DPR: computes a target; the single
+    //    agent writer moves the player) ───────────────────────────────────
+    // Each in-possession off-ball player scores a few candidate spots and
+    // moves toward the best by three objectives: REDUCE HIS PRESSURE (be open),
+    // INCREASE ZONE STRENGTH (occupy where the opponent is thin / overload),
+    // and ALIGN WITH TEAM INTENT (the more we attack, the more it weights
+    // threat + role end-product). Forwards weight a clean SHOT, wide players a
+    // clean CROSS. Leash-bounded so shape holds.
+    _nearestOppDistAt(x, y, team) {
+        const oppSide = team === 'player' ? 'cpu' : 'player';
+        let best = 99;
+        for (const id of this._outfield(oppSide)) {
+            const p = this._vis(id); if (!p) continue;
+            const d = Math.hypot(p.pitchX - x, p.pitchY - y);
+            if (d < best) best = d;
+        }
+        return best;
+    }
+    _shotValueAt(x, y, dir, offside) {
+        const goalX = dir > 0 ? 100 : 0;
+        const dist = Math.hypot(goalX - x, 50 - y);
+        let onside = 1;
+        if (offside != null) onside = (dir > 0 ? x <= offside + 1 : x >= offside - 1) ? 1 : 0.15;
+        const central = 1 - Math.min(1, Math.abs(y - 50) / 30);   // shooting angle
+        return Math.exp(-dist / 14) * (0.4 + 0.6 * central) * onside;
+    }
+    _crossValueAt(x, y, dir) {
+        const adv  = dir > 0 ? x / 100 : (100 - x) / 100;          // toward opp byline
+        const wide = Math.min(1, Math.abs(y - 50) / 42);           // 1 at touchline
+        return Math.max(0, (adv - 0.55) / 0.45) * wide;            // only advanced + wide
+    }
+    // How clear the passing lane A→B is of `team`'s opponents (0 blocked … 1
+    // clear). Used so off-ball players move to where they're actually PASSABLE
+    // to, not just to open grass. Cheap: nearest opponent's perpendicular
+    // distance to the segment, considering only opponents between A and B.
+    _laneOpen(ax, ay, bx, by, team) {
+        const dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+        if (len2 < 1) return 1;
+        const oppSide = team === 'player' ? 'cpu' : 'player';
+        let minPerp = 99;
+        for (const oid of this._outfield(oppSide)) {
+            const p = this._vis(oid); if (!p) continue;
+            const t = ((p.pitchX - ax) * dx + (p.pitchY - ay) * dy) / len2;
+            if (t < 0.1 || t > 1.05) continue;                    // only between carrier and target
+            const perp = Math.hypot(p.pitchX - (ax + dx * t), p.pitchY - (ay + dy * t));
+            if (perp < minPerp) minPerp = perp;
+        }
+        return Math.max(0, Math.min(1, minPerp / 4));             // <4u → blocked, ≥4u → clear
+    }
+    // The off-ball objective — same currency as on-ball decisions (the walker's
+    // value core V / λ). A spot is good if it RAISES TEAM POSSESSION VALUE:
+    //   • SUPPORT — being a passing option for the carrier: completion × V(here)
+    //     − λ·risk. This is literally _actionValue for a pass to this spot, so
+    //     "move to be passable to" is judged the same as the carrier judging the
+    //     pass. Dominant near the ball; fades when unreachable.
+    //   • THREAT — V(here): occupying a spot the team can play into / that's
+    //     dangerous. Pulls each player to the front of his zone in attack.
+    //   • ROLE PRIOR + SPACING — a loose pull to the formation slot (the hard
+    //     leash in _positioningTarget keeps real shape) and anti-clustering.
+    // Offside/space/end-product all fall out of V, so no separate terms.
+    //   info = { home, leash, carrier, mates }
+    _positionUtility(x, y, ctx, info) {
+        const { home, leash, carrier, mates } = info;
+        const dir = ctx.dir, side = ctx.team, oppSide = side === 'player' ? 'cpu' : 'player';
+        const att = ctx.attackUrge ?? 0.5;
+        const L = leash || 14;
+        const w = this._walker;
+        const V = (xx, yy, s) => (w?._V ? w._V(xx, yy, s) : 0);
+        const lam = w?._lambda ? w._lambda(side) : 1;
+
+        // THREAT — value of occupying this spot.
+        const threat = V(x, y, side);
+
+        // SUPPORT — value of being a passing option here (same currency as a pass).
+        let support = 0;
+        if (carrier) {
+            const d = Math.hypot(x - carrier.x, y - carrier.y);
+            const reach = d < 4 ? 0.2 : d <= 28 ? 1 : Math.max(0, 1 - (d - 28) / 18);
+            const c = this._laneOpen(carrier.x, carrier.y, x, y, side) * reach;
+            support = Math.max(0, c * V(x, y, side) - lam * (1 - c) * V(x, y, oppSide));
+        }
+
+        // ROLE PRIOR (loose, asymmetric: roaming forward is cheap) + anti-cluster.
+        const advX = dir > 0 ? x : 100 - x, advHomeU = dir > 0 ? home.x : 100 - home.x;
+        const range = (advX >= advHomeU - 1) ? L * 1.8 : L * 0.55;
+        const shape = 1 - Math.min(1, Math.hypot(x - home.x, y - home.y) / range);
+        let crowd = 0;
+        if (mates) for (const m of mates) { const dd = Math.hypot(x - m.x, y - m.y); if (dd < 11) crowd += (11 - dd) / 11; }
+        const spacing = Math.max(0, 1 - crowd * 0.6);
+
+        // support + threat carry V-scale values (~0..0.4) → weighted up so they
+        // dominate the dimensionless priors. Attack intent tilts toward them.
+        return (3.0 + att * 2.0) * support
+             + (2.2 + att * 2.0) * threat
+             + 0.45 * shape
+             + 0.40 * spacing;
+    }
+
+    // Lively off-ball movement: a STICKY, randomised, forward-biased run offset
+    // that makes attackers drift into varied positions during a team attack
+    // rather than sitting on the utility optimum. It's committed for a short
+    // window (then re-rolled) so it reads as a purposeful run, not per-tick
+    // jitter. Magnitude grows with attackUrge, the player's eagerness
+    // (runTendency) and how advanced his role is — so forwards/wingers roam
+    // freely, midfielders less, and defenders barely (the back line stays
+    // compact). Returns {dx,dy} to shift the positioning anchor by.
+    _offBallRun(id, dna, ctx, home) {
+        const clear = () => { if (this._runBias) this._runBias[id] = null; return { dx: 0, dy: 0 }; };
+        if (!ctx.inPossession) return clear();
+        const att = ctx.attackUrge ?? 0.5;
+        if (att < 0.4) return clear();                       // only during a genuine attack
+        const dir  = ctx.dir;
+        const ownX = dir > 0 ? home.x : 100 - home.x;        // 0 own goal … 100 opp goal
+        const roleF = ownX > 62 ? 1.0 : ownX > 45 ? 0.6 : 0.15;   // fwd / advanced mid / defender
+        const now = performance.now();
+        let r = (this._runBias ||= {})[id];
+        if (!r || now >= r.until) {
+            const eager = dna?.runTendency ?? 0.5;
+            const band  = (att - 0.4) / 0.6;                 // 0..1 across the attack range
+            // Each window the player either makes a RUN or takes a breather
+            // (COOL DOWN — holds position). Eager players in a strong attack run
+            // more often; everyone gets rest spells between bursts so they don't
+            // sprint about non-stop.
+            const pRun = Math.min(0.85, 0.25 + band * 0.35 + (eager - 0.5) * 0.5);
+            if (Math.random() < pRun) {                      // RUN — a forward burst
+                const amp = (4 + band * 9) * roleF * (0.6 + eager * 0.8);
+                const fwd = Math.random();                   // forward magnitude
+                const lat = Math.random() * 2 - 1;           // lateral direction
+                const dx = dir * amp * (0.45 + 0.55 * fwd);  // always biased forward
+                const dy = amp * lat * 0.7;
+                r = this._runBias[id] = { dx, dy, until: now + this._ms(800 + Math.random() * 900) };
+            } else {                                         // COOL DOWN — hold / recover
+                r = this._runBias[id] = { dx: 0, dy: 0, until: now + this._ms(1100 + Math.random() * 1600) };
+            }
+        }
+        return { dx: r.dx, dy: r.dy };
+    }
+
+    // THE single off-ball positioning model (in possession). One relational
+    // objective, one tuning surface (the weights in _positionUtility):
+    //   • support the carrier (open passing options around the ball),
+    //   • spread out (anti-cluster), occupy/exploit space, end-product,
+    //   • formation as a loose leash + a hard leash to keep team shape.
+    // Candidates: the player's current spot, his (run-biased) home anchor, a
+    // ring around it, supporting spots around the CARRIER, and danger anchors.
+    // Which of `team`'s players are COMMITTED to pressing the opponent carrier.
+    // Sticky: a commitment is HELD until the situation changes (the carrier
+    // changes, possession flips, or a re-roll window elapses), so pressers don't
+    // flicker on/off each tick. Who commits is a CHANCE: team pressing tactics ×
+    // the carrier's zone-threat (press harder where it's dangerous) × the
+    // player's aggression — rolled for the nearest few when the situation is
+    // fresh. Maintained ones that lose the carrier are dropped.
+    _pressersFor(team) {
+        const owner = this._ballOwner;
+        this._pressCommit  ||= {};
+        this._pressLastOwner ||= {};
+        this._pressRollAt  ||= {};
+        const committed = new Set();
+        if (owner == null) { return committed; }
+        const cv = this._posAt(owner);
+        if (!cv) return committed;
+        const carrier = { x: cv.pitchX, y: cv.pitchY };
+        const now = performance.now();
+
+        // New carrier → the old commitments are moot.
+        if (this._pressLastOwner[team] !== owner) {
+            for (const id of this._outfield(team)) delete this._pressCommit[id];
+            this._pressLastOwner[team] = owner;
+            this._pressRollAt[team] = 0;            // force a fresh roll now
+        }
+        // Maintain valid commitments; drop anyone who's lost the carrier / can't go.
+        for (const id of this._outfield(team)) {
+            if (!this._pressCommit[id]) continue;
+            const p = this._posAt(id);
+            if (p && Math.hypot(p.pitchX - carrier.x, p.pitchY - carrier.y) < 32
+                && !this._isStunned(id) && !this._walker?._hold?.[id]) committed.add(id);
+            else delete this._pressCommit[id];
+        }
+
+        // Roll fresh commitments only on a window (sticky in between).
+        if (now >= (this._pressRollAt[team] || 0)) {
+            this._pressRollAt[team] = now + this._ms(1500);
+            const oppOf = team === 'player' ? 'cpu' : 'player';
+            const V = (x, y, s) => (this._walker?._V ? this._walker._V(x, y, s) : 0);
+            const stakes = Math.min(1, (V(carrier.x, carrier.y, team) + V(carrier.x, carrier.y, oppOf)) / 0.45);
+            const cd = this._teamTactics?.[team]?.closingDown || 'standard';
+            let base = ({ always: 0.9, standard: 0.6, 'own-half': 0.5, 'stand-off': 0.25 })[cd] ?? 0.6;
+            if (cd === 'own-half') {                       // only engage in our own half
+                const inOwnHalf = team === 'player' ? carrier.x < 50 : carrier.x > 50;
+                if (!inOwnHalf) base *= 0.3;
+            }
+            const pressChance = Math.min(0.97, base * (0.35 + 0.65 * stakes));
+            const want = stakes > 0.6 ? 2 : 1;            // dangerous zone → press in pairs
+            const cands = this._outfield(team)
+                .map(id => { const p = this._posAt(id); return p ? { id, d: Math.hypot(p.pitchX - carrier.x, p.pitchY - carrier.y) } : null; })
+                .filter(Boolean)
+                .filter(c => c.d < 26 && !committed.has(c.id) && !this._isStunned(c.id) && !this._walker?._hold?.[c.id])
+                .sort((a, b) => a.d - b.d);
+            for (const c of cands) {
+                if (committed.size >= want) break;
+                const pl = this._walker?._playerFromSlot?.(c.id) || {};
+                const agg = ((pl.aggression ?? pl.workRate ?? 55) + (pl.anticipation ?? 55)) / 200;
+                if (Math.random() < pressChance * (0.6 + 0.8 * agg)) {
+                    this._pressCommit[c.id] = owner;
+                    committed.add(c.id);
+                }
+            }
+        }
+        return committed;
+    }
+
+    _positioningTarget(id, v, dna, ctx) {
+        const dir = ctx.dir;
+        const home = this._targetPos(id) || this._home.get(id) || { x: v.pitchX, y: v.pitchY };
+        const role = this._playerInfo?.[id]?.position || 'CM';
+        const isFwd  = ['ST', 'CF', 'CAM'].includes(role);
+        const isWide = ['LW', 'RW', 'LM', 'RM', 'LWB', 'RWB', 'LB', 'RB'].includes(role);
+        const offside = ctx.offsideLine;
+        const leash = dna.leash || 14;
+
+        // Who has the ball, and where the teammates are (for support + spacing).
+        const ownerId = this._ballOwner;
+        const cp = (ownerId != null && ownerId !== id) ? this._posAt(ownerId) : null;
+        const carrier = cp ? { x: cp.pitchX, y: cp.pitchY } : null;
+        const mates = [];
+        for (const mid of this._outfield(ctx.team)) {
+            if (mid === id || mid === ownerId) continue;
+            const mp = this._posAt(mid);
+            if (mp) mates.push({ x: mp.pitchX, y: mp.pitchY });
+        }
+        const info = { isFwd, isWide, offside, home, leash, carrier, mates };
+
+        // Sticky forward-biased run noise → shift the search anchor (liveliness
+        // for players away from the ball). Clamped within the leash of true home.
+        const run = this._offBallRun(id, dna, ctx, home);
+        let aX = home.x + run.dx, aY = home.y + run.dy;
+        const ad = Math.hypot(aX - home.x, aY - home.y);
+        if (ad > leash) { const k = leash / ad; aX = home.x + (aX - home.x) * k; aY = home.y + (aY - home.y) * k; }
+        const anchor = { x: this._clamp(aX), y: this._clamp(aY) };
+
+        const cands = [{ x: v.pitchX, y: v.pitchY }, { x: anchor.x, y: anchor.y }];
+        const R = Math.min(leash, 13);
+        for (let a = 0; a < 8; a++) { const ang = a * Math.PI / 4; cands.push({ x: anchor.x + Math.cos(ang) * R, y: anchor.y + Math.sin(ang) * R }); }
+
+        // SUPPORTING spots around the carrier (a few angles + one ahead of him).
+        // Out-of-leash ones are rejected below, so only players who can actually
+        // reach support do — the rest occupy space.
+        if (ctx.inPossession && carrier) {
+            const baseAng = Math.atan2(v.pitchY - carrier.y, v.pitchX - carrier.x);
+            for (const off of [-0.6, 0, 0.6]) {
+                cands.push({ x: carrier.x + Math.cos(baseAng + off) * 14, y: carrier.y + Math.sin(baseAng + off) * 14 });
+            }
+            cands.push({ x: carrier.x + dir * 15, y: v.pitchY });   // run ahead of the ball
+        }
+
+        const att = ctx.attackUrge ?? 0.5;
+        if (ctx.inPossession && att > 0.35) {        // attacking — add danger anchors
+            const goalX = dir > 0 ? 100 : 0;
+            if (isFwd)  cands.push({ x: goalX - dir * 6, y: 44 }, { x: goalX - dir * 6, y: 56 }, { x: goalX - dir * 11, y: 50 }, { x: goalX - dir * 17, y: 50 });
+            if (isWide) { const wy = home.y < 50 ? 12 : 88; cands.push({ x: goalX - dir * 3, y: wy }, { x: goalX - dir * 13, y: wy }, { x: goalX - dir * 9, y: 50 }); }
+        }
+
+        let best = cands[0], bestU = -Infinity;
+        for (const c of cands) {
+            const cx = this._clamp(c.x), cy = this._clamp(c.y);
+            if (Math.hypot(cx - home.x, cy - home.y) > leash * 1.05) continue;   // hard leash → team shape
+            const u = this._positionUtility(cx, cy, ctx, info);
+            if (u > bestU) { bestU = u; best = { x: cx, y: cy }; }
+        }
+        return best;
+    }
+
     _agentOffBallStep() {
         // Post-goal return phase owns all movement — don't let ball-relative
         // off-ball logic fight the jog-back to kickoff positions.
@@ -2100,12 +2348,15 @@ class MatchFlow {
             // Eased (×0.12) so the block slides rather than snaps. Mentality
             // biases the whole thing forward/back.
             let pushTarget;
-            if (inPossession)           pushTarget = (advance - 45) * 0.55;   // adv 90 → +24.75
+            if (inPossession)           pushTarget = (advance - 40) * 0.62;   // adv 85 → +27.9 (capped); starts climbing in own half
             else if (ownerTeam == null) pushTarget = (advance - 50) * 0.20;   // loose ball — mild
             else                        pushTarget = (advance - 55) * 0.50;   // opp deep → strongly −
             pushTarget += (tac.mentality || 0) * 2.5;
-            pushTarget = Math.max(-22, Math.min(26, pushTarget));
-            this._push[team] = (this._push[team] || 0) + (pushTarget - (this._push[team] || 0)) * 0.12;
+            pushTarget = Math.max(-24, Math.min(30, pushTarget));
+            // Eased so the block slides rather than snaps — but quick enough
+            // (×0.18) that the line is actually high by the time an attack
+            // reaches the final third, not still climbing as the move breaks down.
+            this._push[team] = (this._push[team] || 0) + (pushTarget - (this._push[team] || 0)) * 0.18;
 
             // attackUrge (0..1) — how strongly the SITUATION says "attack" vs
             // "keep the ball". Drives the ATTACK-vs-SUPPORT category split in
@@ -2137,11 +2388,88 @@ class MatchFlow {
                 inTransition, wonTeam: this._agentWonTeam,
             };
 
+            // COLLECT_LOOSE_BALL — when the ball is loose (a contested phase, no
+            // owner), the player(s) best placed AND most willing to graft for it
+            // break to collect it; the rest hold shape. Grafting for a loose
+            // ball is your job in YOUR third and costs stamina, so willingness =
+            // reach × workRate × third-responsibility × condition. A CB chases a
+            // loose ball in the defensive third hard; a CF mostly leaves it (low
+            // responsibility there) — but pounces on one in the attacking third.
+            // The walker's _stepLoose resolves who actually claims it.
+            const looseChasers = new Set();
+            let looseEffort = 'run';
+            if (this._walker?._loose) {
+                const oppOf = team === 'player' ? 'cpu' : 'player';
+                const V = (xx, yy, s) => (this._walker?._V ? this._walker._V(xx, yy, s) : 0);
+                // STAKES = the zone's threat value: our threat if we win it +
+                // their threat if they win it. High in EITHER box, low in the
+                // middle. Drives urgency (effort) and how many commit.
+                const stakes = Math.min(1, (V(ballAim.x, ballAim.y, team) + V(ballAim.x, ballAim.y, oppOf)) / 0.45);
+                looseEffort = stakes > 0.6 ? 'sprint' : stakes > 0.3 ? 'run' : 'jog';
+                const bx = dir > 0 ? ballAim.x : 100 - ballAim.x;            // 0 own goal … 100 opp
+                const ballThird = bx < 33 ? 0 : bx < 67 ? 1 : 2;            // def / mid / att
+                const scored = [];
+                for (const pid of this._outfield(team)) {
+                    if (this._walker?._hold?.[pid] || this._isStunned(pid)) continue;
+                    const p = this._posAt(pid); if (!p) continue;
+                    const d = Math.hypot(p.pitchX - ballAim.x, p.pitchY - ballAim.y);
+                    if (d > 35) continue;                                   // out of realistic reach
+                    const home = this._home.get(pid) || { x: p.pitchX, y: p.pitchY };
+                    const hx = dir > 0 ? home.x : 100 - home.x;
+                    const playerThird = hx < 33 ? 0 : hx < 67 ? 1 : 2;
+                    const resp  = Math.max(0.12, 1 - Math.abs(ballThird - playerThird) * 0.45);
+                    const pl    = this._walker?._playerFromSlot?.(pid) || {};
+                    const wr    = (pl.workRate ?? pl.offTheBall ?? 55) / 100;
+                    const cond  = (typeof pl.condition === 'number' ? pl.condition : 80) / 100;
+                    const reach = Math.max(0, 1 - d / 35);
+                    // …× the zone stakes: a high-value loose ball draws committed
+                    // chasers, a midfield nothing-ball barely registers.
+                    const score = reach * (0.25 + 0.75 * wr) * resp * (0.55 + 0.45 * cond) * (0.4 + 0.6 * stakes);
+                    scored.push({ pid, score, d });
+                }
+                scored.sort((a, b) => b.score - a.score);
+                for (const s of scored) if (s.d < 4) looseChasers.add(s.pid);            // at his feet — take it
+                if (!looseChasers.size && scored[0]) looseChasers.add(scored[0].pid);    // else the most willing/able
+                if (scored[0] && scored[1] && scored[1].score > 0.30) looseChasers.add(scored[1].pid);  // a 2nd if keen
+            }
+
+            // PRESS — who commits to closing the opponent carrier. Tactics gate
+            // it, the carrier's zone-threat sets the chance for the nearest
+            // players to engage, and the commitment is held until the situation
+            // changes (see _pressersFor). Committed pressers go tight and duel.
+            const pressers = (!inPossession && ownerTeam) ? this._pressersFor(team) : null;
+
             this._outfield(team).forEach(id => {
+                if (this._walker?._loose && looseChasers.has(id)
+                    && !this._walker?._hold?.[id] && !this._isStunned(id)) {
+                    // Urgency (effort) set by the zone's stakes: flat-out for a
+                    // box loose ball, a jog for a midfield nothing-ball. Real
+                    // grafting (run/sprint) costs stamina; a jog barely does.
+                    if (looseEffort !== 'jog') this._walker?.drainCondition?.(this._walker._playerFromSlot?.(id), 'chase');
+                    this._moveAtPaceV4(id, ballAim.x, ballAim.y, looseEffort);
+                    return;
+                }
+                // Committed presser — go tight to the carrier (not a standoff)
+                // and challenge for the ball when close enough.
+                if (pressers && pressers.has(id) && !this._walker?._hold?.[id] && !this._isStunned(id)) {
+                    const cv = this._posAt(this._ballOwner);
+                    if (cv) {
+                        const d = Math.hypot(cv.pitchX - this._posAt(id).pitchX, cv.pitchY - this._posAt(id).pitchY);
+                        if (d <= 2.4) this._walker?._pressTackle?.(id, this._ballOwner);   // tight → duel
+                        else this._moveAtPaceV4(id, cv.pitchX, cv.pitchY, 'sprint');       // close him down
+                        return;
+                    }
+                }
+                if (id === this._ballOwner) return;     // event source owns the carrier
+                if (id === this._receivingId) return;   // incoming pass — owned by reception
                 if (id === this._ballOwner) return;     // event source owns the carrier
                 if (id === this._receivingId) return;   // incoming pass — owned by reception
                 if (this._scriptedIds.has(id)) return;  // set-piece / scenario owns this id
                 if (this._isStunned(id)) return;        // just dispossessed — out of action
+                if (this._walker?._hold?.[id]) return;  // stand-still parameter (testing) — 100%
+                const goTo = this._walker?._goTo?.[id]; // run-to-target (off the ball) — sprint there
+                if (goTo) { this._moveAtPaceV4(id, goTo.x, goTo.y, 'sprint'); return; }
+
                 const v   = this._posAt(id);
                 const dna = this._agentDNA?.[id];
                 if (!v || !dna) return;
@@ -2160,12 +2488,21 @@ class MatchFlow {
                 const choice = this._agentDecide(id, v, dna, ctx);
                 if (!choice) return;
 
-                // Leash — clamp the target within dna.leash of the player's
-                // tactical home so independent decisions never break shape.
-                const home = this._targetPos(id) || this._home.get(id) || { x: v.pitchX, y: v.pitchY };
-                const lx = this._leashClamp(choice.x, home.x, dna.leash);
-                const ly = this._leashClamp(choice.y, home.y, dna.leash);
-                this._moveAtPaceV4(id, lx, ly, MatchFlow.AGENT_EFFORT[choice.action] || 'run');
+                // WHERE he moves: in possession, the positioning utility (open
+                // space + thin zone + threat + a clean shot/cross for fwd/wide);
+                // out of possession, the intent's target (defend/cover). HOW he
+                // moves (effort) comes from the intent either way. Leash holds
+                // shape. (DPR: target only; the single _moveAtPaceV4 writes it.)
+                let tx, ty;
+                if (ctx.inPossession) {
+                    const spot = this._positioningTarget(id, v, dna, ctx);
+                    tx = spot.x; ty = spot.y;
+                } else {
+                    const home = this._targetPos(id) || this._home.get(id) || { x: v.pitchX, y: v.pitchY };
+                    tx = this._leashClamp(choice.x, home.x, dna.leash);
+                    ty = this._leashClamp(choice.y, home.y, dna.leash);
+                }
+                this._moveAtPaceV4(id, tx, ty, MatchFlow.AGENT_EFFORT[choice.action] || 'run');
             });
 
             // GK — an AGENT like everyone else (no longer a deterministic
@@ -2182,7 +2519,8 @@ class MatchFlow {
             // It still moves via _moveAtPaceV4 inside the agent step, so it's
             // part of the single-writer model.
             const gkId = team === 'player' ? 0 : 100;
-            if (!this._scriptedIds.has(gkId)) {
+            if (this._walker?._hold?.[gkId]) { /* stand-still parameter — keeper frozen */ }
+            else if (!this._scriptedIds.has(gkId)) {
                 const gv = this._posAt(gkId);
                 if (gv) {
                     const gkAdvance = team === 'player' ? gkBall.x : 100 - gkBall.x;
@@ -2565,167 +2903,6 @@ class MatchFlow {
         return null;
     }
 
-    // ── V1 — legacy drift (pre-CM-03/04-movement-model rewrite) ────────
-    // Picks 4 random outfielders per team per tick. Fixed amplitudes
-    // (yAmp 8 narrow / 15 wide, xAmp 10), 1900ms cadence. Ball owner
-    // still gets its ball position updated to follow drift.
-    _driftTickV1() {
-        ['player', 'cpu'].forEach(team => {
-            this._outfield(team)
-                .filter(id => !this._scriptedIds.has(id))
-                .sort(() => Math.random() - 0.5)
-                .slice(0, 4)
-                .forEach(id => {
-                    // Skip the ball-carrier — V5 walker owns their motion.
-                    // Without this, V1 drift would yank the carrier (and
-                    // their ball) mid-action.
-                    if (id === this._ballOwner) return;
-                    const t  = this._targetPos(id);
-                    const v  = this._vis(id);
-                    if (!t || !v) return;
-
-                    const lo = team === 'player' ?  4 : 30;
-                    const hi = team === 'player' ? 70 : 96;
-
-                    const h      = this._home.get(id);
-                    const isFwd  = h && (team === 'player' ? h.x >= 60 : h.x <= 40);
-                    const isWide = this._isWide(id);
-                    const free   = this._instruction(id, 'creativeFreedom') === 'high';
-                    const ampMul = free ? 1.7 : 1.0;
-                    const yAmp   = (isWide ? 15 : 8) * ampMul;
-                    const xAmp   = 10 * ampMul;
-                    let nx, ny;
-
-                    if (isFwd) {
-                        const line = this.getOffsideLine(team);
-                        if (line != null) {
-                            const hoverX = team === 'player'
-                                ? line - 0.5 - Math.random() * 4
-                                : line + 0.5 + Math.random() * 4;
-                            nx = this._clamp(hoverX, lo, hi);
-                        } else {
-                            nx = this._clamp(this._onside(id, t.x + (Math.random() - 0.5) * 6), lo, hi);
-                        }
-                        ny = this._clamp(t.y + (Math.random() - 0.5) * (12 * ampMul));
-                    } else {
-                        nx = this._clamp(t.x + (Math.random() - 0.5) * xAmp, lo, hi);
-                        ny = this._clamp(t.y + (Math.random() - 0.5) * yAmp);
-                    }
-                    const ms = 700 + Math.random() * 600;
-
-                    this.anim.animateMove(id, v.pitchX, v.pitchY, nx, ny, ms);
-                    if (id === this._ballOwner) this._animBall(nx, ny, ms * 0.85);
-                });
-        });
-    }
-
-    // ── V2 — CM 03/04-style movement model ─────────────────────────────
-    // Every outfield player drifts toward their tactical zone each tick.
-    // The ball owner is exempt — events (passes, dribbles, shots) own
-    // that player's motion and we must not cancel their in-flight
-    // animateMove. Team-phase nudge: _push (roughly [-10, +15]) biases
-    // the whole team's target X so the shape visibly shifts forward when
-    // pressing and back when retreating. Pace scales individual amplitude
-    // and tween duration so a winger covers more ground than a CB.
-    _driftTickV2() {
-        const ball = this._ballPos();
-        ['player', 'cpu'].forEach(team => {
-            const push     = this._push[team] || 0;
-            const dirSign  = team === 'player' ? 1 : -1;
-            const phaseX   = dirSign * Math.max(-6, Math.min(8, push * 0.55));
-            // Team-wide amplitude scaling. Attacking teams (push > 0)
-            // range wider — a gung-ho side's CB ventures into the
-            // midfield band. Defensive teams (push < 0) stay compact.
-            // Cap to ±35 % so the shape never disintegrates.
-            const teamAmpMul = 1 + Math.max(-0.30, Math.min(0.35, push * 0.04));
-            this._outfield(team).forEach(id => {
-                if (id === this._ballOwner) return;          // events own this player's motion
-                if (this._scriptedIds.has(id)) return;       // scenario script owns this player
-                const t  = this._targetPos(id);
-                const v  = this._vis(id);
-                if (!t || !v) return;
-
-                const lo = team === 'player' ?  4 : 30;
-                const hi = team === 'player' ? 70 : 96;
-
-                const h      = this._home.get(id);
-                const isFwd  = h && (team === 'player' ? h.x >= 60 : h.x <= 40);
-                const isWide = this._isWide(id);
-                const free   = this._instruction(id, 'freeRole') === 'yes';
-                // Pace-scaled amplitude — default 70 if unknown; 40..95 → 0.75..1.30.
-                const pace   = this._playerInfo?.[id]?.pace ?? 70;
-                const paceMul = 0.75 + Math.max(0, Math.min(55, pace - 40)) / 55 * 0.55;
-                const ampMul = paceMul * (free ? 1.55 : 1.0) * teamAmpMul;
-                const yAmp   = (isWide ? 11 : 6.5) * ampMul;
-                const xAmp   = 7.5 * ampMul;
-
-                // Ball-pull — drift target gravitates toward the ball.
-                // Closer + more attacking team + forward-role → bigger pull.
-                // Defenders pull less so the back-line stays disciplined.
-                // Pull is capped so a CB can drift into a CDM zone (adjacent
-                // area) but won't end up in the box on a routine drift.
-                let pullX = 0, pullY = 0;
-                if (ball) {
-                    const dx   = ball.x - h.x;
-                    const dy   = ball.y - h.y;
-                    const dist = Math.hypot(dx, dy);
-                    const proximity = Math.max(0, Math.min(1, (40 - dist) / 40));
-                    // Role weighting — forwards & wingers chase, CBs stay.
-                    let rolePull;
-                    if (isFwd)                                     rolePull = 1.30;
-                    else if (team === 'player' ? h.x < 20 : h.x > 80) rolePull = 0.40;  // CBs/GK
-                    else if (team === 'player' ? h.x < 40 : h.x > 60) rolePull = 0.70;  // FBs/CDM
-                    else                                           rolePull = 1.05;    // MID
-                    if (free) rolePull *= 1.30;
-                    // Attacking team pulls harder, defending less.
-                    const teamPull = Math.max(0.5, Math.min(1.45, 1 + push * 0.045));
-                    // Scale chosen so the pull is meaningful but never
-                    // breaks the shape — Y is the dominant axis (lateral
-                    // support play), X is smaller (so a CB doesn't sprint
-                    // into the striker zone on every tick).
-                    const pullScale = rolePull * teamPull * proximity;
-                    pullX = dx * 0.10 * pullScale;
-                    pullY = dy * 0.22 * pullScale;
-                    // Hard caps so adjacent-area drift is the rule, not
-                    // long-distance teleporting.
-                    pullX = Math.max(-9, Math.min(9, pullX));
-                    pullY = Math.max(-14, Math.min(14, pullY));
-                }
-                let nx, ny;
-
-                if (isFwd) {
-                    const line = this.getOffsideLine(team);
-                    if (line != null) {
-                        const hoverX = team === 'player'
-                            ? line - 0.5 - Math.random() * 4
-                            : line + 0.5 + Math.random() * 4;
-                        nx = this._clamp(hoverX + phaseX + pullX, lo, hi);
-                    } else {
-                        nx = this._clamp(this._onside(id, t.x + phaseX + pullX + (Math.random() - 0.5) * 5), lo, hi);
-                    }
-                    ny = this._clamp(t.y + pullY + (Math.random() - 0.5) * (9 * ampMul));
-                } else {
-                    nx = this._clamp(t.x + phaseX + pullX + (Math.random() - 0.5) * xAmp, lo, hi);
-                    ny = this._clamp(t.y + pullY + (Math.random() - 0.5) * yAmp);
-                }
-                const baseMs = 900 - paceMul * 200;          // ~640..900ms
-                const ms     = baseMs + Math.random() * 500;
-
-                this.anim.animateMove(id, v.pitchX, v.pitchY, nx, ny, ms);
-            });
-        });
-    }
-
-    // ── V3 — V2 + experimental layer ───────────────────────────────────
-    // V3 is V2's drift exactly, plus the vision-cone overlay refresh.
-    // The behavioural differences live in _evDribble / _evOneOnOne /
-    // _animBallJuggle, which read `this.engineVersion` to decide whether
-    // to play the rich animation (V3) or fall back to a simple snap (V2).
-    _driftTickV3() {
-        this._driftTickV2();
-        this._renderVisionCones();
-    }
-
     // Carry the ball — usually a forward advance with the ball juggling
     // at the carrier's feet. When facingFwd === false (player just
     // received a long ball / back-pass and is oriented backward), the
@@ -3101,7 +3278,7 @@ class MatchFlow {
         // drift-version flag (a leftover 'V1'/'V2' in localStorage was making
         // dribbles take the no-advance fallback → the carrier never got past
         // his man and re-took-on the same defender forever).
-        const rich = (this.engineVersion === 'V3') || (this._walker != null);
+        const rich = (this._walker != null);
         if (!rich) {
             // Simple V1/V2 path: resolve a dribbler id (sim or nearest-to-ball
             // fallback) and just bring the ball to them.
@@ -3251,7 +3428,7 @@ class MatchFlow {
         // drift-version flag (a leftover 'V1'/'V2' in localStorage was making
         // dribbles take the no-advance fallback → the carrier never got past
         // his man and re-took-on the same defender forever).
-        const rich = (this.engineVersion === 'V3') || (this._walker != null);
+        const rich = (this._walker != null);
         if (!rich) return;
 
         // Resolve crosser — wide player; fall back to nearest to ball.
@@ -3330,6 +3507,11 @@ class MatchFlow {
     // football-sim.js's new carryEvent to make on-ball runs visible.
     _evCarry({ carrier, team, success = true }) {
         if (carrier == null || !this._vis(carrier)) return;
+        // Cancel a STALE carry: if a turnover changed who has the ball since
+        // this action was decided, the carrier no longer owns it — do NOT
+        // re-assert ownership or drag the ball, or the dispossessed player
+        // glues it back to his feet (the repeating-tackle livelock).
+        if (this._walker && this._walker.currentCarrier !== carrier) return;
         const dir = team === 'player' ? 1 : -1;
         const facingFwd = this.facingGoal(carrier, team);
         this._ballOwner = carrier;
@@ -3357,7 +3539,7 @@ class MatchFlow {
         // drift-version flag (a leftover 'V1'/'V2' in localStorage was making
         // dribbles take the no-advance fallback → the carrier never got past
         // his man and re-took-on the same defender forever).
-        const rich = (this.engineVersion === 'V3') || (this._walker != null);
+        const rich = (this._walker != null);
         if (!rich) return;
         if (striker == null || !this._vis(striker)) {
             const fwds = this._outfield(team);

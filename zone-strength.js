@@ -5,16 +5,20 @@
  *
  *   1. `bandRatings(team, formation)` → { attack, midfield, defense }
  *      The 3-band model the match engine actually reads. Players are binned
- *      by their position label into one of three buckets, a position-specific
- *      attribute formula gives each player a rating, the bucket average is
- *      taken, then multiplied by a formation bonus.
+ *      by their position label into one of three buckets; each player is
+ *      rated by their role-fit overall (Team.formationRoleOverall) for the
+ *      position they are deployed in, scaled by match-day condition; the
+ *      bucket average is taken, then multiplied by a formation bonus.
  *
  *   2. `gridStrengths({...})` → array of { player, cpu } for a `bands × lanes` grid
  *      The fine-grained spatial view used by the debug overlay. Each onfield
- *      player has a circular "influence radius"; their position-weighted overall
- *      (× stamina) is spread over every cell within that radius with linear
+ *      player has a circular "influence radius"; their role-fit overall
+ *      (× condition) is spread over every cell within that radius with linear
  *      falloff, and the cell's reported strength is the SUM of contributions —
  *      so more nearby players = higher number.
+ *
+ * Out-of-position is handled once, inside Team.formationRoleOverall — both
+ * models score a player against the role they are actually deployed in.
  *
  * No DOM dependencies. Pure functions, side-effect free.
  */
@@ -88,62 +92,121 @@ class ZoneStrength {
         ST:  'striker',       CF:  'striker',
     };
 
-    // CM/PES-style out-of-position penalty. Returns 0.50–1.00 based on how well the
-    // player's natural + secondary positions cover the position they're currently playing.
-    static positionMult(player) {
-        const natural = player.naturalPosition;
-        const playing = player.position;
-        if (!natural || !playing || natural === playing) return 1.00;            // 1.00 — natural
-        if ((player.secondaryPositions || []).includes(playing)) return 0.88;    // 0.88 — secondary
-        const fam = ZoneStrength.POSITION_FAMILY;
-        if (fam[natural] && fam[natural] === fam[playing])      return 0.72;     // 0.72 — same family
-        return 0.50;                                                              // 0.50 — different family
+    // Effective overall for the position the player is CURRENTLY deployed
+    // in — the same role-fit calculation the squad-selection logic and the
+    // match engine share. Team.formationRoleOverall already folds in the
+    // out-of-position penalty (per-attribute), so callers must NOT apply a
+    // separate position multiplier on top of this.
+    static roleOverall(player) {
+        if (player && typeof Team !== 'undefined' && Team.formationRoleOverall) {
+            return Team.formationRoleOverall(player, player.position);
+        }
+        return (player && player.overall) || 50;
     }
 
-    // Combined per-player multiplier used by all rating computations.
+    // Per-player condition multiplier — fatigue × morale. Out-of-position
+    // is handled inside roleOverall, so it is deliberately NOT included.
     static perPlayerMult(player) {
-        return ZoneStrength.fatigueMult(player)
-             * ZoneStrength.moraleMult(player)
-             * ZoneStrength.positionMult(player);
+        return ZoneStrength.fatigueMult(player) * ZoneStrength.moraleMult(player);
+    }
+
+    // Which band a position belongs to.
+    static _bandOf(position) {
+        if (ZoneStrength.ATTACK_POS.includes(position)) return 'attack';
+        if (ZoneStrength.MID_POS.includes(position))    return 'midfield';
+        return 'defense'; // DEFENSE_POS + GK
+    }
+
+    // Average a per-player instruction across the outfield players, as the
+    // index into `scale` (so the result is a 0..scale.length-1 mean).
+    // Returns null when no player carries a recognised value.
+    static _squadAvg(teamObj, key, scale) {
+        const out = (teamObj && teamObj.onField || [])
+            .filter(p => p && p.position !== 'GK');
+        let sum = 0, n = 0;
+        out.forEach(p => {
+            const i = scale.indexOf(p && p.instructions && p.instructions[key]);
+            if (i >= 0) { sum += i; n++; }
+        });
+        return n ? sum / n : null;
+    }
+
+    // ─── CM 01/02 Team Instructions → per-band strength multipliers ──────────
+    // The zone-strength bands fold in the team's tactical setup: an
+    // attacking side carries more threat (and less cover), pressing /
+    // hard tackling / man-marking firm up the midfield & defence, and
+    // Men Behind Ball is an ultra-defensive shell. Per-player Mentality /
+    // Closing Down / Tackling / Marking are read off the squad; Men
+    // Behind Ball is a team-wide toggle on `tactics`.
+    static tacticMult(teamObj, tactics) {
+        const m = { attack: 1, midfield: 1, defense: 1 };
+        if (!teamObj) return m;
+
+        // Mentality — per-player blend (index 0..4 → -2..+2).
+        const mi = ZoneStrength._squadAvg(teamObj, 'mentality',
+            ['ultra-def', 'defensive', 'normal', 'attacking', 'gung-ho']);
+        if (mi != null) {
+            const v = mi - 2;
+            m.attack   *= 1 + v * 0.13;
+            m.midfield *= 1 + v * 0.11;
+            m.defense  *= 1 - v * 0.13;
+        }
+        // Closing Down / Pressing (index 0..2 → -1..+1).
+        const ci = ZoneStrength._squadAvg(teamObj, 'closingDown',
+            ['low', 'normal', 'high']);
+        if (ci != null) {
+            const v = ci - 1;
+            m.midfield *= 1 + v * 0.10;
+            m.defense  *= 1 + v * 0.04;
+        }
+        // Tackling (index 0..2 → -1..+1).
+        const ti = ZoneStrength._squadAvg(teamObj, 'tackling',
+            ['easy', 'normal', 'hard']);
+        if (ti != null) {
+            const v = ti - 1;
+            m.defense  *= 1 + v * 0.07;
+            m.midfield *= 1 + v * 0.05;
+        }
+        // Marking — man-marking (index 1) tightens the rearguard.
+        const ki = ZoneStrength._squadAvg(teamObj, 'marking', ['zonal', 'man']);
+        if (ki != null) {
+            m.defense  *= 1 + ki * 0.05;
+            m.midfield *= 1 + ki * 0.03;
+        }
+        // Men Behind Ball — team-wide ultra-defensive shell.
+        if (tactics && tactics.menBehindBall === 'yes') {
+            m.attack   *= 0.70;
+            m.midfield *= 0.84;
+            m.defense  *= 1.30;
+        }
+        return m;
     }
 
     // ─── 3-band engine ratings ────────────────────────────────────────────────
-    static bandRatings(teamObj, formation) {
+    static bandRatings(teamObj, formation, tactics) {
         if (!teamObj || !teamObj.onField || teamObj.onField.length === 0) {
             return { attack: 50, midfield: 50, defense: 50 };
         }
         const bonus = ZoneStrength.formationBonus(formation);
+        const tm = ZoneStrength.tacticMult(teamObj, tactics);
         let atkSum = 0, atkN = 0, midSum = 0, midN = 0, defSum = 0, defN = 0;
 
         teamObj.onField.forEach(p => {
-            const fm = ZoneStrength.perPlayerMult(p);   // fatigue × morale
-
-            if (ZoneStrength.ATTACK_POS.includes(p.position)) {
-                const r = ((p.finishing || 50) * 0.30 + (p.offTheBall || 50) * 0.25 +
-                           (p.composure || 50) * 0.20 + (p.dribbling || 50) * 0.15 +
-                           (p.heading || 50) * 0.10) * fm;
-                atkSum += r; atkN++;
-            } else if (ZoneStrength.MID_POS.includes(p.position)) {
-                const r = ((p.passing || 50) * 0.25 + (p.vision || 50) * 0.20 +
-                           (p.creativity || 50) * 0.20 + (p.tackling || 50) * 0.15 +
-                           (p.stamina || 50) * 0.10 + (p.anticipation || 50) * 0.10) * fm;
-                midSum += r; midN++;
-            } else if (ZoneStrength.DEFENSE_POS.includes(p.position)) {
-                const r = ((p.marking || 50) * 0.30 + (p.tackling || 50) * 0.25 +
-                           (p.heading || 50) * 0.20 + (p.anticipation || 50) * 0.15 +
-                           (p.strength || 50) * 0.10) * fm;
-                defSum += r; defN++;
-            } else if (p.position === 'GK') {
-                const r = ((p.reflexes || 50) * 0.35 + (p.handling || 50) * 0.30 +
-                           (p.positioning || 50) * 0.20 + (p.composure || 50) * 0.15) * fm;
-                defSum += r; defN++;
-            }
+            // Each player contributes their role-fit overall for the
+            // position they are deployed in, scaled by match-day
+            // condition. An out-of-position player is already discounted
+            // inside roleOverall (Team.formationRoleOverall).
+            const r = ZoneStrength.roleOverall(p) * ZoneStrength.perPlayerMult(p);
+            if (ZoneStrength.ATTACK_POS.includes(p.position))       { atkSum += r; atkN++; }
+            else if (ZoneStrength.MID_POS.includes(p.position))     { midSum += r; midN++; }
+            else if (ZoneStrength.DEFENSE_POS.includes(p.position)) { defSum += r; defN++; }
+            else if (p.position === 'GK')                           { defSum += r; defN++; }
         });
 
         return {
-            attack:   (atkN > 0 ? atkSum / atkN : 50) * bonus.attack,
-            midfield: (midN > 0 ? midSum / midN : 50) * bonus.midfield,
-            defense:  (defN > 0 ? defSum / defN : 50) * bonus.defense,
+            attack:   (atkN > 0 ? atkSum / atkN : 50) * bonus.attack   * tm.attack,
+            midfield: (midN > 0 ? midSum / midN : 50) * bonus.midfield * tm.midfield,
+            defense:  (defN > 0 ? defSum / defN : 50) * bonus.defense  * tm.defense,
         };
     }
 
@@ -151,15 +214,17 @@ class ZoneStrength {
     //
     // Parameters:
     //   playerTeam, cpuTeam:  team objects with .onField
+    //   playerTactics, cpuTactics: each side's Team Instructions (so the
+    //                         grid reflects tactics, same as bandRatings)
     //   homeLookup(idx, isPlayerTeam) → { x, y } | undefined
     //                         (typically a thin wrapper around matchFlow._home.get(...))
-    //   overallOf(player)    → number (position-weighted overall, e.g. calculateOverall)
     //   bands, lanes         → grid dimensions
     //   radius               → pitch-percent influence radius
     //   scale                → tuning constant so cell totals land in a readable range
     static gridStrengths({
         playerTeam, cpuTeam,
-        homeLookup, overallOf,
+        playerTactics, cpuTactics,
+        homeLookup,
         bands = 5, lanes = 3,
         radius = 38, scale = 0.6,
     } = {}) {
@@ -167,14 +232,20 @@ class ZoneStrength {
         const laneSize = 100 / lanes;
         const cells = Array.from({ length: bands * lanes }, () => ({ player: 0, cpu: 0 }));
 
-        const place = (key, teamObj, isPlayer) => {
+        const place = (key, teamObj, isPlayer, tactics) => {
             if (!teamObj?.onField) return;
+            // Per-band tactic multipliers — each player's contribution is
+            // scaled by the multiplier for the band his position sits in.
+            const tm = ZoneStrength.tacticMult(teamObj, tactics);
             teamObj.onField.forEach((p, idx) => {
                 const home = homeLookup(idx, isPlayer);
                 if (!home) return;
-                const overall = overallOf(p);
-                const fm = ZoneStrength.perPlayerMult(p);   // fatigue × morale
-                const contribution = overall * fm * scale;
+                // Role-fit overall for the deployed position × condition,
+                // × the Team-Instruction multiplier for the player's band.
+                const bandMul = tm[ZoneStrength._bandOf(p && p.position)] || 1;
+                const contribution =
+                    ZoneStrength.roleOverall(p) * ZoneStrength.perPlayerMult(p)
+                    * bandMul * scale;
 
                 for (let l = 0; l < lanes; l++) {
                     const cy = (l + 0.5) * laneSize;
@@ -188,8 +259,8 @@ class ZoneStrength {
                 }
             });
         };
-        place('player', playerTeam, true);
-        place('cpu',    cpuTeam,    false);
+        place('player', playerTeam, true,  playerTactics);
+        place('cpu',    cpuTeam,    false, cpuTactics);
 
         return cells.map(c => ({
             player: c.player > 0.5 ? Math.round(c.player) : null,

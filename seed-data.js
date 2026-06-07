@@ -6750,6 +6750,7 @@
       name: "Japan",
       weight: 2,
       confidence: "authentic",
+      format: "last_first",
       first: [
         "Takumi",
         "Kaoru",
@@ -6840,6 +6841,7 @@
       name: "South Korea",
       weight: 2,
       confidence: "authentic",
+      format: "last_first",
       first: [
         "Heung-min",
         "Ui-jo",

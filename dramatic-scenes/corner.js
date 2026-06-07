@@ -217,9 +217,9 @@
             const foot = project(wx, wy, 0);
             const s = figScale(foot.depth);
             const g = draw.group().opacity(0);
-            g.ellipse(4.4 * s, 1.5 * s).fill('rgba(0,0,0,0.26)').center(foot.x, foot.y);
-            if (opts.back) NS._backFigure(g, foot.x, foot.y - 6 * s, player, color, s);
-            else           NS._figure(g, foot.x, foot.y - 6 * s, player, color, s, opts.gesture || 'default');
+            // ground shadow is now drawn by _figure / _backFigure itself
+            if (opts.back) NS._backFigure(g, foot.x, foot.y - 6 * s, player, color, s, opts.stance || 'default');
+            else           NS._figure(g, foot.x, foot.y - 6 * s, player, color, s, opts.gesture || 'default', opts.stance || 'default');
             return g;
         };
 
@@ -235,7 +235,10 @@
         ];
         cast.sort((a, b) => project(b.wx, b.wy, 0).depth - project(a.wx, a.wy, 0).depth);
         cast.forEach((c, i) => {
-            const g = place(c.wx, c.wy, c.player, c.color, { gesture: c.gesture });
+            // GK keeps his planted ready stance; box players get a little
+            // jostling variety so they don't all stand rigidly to attention.
+            const stance = c.gesture === 'spread' ? 'default' : (i % 2 ? 'default' : 'stride');
+            const g = place(c.wx, c.wy, c.player, c.color, { gesture: c.gesture, stance });
             setTimeout(() => g.animate(280).opacity(0.97), 350 + i * 70);
         });
 
@@ -276,8 +279,7 @@
         const tp = project(takerSpot[0], takerSpot[1], 0);
         const ts = figScale(tp.depth);
         const taker = draw.group().opacity(0);
-        taker.ellipse(5.0 * ts, 1.7 * ts).fill('rgba(0,0,0,0.3)').center(tp.x, tp.y);
-        NS._backFigure(taker, tp.x, tp.y - 6 * ts, takerPlayer, takerColor, ts);
+        NS._backFigure(taker, tp.x, tp.y - 6 * ts, takerPlayer, takerColor, ts, 'stride');
         setTimeout(() => taker.animate(380).opacity(1), 820);
 
         // ── Caption ──────────────────────────────────────────────────────

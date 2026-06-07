@@ -124,7 +124,7 @@
         const boxSpots = [{ x: 28, y: 42 }, { x: 72, y: 42 }];
         boxSpots.forEach((spot, i) => {
             const g = draw.group().opacity(0);
-            NS._figure(g, spot.x, spot.y, boxAttackers[i], takerColor, 0.7);
+            NS._figure(g, spot.x, spot.y, boxAttackers[i], takerColor, 0.7, 'default', 'stride');
             setTimeout(() => g.animate(280).opacity(0.95), 680 + i * 90);
         });
 
@@ -151,7 +151,7 @@
         const standsLeftOfBall = kickFoot !== 'left';       // right + both stand left
         const takerOffset = 7 * (standsLeftOfBall ? -1 : 1);
         const taker = draw.group().opacity(0);
-        NS._backFigure(taker, ballX + takerOffset, 82, takerPlayer, takerColor, 1.6);
+        NS._backFigure(taker, ballX + takerOffset, 82, takerPlayer, takerColor, 1.6, 'stride');
         setTimeout(() => taker.animate(380).opacity(1), 1050);
 
         // Ball at the spot

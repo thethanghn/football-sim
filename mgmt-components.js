@@ -66,65 +66,56 @@ window.MgmtComponents = {
         </div>`;
     },
 
-    // CM 03/04-style tactic rows (mentality / pressing / tackling / …).
+    // CM 01/02 Team Instructions — matches the original dialog: Mentality,
+    // Passing, Tackling and Pressing broadcast to every player; Offside
+    // Trap / Counter Attack / Men Behind Ball are team-wide toggles; the
+    // last five rows designate set-piece takers and a playmaker.
     buildTacticPanel() {
         return `
         <div class="mgmt-section instruction-panel tactic-panel" data-section="tactic-panel" style="flex-shrink: 0;">
-            <div class="instruction-title">⚔ Tactics</div>
+            <div class="instruction-title">⚔ Team Instructions</div>
 
             <div class="tactic-row">
                 <span class="tactic-label">Mentality</span>
                 <div class="tactic-options">
-                    <button class="tactic-btn" data-tactic="mentality" data-value="ultra-def">U.Def</button>
-                    <button class="tactic-btn" data-tactic="mentality" data-value="defensive">Def</button>
-                    <button class="tactic-btn active" data-tactic="mentality" data-value="normal">Normal</button>
-                    <button class="tactic-btn" data-tactic="mentality" data-value="attacking">Attack</button>
-                    <button class="tactic-btn" data-tactic="mentality" data-value="gung-ho">GungHo</button>
-                </div>
-            </div>
-
-            <div class="tactic-row">
-                <span class="tactic-label">Pressing</span>
-                <div class="tactic-options">
-                    <button class="tactic-btn" data-tactic="closingDown" data-value="always">Always</button>
-                    <button class="tactic-btn active" data-tactic="closingDown" data-value="standard">Standard</button>
-                    <button class="tactic-btn" data-tactic="closingDown" data-value="stand-off">StandOff</button>
-                    <button class="tactic-btn" data-tactic="closingDown" data-value="own-half">Own Half</button>
-                </div>
-            </div>
-
-            <div class="tactic-row">
-                <span class="tactic-label">Tackling</span>
-                <div class="tactic-options">
-                    <button class="tactic-btn" data-tactic="tackling" data-value="hard">Hard</button>
-                    <button class="tactic-btn active" data-tactic="tackling" data-value="normal">Normal</button>
-                    <button class="tactic-btn" data-tactic="tackling" data-value="easy">Easy</button>
+                    <button class="tactic-btn active" data-team-instr="mentality" data-value="normal">Normal</button>
+                    <button class="tactic-btn" data-team-instr="mentality" data-value="defensive">Defensive</button>
+                    <button class="tactic-btn" data-team-instr="mentality" data-value="attacking">Attacking</button>
                 </div>
             </div>
 
             <div class="tactic-row">
                 <span class="tactic-label">Passing</span>
                 <div class="tactic-options">
-                    <button class="tactic-btn" data-tactic="passing" data-value="direct">Direct</button>
-                    <button class="tactic-btn active" data-tactic="passing" data-value="mixed">Mixed</button>
-                    <button class="tactic-btn" data-tactic="passing" data-value="short">Short</button>
+                    <button class="tactic-btn active" data-team-instr="passing" data-value="mixed">Mixed</button>
+                    <button class="tactic-btn" data-team-instr="passing" data-value="short">Short</button>
+                    <button class="tactic-btn" data-team-instr="passing" data-value="direct">Direct</button>
+                    <button class="tactic-btn" data-team-instr="passing" data-value="long">Long</button>
                 </div>
             </div>
 
             <div class="tactic-row">
-                <span class="tactic-label">Marking</span>
+                <span class="tactic-label">Tackling</span>
                 <div class="tactic-options">
-                    <button class="tactic-btn active" data-tactic="marking" data-value="zonal">Zonal</button>
-                    <button class="tactic-btn" data-tactic="marking" data-value="man">Man</button>
+                    <button class="tactic-btn active" data-team-instr="tackling" data-value="normal">Normal</button>
+                    <button class="tactic-btn" data-team-instr="tackling" data-value="easy">Easy</button>
+                    <button class="tactic-btn" data-team-instr="tackling" data-value="hard">Hard</button>
                 </div>
             </div>
 
             <div class="tactic-row">
-                <span class="tactic-label">Time Wasting</span>
+                <span class="tactic-label">Pressing</span>
                 <div class="tactic-options">
-                    <button class="tactic-btn" data-tactic="timeWasting" data-value="never">Never</button>
-                    <button class="tactic-btn active" data-tactic="timeWasting" data-value="mixed">Mixed</button>
-                    <button class="tactic-btn" data-tactic="timeWasting" data-value="often">Often</button>
+                    <button class="tactic-btn active" data-team-instr="pressing" data-value="no">No</button>
+                    <button class="tactic-btn" data-team-instr="pressing" data-value="yes">Yes</button>
+                </div>
+            </div>
+
+            <div class="tactic-row">
+                <span class="tactic-label">Offside Trap</span>
+                <div class="tactic-options">
+                    <button class="tactic-btn active" data-tactic="offsideTrap" data-value="no">No</button>
+                    <button class="tactic-btn" data-tactic="offsideTrap" data-value="yes">Yes</button>
                 </div>
             </div>
 
@@ -135,6 +126,39 @@ window.MgmtComponents = {
                     <button class="tactic-btn" data-tactic="counterAttack" data-value="yes">Yes</button>
                 </div>
             </div>
+
+            <div class="tactic-row">
+                <span class="tactic-label">Men Behind Ball</span>
+                <div class="tactic-options">
+                    <button class="tactic-btn active" data-tactic="menBehindBall" data-value="no">No</button>
+                    <button class="tactic-btn" data-tactic="menBehindBall" data-value="yes">Yes</button>
+                </div>
+            </div>
+
+            <div class="tactic-divider"></div>
+
+            <div class="tactic-row tactic-picker-row">
+                <span class="tactic-label">Free Kicks (L)</span>
+                <select class="tactic-picker" data-picker="freeKickTakerL"></select>
+            </div>
+            <div class="tactic-row tactic-picker-row">
+                <span class="tactic-label">Free Kicks (R)</span>
+                <select class="tactic-picker" data-picker="freeKickTakerR"></select>
+            </div>
+            <div class="tactic-row tactic-picker-row">
+                <span class="tactic-label">Corners (L)</span>
+                <select class="tactic-picker" data-picker="cornerTakerL"></select>
+            </div>
+            <div class="tactic-row tactic-picker-row">
+                <span class="tactic-label">Corners (R)</span>
+                <select class="tactic-picker" data-picker="cornerTakerR"></select>
+            </div>
+            <div class="tactic-row tactic-picker-row">
+                <span class="tactic-label">Playmaker</span>
+                <select class="tactic-picker" data-picker="playmaker"></select>
+            </div>
+
+            <div class="tactic-hint">Mentality, Passing, Tackling &amp; Pressing apply to every player. Click a player to fine-tune an individual.</div>
         </div>`;
     },
 
@@ -143,6 +167,7 @@ window.MgmtComponents = {
         return `
         <div class="mgmt-section primary-action-host" data-section="primary-action" style="flex-shrink: 0;">
             <button class="btn-primary primary-action-btn" style="width: 100%; padding: 14px; font-size: 15px; letter-spacing: 2px; text-transform: uppercase; display: none;"></button>
+            <button class="btn-secondary primary-action-back-btn" type="button" style="width: 100%; padding: 10px; margin-top: 8px; font-size: 12px; letter-spacing: 1px; display: none;">← Back to Clubhouse</button>
         </div>`;
     },
 
@@ -175,10 +200,14 @@ window.MgmtComponents = {
     // Next-match preview chip (Tactic view only).
     buildNextMatchChip() {
         return `
-        <div class="mgmt-section tactic-next-match-chip" data-section="next-match-chip" style="display:none; align-items:center; gap:10px; padding:8px 12px; margin-bottom:10px; flex-shrink:0; background:rgba(0,0,0,0.25); border:1px solid #FFD700; border-radius:6px;">
-            <span style="font-size:11px; color:#FFD700; text-transform:uppercase; letter-spacing:1px;">Next Match</span>
-            <span class="next-match-opponent" style="font-weight:bold;"></span>
-            <span class="next-match-date" style="margin-left:auto; color:#86EFAC; font-size:11px;"></span>
+        <div class="mgmt-section tactic-next-match-chip" data-section="next-match-chip" style="display:none;">
+            <div class="tnm-kicker">Next Match</div>
+            <div class="tnm-club">
+                <span class="tnm-vs">vs</span>
+                <span class="tnm-crest next-match-opponent-crest"></span>
+                <span class="tnm-name next-match-opponent club-link" data-club-name=""></span>
+            </div>
+            <div class="tnm-date next-match-date"></div>
         </div>`;
     },
 
@@ -216,8 +245,8 @@ window.MgmtComponents = {
                 <span class="tactic-label">On Stamina</span>
                 <div class="tactic-options">
                     <button class="tactic-btn active" data-autosub="onStamina" data-value="off">Off</button>
-                    <button class="tactic-btn"        data-autosub="onStamina" data-value="low">Cond&lt;60</button>
-                    <button class="tactic-btn"        data-autosub="onStamina" data-value="critical">Cond&lt;40</button>
+                    <button class="tactic-btn"        data-autosub="onStamina" data-value="on">On</button>
+                    <input class="autosub-threshold" data-autosub-threshold="staminaThreshold" type="number" min="1" max="99" step="1" value="60" aria-label="Auto-sub condition threshold">
                 </div>
             </div>
 
@@ -225,8 +254,8 @@ window.MgmtComponents = {
                 <span class="tactic-label">On Performance</span>
                 <div class="tactic-options">
                     <button class="tactic-btn active" data-autosub="onPerformance" data-value="off">Off</button>
-                    <button class="tactic-btn"        data-autosub="onPerformance" data-value="low">Rating&lt;6.0</button>
-                    <button class="tactic-btn"        data-autosub="onPerformance" data-value="critical">Rating&lt;5.0</button>
+                    <button class="tactic-btn"        data-autosub="onPerformance" data-value="on">On</button>
+                    <input class="autosub-threshold" data-autosub-threshold="performanceThreshold" type="number" min="1" max="10" step="0.1" value="6.0" aria-label="Auto-sub match rating threshold">
                 </div>
             </div>
         </div>`;
@@ -265,6 +294,10 @@ window.MgmtComponents = {
         const tail = isTactic
             ? `${this.buildAutoSubPanel()}${this.buildPresetSlots()}`
             : `${this.buildPrimaryAction()}`;
+        // Tactic view is for planning — give the settings pane (which holds
+        // the Team Instructions panel) an equal share with the pitch so it
+        // isn't buried. Match Management keeps the pitch larger.
+        const rightRows = isTactic ? '1fr 1fr' : '2fr 1fr';
 
         return `
         <div class="mgmt-panel ${panelClass}" data-scope="${dataScope}" style="display: flex; flex-direction: column; height: 100%; overflow: hidden;">
@@ -277,7 +310,7 @@ window.MgmtComponents = {
 
                 ${leftList}
 
-                <div class="mgmt-right-stack" style="display: grid; grid-template-rows: 2fr 1fr; gap: 15px; overflow: hidden; min-height: 0;">
+                <div class="mgmt-right-stack" style="display: grid; grid-template-rows: ${rightRows}; gap: 15px; overflow: hidden; min-height: 0;">
 
                     ${this.buildFormationPitch()}
 

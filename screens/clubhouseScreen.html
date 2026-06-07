@@ -14,40 +14,72 @@
                         </div>
                     </div>
 
-                    <button class="ch-menu-item" data-clubhouse-action="home">
-                        <span class="ch-icon">🏟️</span><span>Stadium</span>
-                    </button>
-                    <button class="ch-menu-item" data-clubhouse-action="squad">
-                        <span class="ch-icon">👥</span><span>Squad</span>
-                    </button>
-                    <button class="ch-menu-item" data-clubhouse-action="tactics">
-                        <span class="ch-icon">📋</span><span>Tactics &amp; XI</span>
-                    </button>
-                    <button class="ch-menu-item" data-clubhouse-action="league">
-                        <span class="ch-icon">🏆</span><span>League Table</span>
-                    </button>
-                    <button class="ch-menu-item" data-clubhouse-action="fixtures">
-                        <span class="ch-icon">📅</span><span>Fixtures</span>
-                    </button>
-                    <button class="ch-menu-item" data-clubhouse-action="history">
-                        <span class="ch-icon">📜</span><span>Match History</span>
-                    </button>
-                    <button class="ch-menu-item" data-clubhouse-action="office">
-                        <span class="ch-icon">🪑</span><span>Manager's Office</span>
-                    </button>
-                    <button class="ch-menu-item" data-clubhouse-action="youth">
-                        <span class="ch-icon">🧒</span><span>Youth Academy</span>
-                    </button>
-                    <button class="ch-menu-item" data-clubhouse-action="training">
-                        <span class="ch-icon">🏋️</span><span>Training</span>
-                    </button>
-                    <button class="ch-menu-item" data-clubhouse-action="search">
-                        <span class="ch-icon">🔍</span><span>Search</span>
-                    </button>
+                    <div class="ch-menu-group" data-menu-group="club">
+                        <button class="ch-menu-group-head" type="button" data-menu-group-toggle="club">
+                            <span>Club</span><span class="ch-menu-group-chev">›</span>
+                        </button>
+                        <div class="ch-menu-group-items">
+                            <button class="ch-menu-item" data-clubhouse-action="home">
+                                <span class="ch-icon">🏟️</span><span>Stadium</span>
+                            </button>
+                            <button class="ch-menu-item" data-clubhouse-action="office">
+                                <span class="ch-icon">🪑</span><span>Manager's Office</span>
+                            </button>
+                            <button class="ch-menu-item" data-clubhouse-action="squad">
+                                <span class="ch-icon">👥</span><span>Squad</span>
+                            </button>
+                            <button class="ch-menu-item" data-clubhouse-action="youth">
+                                <span class="ch-icon">🧒</span><span>Youth Academy</span>
+                            </button>
+                            <button class="ch-menu-item" data-clubhouse-action="training">
+                                <span class="ch-icon">🏋️</span><span>Training</span>
+                            </button>
+                            <button class="ch-menu-item" data-clubhouse-action="staff">
+                                <span class="ch-icon">🧰</span><span>Staff</span>
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="ch-menu-group" data-menu-group="matchday">
+                        <button class="ch-menu-group-head" type="button" data-menu-group-toggle="matchday">
+                            <span>Matchday</span><span class="ch-menu-group-chev">›</span>
+                        </button>
+                        <div class="ch-menu-group-items">
+                            <button class="ch-menu-item" data-clubhouse-action="tactics">
+                                <span class="ch-icon">📋</span><span>Tactics &amp; XI</span>
+                            </button>
+                            <button class="ch-menu-item" data-clubhouse-action="fixtures">
+                                <span class="ch-icon">📅</span><span>Fixtures</span>
+                            </button>
+                            <button class="ch-menu-item" data-clubhouse-action="league">
+                                <span class="ch-icon">🏆</span><span>League Table</span>
+                            </button>
+                            <button class="ch-menu-item" data-clubhouse-action="history">
+                                <span class="ch-icon">📜</span><span>Match History</span>
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="ch-menu-group" data-menu-group="world">
+                        <button class="ch-menu-group-head" type="button" data-menu-group-toggle="world">
+                            <span>World</span><span class="ch-menu-group-chev">›</span>
+                        </button>
+                        <div class="ch-menu-group-items">
+                            <button class="ch-menu-item" data-clubhouse-action="search">
+                                <span class="ch-icon">🔍</span><span>Search</span>
+                            </button>
+                            <button class="ch-menu-item" data-clubhouse-action="competitions">
+                                <span class="ch-icon">🏆</span><span>Competitions</span>
+                            </button>
+                        </div>
+                    </div>
 
                     <!-- "Next Event" sits just above the nav pill: dispatches
                          to the next-match preview OR a social-event screen
                          depending on what's at the front of the event queue. -->
+                    <button class="ch-menu-item" data-clubhouse-action="bulletin">
+                        <span class="ch-icon">📰</span><span>Bulletin</span>
+                    </button>
                     <button class="ch-menu-item ch-menu-item-next-event" data-clubhouse-action="play">
                         <span class="ch-icon">⏭️</span><span>Next Event</span>
                     </button>
@@ -95,6 +127,13 @@
                                 <div class="ch-stad-card-head">Stadium</div>
                                 <div class="ch-stad-card-body" id="chStadBody"></div>
                             </div>
+                        </div>
+                        <div class="ch-hof-section">
+                            <div class="ch-hof-head">
+                                <span>🏛️</span>
+                                <span>Hall of Fame</span>
+                            </div>
+                            <div class="ch-hof-body" id="chHallBody"></div>
                         </div>
                     </div>
 
@@ -147,6 +186,20 @@
                         </div>
                     </div>
 
+                    <!-- Season review — shown after the final league round
+                         has been processed. Summarises final standings,
+                         awards, money, academy/progression bulletins, then
+                         lets the manager roll into the next campaign. -->
+                    <div class="ch-view ch-view-table ch-view-season-review" data-view="season-review">
+                        <div class="ch-view-head">
+                            <span>🏆</span>
+                            <span id="chSeasonReviewTitle">Season Review</span>
+                        </div>
+                        <div class="ch-view-body" id="chSeasonReviewBody">
+                            <!-- Populated by _renderSeasonReviewView() -->
+                        </div>
+                    </div>
+
                     <!-- Bulletin History view — list of past bulletins, opened
                          via the 📜 button in the Bulletin head. Newest first. -->
                     <div class="ch-view ch-view-bulletin-history" data-view="bulletin-history">
@@ -169,7 +222,6 @@
                             <span id="chSocialEventIcon">📰</span>
                             <span id="chSocialEventTitle">Bulletin</span>
                             <span id="chSocialEventCategoryChip" class="se-head-chip"></span>
-                            <button id="chBulletinHistoryBtn" class="se-head-action" type="button" title="Past bulletins">📜 History</button>
                         </div>
                         <div class="ch-view-body" id="chSocialEventBody">
                             <!-- Populated by _renderSocialEventView() -->
@@ -200,12 +252,26 @@
                             <span>Search</span>
                             <div class="ch-squad-tabs" id="chSearchTabs" role="tablist">
                                 <button class="ch-squad-tab active" data-search-tab="players" role="tab">Players</button>
+                                <button class="ch-squad-tab"        data-search-tab="coaches" role="tab">Coaches</button>
                                 <button class="ch-squad-tab"        data-search-tab="clubs"   role="tab">Clubs</button>
                                 <button class="ch-squad-tab"        data-search-tab="nations" role="tab">Nations</button>
                             </div>
                         </div>
                         <div class="ch-view-body" id="chSearchBody">
                             <!-- Populated by _renderSearchView() -->
+                        </div>
+                    </div>
+
+                    <!-- Competitions — World Cup, continental cups, AFF
+                         Championship + club competitions. Filled by
+                         _renderCompetitionsView(). -->
+                    <div class="ch-view ch-view-table ch-view-competitions" data-view="competitions">
+                        <div class="ch-view-head">
+                            <span>🏆</span>
+                            <span>Competitions</span>
+                        </div>
+                        <div class="ch-view-body" id="chCompetitionsBody">
+                            <!-- Populated by _renderCompetitionsView() -->
                         </div>
                     </div>
 
@@ -270,6 +336,7 @@
                             <div class="ch-squad-tabs" id="chSquadTabs" role="tablist">
                                 <button class="ch-squad-tab active" data-squad-tab="attributes" role="tab">Attributes</button>
                                 <button class="ch-squad-tab"        data-squad-tab="performance" role="tab">Performance</button>
+                                <button class="ch-squad-tab"        data-squad-tab="photo" role="tab">Squad Photo</button>
                             </div>
                         </div>
                         <div class="ch-squad-stage">
@@ -317,6 +384,18 @@
                             <!-- Filled by _renderClubhouseTraining() -->
                         </div>
                     </div>
+
+                    <!-- Backroom staff — hire/fire coaches, scouts, assistant,
+                         physio; assign scouts; read scouting reports. -->
+                    <div class="ch-view ch-view-table ch-view-staff" data-view="staff">
+                        <div class="ch-view-head">
+                            <span>🧰</span>
+                            <span>Backroom Staff</span>
+                        </div>
+                        <div class="ch-view-body" id="chStaffBody">
+                            <!-- Filled by _renderClubhouseStaff() -->
+                        </div>
+                    </div>
                 </main>
 
             </div>
@@ -339,47 +418,13 @@
             </footer>
 
             <!-- Mobile-only bottom sheet of menu items. Slides up from the
-                 footer's left half. Items mirror the .ch-menu-item buttons in
-                 the desktop rail (same data-clubhouse-action), so the same
-                 click handler wires them automatically. -->
+                 footer's left half. The groups + items are cloned in at
+                 runtime from the desktop rail (#chMenuDrawer) by
+                 _syncMobileMenuFromRail(), so the mobile menu can never
+                 drift out of sync with the desktop one. -->
             <div class="ch-mobile-menu-backdrop" id="chMobileMenuBackdrop" aria-hidden="true"></div>
             <nav class="ch-mobile-menu-sheet" id="chMobileMenuSheet" aria-hidden="true">
                 <div class="ch-mobile-menu-handle"></div>
-                <button class="ch-menu-item" data-clubhouse-action="home">
-                    <span class="ch-icon">🏟️</span><span>Stadium</span>
-                </button>
-                <button class="ch-menu-item" data-clubhouse-action="squad">
-                    <span class="ch-icon">👥</span><span>Squad</span>
-                </button>
-                <button class="ch-menu-item" data-clubhouse-action="tactics">
-                    <span class="ch-icon">📋</span><span>Tactics &amp; XI</span>
-                </button>
-                <button class="ch-menu-item" data-clubhouse-action="league">
-                    <span class="ch-icon">🏆</span><span>League Table</span>
-                </button>
-                <button class="ch-menu-item" data-clubhouse-action="fixtures">
-                    <span class="ch-icon">📅</span><span>Fixtures</span>
-                </button>
-                <button class="ch-menu-item" data-clubhouse-action="history">
-                    <span class="ch-icon">📜</span><span>Match History</span>
-                </button>
-                <button class="ch-menu-item" data-clubhouse-action="office">
-                    <span class="ch-icon">🪑</span><span>Manager's Office</span>
-                </button>
-                <button class="ch-menu-item" data-clubhouse-action="youth">
-                    <span class="ch-icon">🧒</span><span>Youth Academy</span>
-                </button>
-                <button class="ch-menu-item" data-clubhouse-action="training">
-                    <span class="ch-icon">🏋️</span><span>Training</span>
-                </button>
-                <button class="ch-menu-item" data-clubhouse-action="search">
-                    <span class="ch-icon">🔍</span><span>Search</span>
-                </button>
-                <button class="ch-menu-item ch-menu-item-next-event" data-clubhouse-action="play">
-                    <span class="ch-icon">⏭️</span><span>Next Event</span>
-                </button>
-                <button class="ch-menu-item ch-menu-item-back-home" data-clubhouse-action="back-home" style="display:none;">
-                    <span class="ch-icon">↩</span><span>Back to home</span>
-                </button>
+                <!-- Menu groups + items injected at runtime — see above. -->
             </nav>
         </div>

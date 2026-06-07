@@ -13,24 +13,31 @@ window.SEA_NATIONS = [
         code: 'VN', name: 'Vietnam', flag: '🇻🇳',
         leagueName: 'V.League 1',
         leagueStart: { month: 2, day: 14 },           // mid-Feb kickoff
+        leagueLeadInLabel: 'After-season',
         format: 'last_first',
         first: ['Minh','Quang','Hùng','Tuấn','Dũng','Nam','Đức','Long','Hải','Anh','Phong','Bảo','Kiên','Thành','Trọng','Tiến','Công','Vũ','Thắng','Khánh'],
         last:  ['Nguyễn','Trần','Lê','Phạm','Hoàng','Phan','Vũ','Đặng','Bùi','Đỗ','Hồ','Ngô','Dương','Lý','Đinh'],
         middle: ['Văn','Đức','Quang','Minh','Hữu','Công','Quốc','Đình','Trọng','Xuân','Thế','Mạnh','Hoàng','Trung','Anh','Bá','Trí','Tuấn','Phúc','Đắc'],
         middleProb: 1.0,
-        outline: '50,4 60,8 56,18 62,28 58,40 65,52 62,64 56,76 50,90 44,84 40,72 36,60 34,46 36,32 40,20 44,10',
+        // Detailed stylised outline — chunky north, the long thin
+        // curving central coast, and the wide Mekong delta tapering
+        // to the Ca Mau tip in the south.
+        outline: '27,16 31,10 37,6 44,4 51,5 57,8 62,12 64,16 61,22 57,28 54,34 54,40 54,46 55,52 54,58 52,64 51,70 50,76 48,82 45,87 43,91 39,94 35,91 33,87 34,82 39,76 42,70 44,64 46,58 48,52 49,46 49,40 47,34 43,28 37,23 32,19',
         cities: [
-            { name: 'Hanoi',            x: 52, y: 10 },
-            { name: 'Hai Phong',        x: 62, y: 14 },
-            { name: 'Vinh',             x: 55, y: 28 },
-            { name: 'Hue',              x: 58, y: 40 },
-            { name: 'Da Nang',          x: 60, y: 45 },
-            { name: 'Quy Nhon',         x: 60, y: 53 },
-            { name: 'Nha Trang',        x: 55, y: 62 },
-            { name: 'Vung Tau',         x: 48, y: 80 },
-            { name: 'Ho Chi Minh City', x: 46, y: 84 },
-            { name: 'Bien Hoa',         x: 49, y: 82 },
-            { name: 'Can Tho',          x: 42, y: 88 },
+            { name: 'Hanoi',            x: 48, y: 13 },
+            { name: 'Hai Phong',        x: 59, y: 18 },
+            { name: 'Vinh',             x: 53, y: 28 },
+            { name: 'Hue',              x: 52, y: 37 },
+            { name: 'Da Nang',          x: 52, y: 42 },
+            { name: 'Quy Nhon',         x: 52, y: 49 },
+            { name: 'Nha Trang',        x: 50, y: 60 },
+            { name: 'Vung Tau',         x: 46, y: 78 },
+            { name: 'Ho Chi Minh City', x: 43, y: 83 },
+            { name: 'Bien Hoa',         x: 45, y: 80 },
+            { name: 'Can Tho',          x: 40, y: 87 },
+            // Offshore archipelagos, shown as dots out in the East Sea.
+            { name: 'Hoang Sa',         x: 78, y: 40 },
+            { name: 'Truong Sa',        x: 82, y: 72 },
         ],
     },
     {
@@ -51,7 +58,6 @@ window.SEA_NATIONS = [
             { name: 'Hat Yai',         x: 52, y: 78 },
             { name: 'Korat',           x: 56, y: 48 },
             { name: 'Surat Thani',     x: 50, y: 70 },
-            { name: 'Rayong',          x: 56, y: 58 },
         ],
     },
     {
@@ -72,7 +78,6 @@ window.SEA_NATIONS = [
             { name: 'Denpasar',        x: 60, y: 58 },
             { name: 'Yogyakarta',      x: 38, y: 56 },
             { name: 'Manado',          x: 76, y: 48 },
-            { name: 'Pekanbaru',       x: 12, y: 42 },
         ],
     },
     {
@@ -93,7 +98,6 @@ window.SEA_NATIONS = [
             { name: 'Melaka',          x: 32, y: 65 },
             { name: 'Petaling Jaya',   x: 28, y: 61 },
             { name: 'Seremban',        x: 30, y: 64 },
-            { name: 'Kuala Terengganu', x: 38, y: 56 },
         ],
     },
     {
@@ -114,7 +118,6 @@ window.SEA_NATIONS = [
             { name: 'Cagayan de Oro',  x: 53, y: 68 },
             { name: 'Baguio',          x: 47, y: 22 },
             { name: 'Tacloban',        x: 55, y: 60 },
-            { name: 'General Santos',  x: 56, y: 75 },
         ],
     },
     {
@@ -135,7 +138,6 @@ window.SEA_NATIONS = [
             { name: 'Yishun',          x: 48, y: 42 },
             { name: 'Bedok',           x: 62, y: 50 },
             { name: 'Clementi',        x: 38, y: 50 },
-            { name: 'Sembawang',       x: 48, y: 40 },
         ],
     },
     {
@@ -156,7 +158,6 @@ window.SEA_NATIONS = [
             { name: 'Monywa',          x: 47, y: 28 },
             { name: 'Sittwe',          x: 38, y: 42 },
             { name: 'Meiktila',        x: 50, y: 38 },
-            { name: 'Lashio',          x: 56, y: 26 },
         ],
     },
     {
@@ -178,7 +179,6 @@ window.SEA_NATIONS = [
             { name: 'Kep',             x: 52, y: 62 },
             { name: 'Pursat',          x: 38, y: 50 },
             { name: 'Kratie',          x: 60, y: 42 },
-            { name: 'Stung Treng',     x: 60, y: 34 },
         ],
     },
     {
@@ -199,7 +199,6 @@ window.SEA_NATIONS = [
             { name: 'Phonsavan',       x: 48, y: 42 },
             { name: 'Salavan',         x: 55, y: 72 },
             { name: 'Muang Xay',       x: 42, y: 18 },
-            { name: 'Pakxan',          x: 46, y: 56 },
         ],
     },
     {
@@ -220,7 +219,6 @@ window.SEA_NATIONS = [
             { name: 'Gadong',          x: 50, y: 47 },
             { name: 'Kiulap',          x: 52, y: 49 },
             { name: 'Kampong Ayer',    x: 50, y: 50 },
-            { name: 'Sungai Liang',    x: 36, y: 53 },
         ],
     },
     {
@@ -241,7 +239,6 @@ window.SEA_NATIONS = [
             { name: 'Lospalos',        x: 64, y: 45 },
             { name: 'Viqueque',        x: 54, y: 50 },
             { name: 'Aileu',           x: 40, y: 48 },
-            { name: 'Ainaro',          x: 36, y: 50 },
         ],
     },
 ];

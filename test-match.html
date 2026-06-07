@@ -64,14 +64,12 @@
         }
         #pitchSVG { width: 100%; height: 100%; display: block; }
 
-        /* Tactics panels overlaid on top of the pitch, side by side. */
+        /* Tactics panels ABOVE the pitch (normal flow), side by side. */
         .tactics-overlay {
-            position: absolute; top: 6px; left: 6px; right: 6px;
             display: flex; justify-content: space-between; gap: 8px;
-            pointer-events: none;   /* clicks pass through to the pitch... */
         }
         .tactics-panel {
-            pointer-events: auto;   /* ...except the panels themselves */
+            flex: 1;
             background: rgba(15, 22, 40, 0.82);
             border: 1px solid #2a3854; border-radius: 6px;
             padding: 6px 8px;
@@ -293,6 +291,15 @@
             <div class="row">
                 <button id="restartMatch" class="full danger">⟳ Restart match</button>
             </div>
+            <div class="row">
+                <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;">
+                    <input type="checkbox" id="freezeTeamB" checked>
+                    Only Team A moves (Team B stands still)
+                </label>
+            </div>
+            <div class="row">
+                <button id="runToGoal" class="full">▶ Run ball-carrier through to goal</button>
+            </div>
 
             <div class="legend">
                 Deterministic choreographed moves. Each freezes only the
@@ -310,11 +317,11 @@
                 <span class="team away" id="awayName">Away</span>
                 <span class="clock" id="clock">00:00</span>
             </div>
+            <!-- Tactics panels (full clubhouse set) above the pitch, side by
+                 side, home left. Built by buildTacticsPanels(). -->
+            <div class="tactics-overlay" id="tacticsOverlay"></div>
             <div class="pitch-box">
                 <div id="pitchSVG"></div>
-                <!-- Tactics panels (full clubhouse set) overlaid on the pitch.
-                     Built by buildTacticsPanels(); side by side, home left. -->
-                <div class="tactics-overlay" id="tacticsOverlay"></div>
                 <!-- Team intent (DEBUG only): Team 1 bottom-left, Team 2 bottom-right. -->
                 <div class="team-intent home" id="teamIntentHome" style="display:none;"></div>
                 <div class="team-intent away" id="teamIntentAway" style="display:none;"></div>
@@ -356,6 +363,7 @@
     <script src="personality-system.js?v=295"></script>
     <script src="game-flow.js?v=295"></script>
     <script src="football-sim.js?v=295"></script>
+    <script src="continuous-engine.js?v=296"></script>
 
     <script>
     (() => {
@@ -533,10 +541,22 @@
             // Instantiate the V5 walker and start the match loop.
             // V5 owns the event-tree state used by the renderer below
             // (walker.possessions, walker.currentPossession).
-            log(`🤖 V5 walker — match running`, 'sys');
-            sim.walker = new V5Walker(sim);
+            log(`🤖 Continuous engine — match running`, 'sys');
+            sim.walker = new ContinuousEngine(sim);
             sim.walker._externalClock = true;   // the test page owns the clock (see matchClock)
+            // Freeze Team B (cpu) BEFORE run() so the opening kickoff is given
+            // to a team that can actually move.
+            applyFreezeTeamB();
             sim.walker.run();
+        }
+
+        // Apply the "Team B stands still" toggle to the live walker. Team B is
+        // the cpu side (slots 100-110); freezing makes every cpu player hold.
+        function applyFreezeTeamB() {
+            const w = sim && sim.walker;
+            if (!w?.freezeTeam) return;
+            const on = document.getElementById('freezeTeamB')?.checked;
+            w.freezeTeam('cpu', !!on);
         }
 
         function stopAutoMatch() {
@@ -1515,6 +1535,19 @@
         document.getElementById('restartMatch').addEventListener('click', () => {
             flow.stop();
             paintSquads();
+        });
+
+        // Toggle "only Team A moves" live (and on next match start).
+        document.getElementById('freezeTeamB').addEventListener('change', applyFreezeTeamB);
+
+        // Demo: send whoever has the ball driving through to the opponent goal.
+        document.getElementById('runToGoal').addEventListener('click', () => {
+            const w = sim && sim.walker;
+            const c = w?.currentCarrier;
+            if (c == null) { log('No ball-carrier yet — wait for kickoff.', 'sys'); return; }
+            const goalX = c < 100 ? 98 : 2;   // carrier's opponent goal
+            w.runPlayerTo(c, goalX, 50);
+            log(`▶ #${c} driving through to goal`, 'sys');
         });
 
         // ─── V5 event-tree renderer ──────────────────────────────

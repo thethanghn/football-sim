@@ -25,8 +25,26 @@ class Random {
      */
     static seeded(seed) {
         // Accept any number (including 0) so seeds match the original inline LCG exactly;
-        // non-finite inputs (undefined/null/NaN) fall back to 0 to avoid producing NaN.
-        let s = Number.isFinite(seed) ? Math.floor(seed) : 0;
+        // non-numeric inputs (strings like the v2 base36 player ids,
+        // arbitrary objects coerced via String, etc.) get hashed to a
+        // 32-bit int via the FNV-1a-style mixer below so they produce
+        // distinct sequences instead of collapsing to seed 0 (which
+        // would make every avatar / attribute roll identical).
+        // null/undefined/NaN still fall back to 0.
+        let s;
+        if (Number.isFinite(seed)) {
+            s = Math.floor(seed);
+        } else if (seed == null || (typeof seed === "number" && !Number.isFinite(seed))) {
+            s = 0;
+        } else {
+            const str = String(seed);
+            let h = 2166136261 >>> 0; // FNV-1a 32-bit offset basis
+            for (let i = 0; i < str.length; i++) {
+                h ^= str.charCodeAt(i);
+                h = Math.imul(h, 16777619) >>> 0; // FNV prime
+            }
+            s = h;
+        }
         return () => {
             s = (s * 9301 + 49297) % 233280;
             return s / 233280;

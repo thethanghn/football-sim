@@ -131,7 +131,7 @@
         // Kicker — standing right next to the penalty spot, hands on hips
         // (focused, calm-before-the-storm pose)
         const kicker = draw.group().opacity(0);
-        NS._figure(kicker, 45, 55, kickerPlayer, kickerColor, 1.1, 'hips');
+        NS._figure(kicker, 45, 55, kickerPlayer, kickerColor, 1.1, 'hips', 'stride');
         setTimeout(() => kicker.animate(380).opacity(1), 800);
 
         // Mixed players hovering at the edge of the 18-yard box, waiting
@@ -146,7 +146,7 @@
         ];
         edgeSpots.forEach((s, i) => {
             const g = draw.group().opacity(0);
-            NS._figure(g, s.x, s.y, s.player, s.color, 0.9, s.gesture);
+            NS._figure(g, s.x, s.y, s.player, s.color, 0.9, s.gesture, i % 2 ? 'default' : 'stride');
             setTimeout(() => g.animate(280).opacity(0.95), 1000 + i * 90);
         });
 

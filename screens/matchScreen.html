@@ -26,16 +26,32 @@
             </div>
 
             <!-- Top stats strip — quick counters that mirror the sidebar
-                 detail but are visible at a glance. Each tile shows
-                 PlayerValue – CPUValue, with a tiny label below. -->
+                 detail but are visible at a glance. Possession gets a
+                 dedicated bar; the other metrics read home-vs-away. -->
             <div class="match-stats-strip" id="matchStatsStrip">
-                <div class="mss-tile"><div class="mss-val"><span id="mssShotsP">0</span><span class="mss-sep">–</span><span id="mssShotsC">0</span></div><div class="mss-lbl">Shots</div></div>
-                <div class="mss-tile"><div class="mss-val"><span id="mssSotP">0</span><span class="mss-sep">–</span><span id="mssSotC">0</span></div><div class="mss-lbl">On target</div></div>
-                <div class="mss-tile"><div class="mss-val"><span id="mssCornP">0</span><span class="mss-sep">–</span><span id="mssCornC">0</span></div><div class="mss-lbl">Corners</div></div>
-                <div class="mss-tile"><div class="mss-val"><span id="mssFoulsP">0</span><span class="mss-sep">–</span><span id="mssFoulsC">0</span></div><div class="mss-lbl">Fouls</div></div>
-                <div class="mss-tile"><div class="mss-val"><span class="mss-card mss-card-y">🟨</span><span id="mssYelP">0</span><span class="mss-sep">|</span><span id="mssYelC">0</span></div><div class="mss-lbl">Yellow</div></div>
-                <div class="mss-tile"><div class="mss-val"><span class="mss-card mss-card-r">🟥</span><span id="mssRedP">0</span><span class="mss-sep">|</span><span id="mssRedC">0</span></div><div class="mss-lbl">Red</div></div>
-                <div class="mss-tile"><div class="mss-val"><span id="mssPossP">50</span><span class="mss-sep">%–</span><span id="mssPossC">50</span><span class="mss-sep">%</span></div><div class="mss-lbl">Possession</div></div>
+                <div class="mss-possession">
+                    <div class="mss-head">
+                        <span id="mssHomeLabel">Home</span>
+                        <span>Possession</span>
+                        <span id="mssAwayLabel">Away</span>
+                    </div>
+                    <div class="mss-possession-bar" id="mssPossBar" style="--home-poss:50%;">
+                        <span class="mss-pos-home"></span>
+                        <span class="mss-pos-away"></span>
+                    </div>
+                    <div class="mss-possession-values">
+                        <span><b id="mssPossP">50</b>%</span>
+                        <span><b id="mssPossC">50</b>%</span>
+                    </div>
+                </div>
+                <div class="mss-metrics">
+                    <div class="mss-tile"><div class="mss-lbl">Shots</div><div class="mss-val"><span id="mssShotsP">0</span><span class="mss-sep">–</span><span id="mssShotsC">0</span></div></div>
+                    <div class="mss-tile"><div class="mss-lbl">On target</div><div class="mss-val"><span id="mssSotP">0</span><span class="mss-sep">–</span><span id="mssSotC">0</span></div></div>
+                    <div class="mss-tile"><div class="mss-lbl">Corners</div><div class="mss-val"><span id="mssCornP">0</span><span class="mss-sep">–</span><span id="mssCornC">0</span></div></div>
+                    <div class="mss-tile"><div class="mss-lbl">Fouls</div><div class="mss-val"><span id="mssFoulsP">0</span><span class="mss-sep">–</span><span id="mssFoulsC">0</span></div></div>
+                    <div class="mss-tile"><div class="mss-lbl">Yellow cards</div><div class="mss-val"><span class="mss-card mss-card-y">🟨</span><span id="mssYelP">0</span><span class="mss-sep">–</span><span id="mssYelC">0</span></div></div>
+                    <div class="mss-tile"><div class="mss-lbl">Red cards</div><div class="mss-val"><span class="mss-card mss-card-r">🟥</span><span id="mssRedP">0</span><span class="mss-sep">–</span><span id="mssRedC">0</span></div></div>
+                </div>
             </div>
 
             <!-- Match-screen tab bar. Wraps the two main views below so
@@ -45,6 +61,7 @@
                 <button class="match-tab active" data-match-tab="live">⚽ Live</button>
                 <button class="match-tab"        data-match-tab="perf-home">Home</button>
                 <button class="match-tab"        data-match-tab="perf-away">Away</button>
+                <button class="match-tab"        data-match-tab="formations">Formations</button>
             </div>
 
             <div class="match-content match-tab-pane active" data-match-tab-pane="live">
@@ -236,7 +253,7 @@
                     </div>
                 </div>
 
-                <!-- Right Sidebar: Events, Formation, Stats -->
+                <!-- Right Sidebar: Events -->
                 <div class="match-sidebar">
                     <div class="event-log-filter">
                         <button class="event-log-filter-btn active" data-filter="all" onclick="window.game.setEventLogFilter('all')">All</button>
@@ -245,25 +262,6 @@
                     </div>
                     <div class="events-log" id="eventsLog">
                         <div class="event pass event-pri-low">⚪ Match started! Possession: 50-50</div>
-                    </div>
-
-                    <div class="stats" id="stats">
-                        <div class="stat">
-                            <div class="stat-label">Shots on Target</div>
-                            <div class="stat-value"><span id="playerShots">0</span>-<span id="cpuShots">0</span></div>
-                        </div>
-                        <div class="stat">
-                            <div class="stat-label">Possession</div>
-                            <div class="stat-value"><span id="playerPoss">50</span>%-<span id="cpuPoss">50</span>%</div>
-                        </div>
-                        <div class="stat">
-                            <div class="stat-label">Tackles</div>
-                            <div class="stat-value"><span id="playerTackles">0</span>-<span id="cpuTackles">0</span></div>
-                        </div>
-                        <div class="stat">
-                            <div class="stat-label">Passes</div>
-                            <div class="stat-value"><span id="playerPasses">0</span>-<span id="cpuPasses">0</span></div>
-                        </div>
                     </div>
                 </div>
             </div>
@@ -280,11 +278,28 @@
                 <div class="ps-team-stats" id="matchPerfAway"></div>
             </div>
 
-            <!-- Match view actions. Manage Team is the only button kept in
-                 the match view itself — every other control (Pause / Speed /
-                 Mute / Debug) lives in the top hamburger dropdown so it's
-                 accessible from anywhere without crowding the match HUD. -->
+            <!-- Formations tab — read-only side-by-side view of both
+                 teams' starting XI in their current shape. Useful at
+                 a glance to see how the opponent is set up. Rendered
+                 by FootballSimulator._renderMatchFormations. -->
+            <div class="match-tab-pane mt-formations-pane" data-match-tab-pane="formations" style="display:none;">
+                <div class="mt-formations-grid" id="matchFormations"></div>
+            </div>
+
+            <!-- Match view actions. Manage Team sits alongside the live
+                 match controls — Pause, Sound and Speed — so everything
+                 needed during a match is reachable right under the pitch. -->
             <div class="buttons">
                 <button class="btn-secondary" id="manageBtn" style="display: none;">Manage Team</button>
+                <div class="match-controls" id="matchControls">
+                    <button class="match-ctl-btn" id="matchPauseBtn" type="button" title="Pause or resume the match">⏸ Pause</button>
+                    <button class="match-ctl-btn" id="matchMuteBtn" type="button" title="Toggle match sound">🔊</button>
+                    <span class="match-ctl-label">Speed</span>
+                    <div class="speed-controls" id="matchSpeedControls">
+                        <button class="speed-btn" data-speed="slow" type="button">Slow</button>
+                        <button class="speed-btn active" data-speed="normal" type="button">Normal</button>
+                        <button class="speed-btn" data-speed="fast" type="button">Fast</button>
+                    </div>
+                </div>
             </div>
         </div>

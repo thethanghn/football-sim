@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Celebration scene — preview</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #0b0d12; color: #e8e8e8;
+    font: 14px -apple-system, system-ui, sans-serif; }
+  .wrap { max-width: 1100px; margin: 0 auto; padding: 22px 16px 50px; }
+  h1 { font-size: 18px; font-weight: 600; margin: 0 0 6px; color: #FFD24A; }
+  .tag { color: #8d96a2; margin: 0 0 18px; }
+  .row { display: grid; grid-template-columns: 1fr; gap: 26px; margin-top: 18px; }
+  .card { background: #14181f; border: 1px solid #1f242d; border-radius: 10px;
+    overflow: hidden; }
+  .card h2 { margin: 0; padding: 12px 14px; font-size: 13px; font-weight: 600;
+    color: #FFD24A; border-bottom: 1px solid #1f242d; letter-spacing: 0.4px; }
+  .card .svgbox { padding: 0; line-height: 0; }
+  .card svg { width: 100%; height: auto; display: block; }
+  .err { color: #ff7066; padding: 18px; font-family: monospace; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Celebration scene — browser preview</h1>
+  <p class="tag">Renders <code>CelebrationScene.renderSVG</code> with the
+    DramaticScenes._figure builder (same figures as the squad photo).
+    Three samples below show different competitions + clubs.</p>
+  <div class="row" id="root">
+    <div class="card"><div class="err">Loading…</div></div>
+  </div>
+</div>
+
+<!-- Block football-sim.js's auto-bootstrap. Its class declarations
+     (AvatarGenerator, Team, CrestGenerator) still load and become
+     global; only `new FootballSimulator()` is skipped. -->
+<script>window.__screensReady = new Promise(() => {});</script>
+
+<!-- Stub modules football-sim.js touches at class-definition time so it
+     parses cleanly even without the full app. -->
+<script>
+  window.GameStorage = window.GameStorage || {
+    loadManager: () => null, loadCurrentDate: () => "2026-05-25",
+    savePlayerTeam: () => {}, loadPlayerTeam: () => null,
+    loadNationalTeams: () => [], loadLeague: () => [],
+    loadWorldClubs: () => [], loadFreeAgents: () => [],
+  };
+</script>
+
+<!-- Third-party + the game scripts the celebration scene needs. -->
+<script src="https://cdn.jsdelivr.net/npm/@svgdotjs/svg.js@3.2.4/dist/svg.min.js"></script>
+<script src="random.js"></script>
+<script src="dramatic.js"></script>
+<script src="dramatic-scenes/_helpers.js"></script>
+<script src="competitions-engine.js"></script>
+<script src="celebration-scene.js"></script>
+<!-- football-sim.js is enormous; we load it solely to get
+     AvatarGenerator / Team / CrestGenerator. Bootstrap is blocked above. -->
+<script src="football-sim.js"></script>
+
+<script>
+(function () {
+  function buildPlayer(name, position, number, overall, opts) {
+    opts = opts || {};
+    // Use the real AvatarGenerator if it's available to produce a
+    // proper avatar (face, hair, skin, build). Otherwise fall back to
+    // neutral fields so _figure still draws.
+    let avatar = null;
+    if (typeof AvatarGenerator !== "undefined" && AvatarGenerator.generateAvatar) {
+      try {
+        const seed = opts.seed != null ? opts.seed : (name + position).split("")
+          .reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 0);
+        avatar = AvatarGenerator.generateAvatar(seed, opts.region || "southeast_asian");
+      } catch (e) { console.warn("avatar failed for", name, e); }
+    }
+    if (!avatar) avatar = { skin: "#F5CBA7", hair: "#3B1F0A", build: "athletic" };
+    return {
+      id: opts.id != null ? opts.id : Math.floor(Math.random() * 1e6),
+      name, position, number, overall,
+      nameFormat: opts.nameFormat || "first_last",
+      avatar,
+    };
+  }
+
+  function buildSquad(prefix, region) {
+    // 11 names — one GK + 10 outfielders. Tinted region for skin/hair variety.
+    const names = [
+      ["Alex Le",     "GK",  1, 78],
+      ["Carlos Pham", "CB",  4, 80],
+      ["Hugo Tran",   "CB",  5, 79],
+      ["Diego Vu",    "LB",  3, 76],
+      ["Pablo Nguyen","RB",  2, 75],
+      ["Marco Bui",   "CDM", 6, 81],
+      ["Joao Hoang",  "CM",  8, 80],
+      ["Nico Dang",   "CAM", 10, 82],
+      ["Bruno Phan",  "LW", 11, 79],
+      ["Hiroki Lam",  "RW",  7, 78],
+      ["Vincent Do",  "ST",  9, 85],
+    ];
+    return names.map((row, i) => buildPlayer(
+      prefix + " " + row[0], row[1], row[2], row[3],
+      { region, id: i + 1 + prefix.length * 31 }
+    ));
+  }
+
+  function sample(title, opts) {
+    const card = document.createElement("div");
+    card.className = "card";
+    card.innerHTML = `<h2>${title}</h2><div class="svgbox"></div>`;
+    document.getElementById("root").appendChild(card);
+    try {
+      const svg = CelebrationScene.renderSVG(opts);
+      card.querySelector(".svgbox").innerHTML = svg;
+    } catch (e) {
+      card.querySelector(".svgbox").innerHTML =
+        `<div class="err">${e && e.stack ? e.stack : e}</div>`;
+    }
+  }
+
+  function render() {
+    if (typeof CelebrationScene === "undefined") {
+      document.getElementById("root").innerHTML =
+        `<div class="card"><div class="err">CelebrationScene didn't load.</div></div>`;
+      return;
+    }
+    document.getElementById("root").innerHTML = "";
+
+    sample("Hanoi FC — AFC Asian Cup 2026", {
+      clubName: "Hanoi FC", competitionName: "AFC Asian Cup", year: 2026,
+      jerseyColor: "#D32F2F",
+      comp: { entity: "nation", kind: "continental", scope: "AFC" },
+      players: buildSquad("HN", "southeast_asian"),
+      manager: { name: "Tran Van Manager",
+        avatar: { skin: "#F5CBA7", hair: "#1A1A1A", build: "athletic" } },
+      assistant: { name: "Le Phu Assistant",
+        avatar: { skin: "#E8A87C", hair: "#3B1F0A", build: "athletic" } },
+    });
+
+    sample("Brazil — Copa CONMEBOL 2026", {
+      clubName: "Brazil", competitionName: "Copa", year: 2026,
+      jerseyColor: "#FBE12B",
+      comp: { entity: "nation", kind: "continental", scope: "CONMEBOL" },
+      players: buildSquad("BR", "latin_american"),
+      manager: { name: "Carlos Tite",
+        avatar: { skin: "#D7A47A", hair: "#9A9A9A", build: "stocky" } },
+    });
+
+    sample("Real Madrid — UEFA Champions League 2026", {
+      clubName: "Real Madrid", competitionName: "UEFA Champions League", year: 2026,
+      jerseyColor: "#FFFFFF",
+      comp: { entity: "club", kind: "continental", scope: "UEFA" },
+      players: buildSquad("RM", "south_european"),
+      manager: { name: "Carlo Ancelotti",
+        avatar: { skin: "#E8C99A", hair: "#9A9A9A", build: "athletic" } },
+      assistant: { name: "Davide Ancelotti",
+        avatar: { skin: "#E8C99A", hair: "#3B1F0A", build: "athletic" } },
+    });
+  }
+
+  // Wait until our scripts have finished parsing.
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", () => setTimeout(render, 50));
+  } else {
+    setTimeout(render, 50);
+  }
+})();
+</script>
+</body>
+</html>
