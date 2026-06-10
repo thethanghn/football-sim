@@ -173,8 +173,9 @@ function runMatch(tactics, cpuTactics) {
     // ball in either final third (x<33 or x>67)
     if (b.x > 67 || b.x < 33) finalThird++;
 
-    // free ball nobody can claim and not moving = livelock smell
-    if (c == null) {
+    // free ball nobody can claim and not moving = livelock smell — but a
+    // DEAD-BALL phase (kick-off walk-back) is dead on purpose, not stuck.
+    if (c == null && !eng._koRestart) {
       const sp = Math.hypot(b.vx, b.vy);
       if (sp < 0.05) { stuckFree++; maxStuckFree = Math.max(maxStuckFree, stuckFree); } else stuckFree = 0;
     } else stuckFree = 0;

@@ -196,6 +196,12 @@
       }
     }
 
+    // KICK-OFF is a PHASE (like the goal kick): the ball sits dead on the spot,
+    // EVERY player walks back to his own half — formation shape, attackers
+    // pulled behind the halfway line — and the taker strolls to the centre
+    // circle. Only when he's there (and the walk-back has had its beat) does
+    // the ball go live. This is what makes a goal RESTART the game instead of
+    // play carrying on from wherever the kick-off taker happened to stand.
     _kickoff(team) {
       const base = team === 'player' ? 0 : 100;
       const onField = this._onField(team);
@@ -203,9 +209,50 @@
       if (idx < 0) idx = Math.min(5, onField.length - 1);
       this.ball.x = 50; this.ball.y = 50; this.ball.vx = 0; this.ball.vy = 0; this.ball.airLeft = 0;
       this.ball.ownerId = null;
-      this.currentCarrier = base + idx;
+      this.currentCarrier = null;            // dead ball — nobody owns it during the walk-back
       this._lastTouch = team;
+      // A restart wipes the transient picture: runs, one-twos, dead-ball
+      // states and offside flags all belong to the passage that just ended.
+      this._gkRestart = null; this._roleMove = {}; this._runThrough = {};
+      this._noReclaim = {}; this._offsideFlagged = null; this._offsidePassTeam = null;
+      const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
+      this._koRestart = { team, taker: base + idx, until: now + this._dur(2400 + Math.random() * 1200) };
       this.sim.addEvent?.('⚽ Kick-off', 'pass', team, 'low');
+    }
+
+    _kickoffPhase(now) {
+      const R = this._koRestart;
+      for (const t of ['player', 'cpu']) {
+        const base = t === 'player' ? 0 : 100, of = this._onField(t);
+        for (let i = 0; i < of.length; i++) {
+          const id = base + i; if (!this.players[id]) continue;
+          if (id === R.taker) {
+            this._intent[id] = { tx: 50 - ATTACK[R.team] * 1.2, ty: 50, mode: 'pushUp' };
+            continue;
+          }
+          // Own half, formation shape — the front men pull back behind the line.
+          const home = this._home(id) || this.players[id];
+          const tx = t === 'player' ? Math.min(home.x, 46) : Math.max(home.x, 54);
+          this._intent[id] = { tx, ty: home.y, mode: 'pushUp' };
+        }
+      }
+      // The whistle: the beat has passed, the taker is on the spot, and BOTH
+      // sides are back in their own halves (the law — and the picture).
+      const tp = this.players[R.taker];
+      const arrived = tp && Math.hypot(tp.x - this.ball.x, tp.y - this.ball.y) < 3;
+      let allBack = true;
+      for (const idStr in this.players) {
+        const id = +idStr; if (id === R.taker) continue;
+        const px = this.players[id].x;
+        if (id < 100 ? px > 52 : px < 48) { allBack = false; break; }
+      }
+      const overdue = now > R.until + this._dur(9000);          // failsafe — never deadlock
+      if ((now >= R.until && arrived && allBack) || overdue) {
+        if (overdue && tp) { tp.x = 50 - ATTACK[R.team] * 1.2; tp.y = 50; }
+        this.currentCarrier = R.taker;
+        this._lastTouch = R.team;
+        this._koRestart = null;
+      }
     }
 
     // Game clock — the host feeds wall-dt; physics uses real frame dt separately.
@@ -241,6 +288,10 @@
 
     // ── DELIBERATION — decision tree as guidance, writes intents only ──────
     _deliberate(now) {
+      // Restart phases suspend open play: while the kick-off walk-back or the
+      // goal-kick gather happens, EVERYONE is repositioning, nobody presses.
+      if (this._koRestart) { this._kickoffPhase(now); return; }
+      if (this._gkRestart) { this._goalKickPhase(now); return; }
       this._computeUrges(now);       // dynamic team intent (mentality + counter + score)
       this._buildZoneGrids();        // value every zone on the pitch, per team
       const c = this.currentCarrier;
@@ -335,6 +386,89 @@
           else if (pressers.has(id)){ const t = readPoint(id); this._intent[id] = { tx: t.x, ty: t.y, mode: 'press' }; }
           else                      this._intent[id] = this._offBallIntent(id, team, dir, inPoss, now, chase);
         }
+      }
+    }
+
+    // ── GOAL-KICK PHASE — the game takes a breath. The keeper walks the ball
+    // to the six-yard box; both teams move into their goal-kick shape while he
+    // does. He picks SHORT or LONG once, from the team's passing style — but
+    // never absolutely: a press camped on his box talks him out of playing
+    // through it. SHORT splits the centre-backs to the box corners and pushes
+    // the full-backs high for the next pass; LONG sends the whole side up to
+    // the halfway line to fight for the drop — and the opponents mirror it
+    // (press the box against a short setup if their closing-down is brave,
+    // otherwise track the push and hold their line at midfield).
+    _goalKickPhase(now) {
+      const R = this._gkRestart, team = R.team, dir = ATTACK[team];
+      const opp = team === 'player' ? 'cpu' : 'player';
+      if (R.mode == null) {
+        // Style sets the lean; a known PRESSING opponent (their closing-down,
+        // not their stale attack positions — those drop off during the pause)
+        // talks him partly out of playing through it. Never absolute either
+        // way — and even a chosen short ball bails to long at kick time if
+        // every outlet is hunted down (the lane gate below).
+        const style = this._teamTac(team).passing;
+        let pShort = style === 'short' ? 0.78 : style === 'direct' ? 0.18 : 0.45;
+        if ((CLOSE_DOWN[this._teamTac(opp).closingDown] ?? 2) >= 3) pShort *= 0.55;
+        R.mode = Math.random() < pShort ? 'short' : 'long';
+      }
+      // The keeper walks over to the spot.
+      this._intent[R.gk] = { tx: R.spot.x, ty: R.spot.y, mode: 'gk' };
+      // Both teams take shape (depth by role, width from the formation slot).
+      const shape = (t, attacking) => {
+        const base = t === 'player' ? 0 : 100, of = this._onField(t);
+        const pressers = !attacking && R.mode === 'short'
+                       && (CLOSE_DOWN[this._teamTac(t).closingDown] ?? 2) >= 2;
+        for (let i = 1; i < of.length; i++) {
+          const id = base + i; if (!this.players[id]) continue;
+          const role = of[i]?.position, home = this._home(id) || this.players[id];
+          const isDef = ['CB', 'SW'].includes(role), isFB = ['LB', 'RB', 'LWB', 'RWB'].includes(role);
+          const isFwd = ['ST', 'CF', 'LW', 'RW'].includes(role);
+          let adv, widen = 1.15;                       // depth from OWN goal; slight stretch
+          if (attacking) {
+            if (R.mode === 'short') { adv = isDef ? 10 : isFB ? 22 : isFwd ? 48 : 32; if (isDef) widen = 1.9; }
+            else                    { adv = isDef ? 34 : isFB ? 38 : isFwd ? 58 : 48; }
+          } else if (pressers) {       // hunt the short ball at the box
+            adv = isFwd ? 80 : isDef ? 44 : 60;
+          } else {                     // track the push, hold the line at halfway
+            adv = isFwd ? 62 : isDef ? 38 : 50;
+          }
+          const tdir = ATTACK[t];
+          this._intent[id] = {
+            tx: clamp(tdir > 0 ? adv : 100 - adv, 4, 96),
+            ty: clamp(50 + (home.y - 50) * widen, 8, 92),
+            mode: 'pushUp',
+          };
+        }
+      };
+      shape(team, true); shape(opp, false);
+      // The kick — once he's placed it and the picture has settled.
+      const gkP = this.players[R.gk];
+      if (now >= R.until && Math.hypot(gkP.x - R.spot.x, gkP.y - R.spot.y) < 2.5) {
+        const a = this._playerFromSlot(R.gk) || {};
+        let it = null;
+        if (R.mode === 'short') {
+          // The freest deep outlet (a split CB or a full-back showing).
+          const base = team === 'player' ? 0 : 100, of = this._onField(team);
+          let best = null;
+          for (let i = 1; i < of.length; i++) {
+            const tp = this.players[base + i]; if (!tp) continue;
+            const d = Math.hypot(tp.x - gkP.x, tp.y - gkP.y); if (d < 6 || d > 32) continue;
+            const free = this._laneClear(gkP, tp, team) * (0.6 + clamp(this._nearestOppDist(tp, team) / 15, 0, 1) * 0.4);
+            if (!best || free > best.free) best = { tp, free };
+          }
+          // Pressed off every short option → he goes long after all.
+          if (best && best.free > 0.45) it = { mode: 'pass', tx: best.tp.x, ty: best.tp.y, restart: true, event: 'pass' };
+        }
+        if (!it) {
+          // LONG — high over the halfway line: REACH from his kicking power,
+          // spread from his accuracy (the pass-scatter model reads a.passing).
+          const reach = 42 + ((a.strength || 60) - 60) * 0.3 + Math.random() * 8;
+          it = { mode: 'pass', restart: true, event: 'pass',
+                 tx: clamp(R.spot.x + dir * reach, 8, 92),
+                 ty: clamp(50 + (Math.random() - 0.5) * 36, 12, 88) };
+        }
+        this._intent[R.gk] = it;       // _resolve releases it; restart ⇒ no offside
       }
     }
 
@@ -723,11 +857,23 @@
         }
       }
 
+      // ── 1b) ROLE MOVE — the situational run THIS position makes (overlap,
+      // tuck-in, third-man, drop-to-feet…). A committed run takes over the
+      // anchor target; the value nudge is skipped while he's on one (he's
+      // running a line, not drifting), but the stray wobble still applies.
+      const mv = this._roleMoveFor(id, team, dir, inPoss, now, role, home, p);
+      const onRun = !!(mv && now >= mv.startAt);
+      if (onRun) {
+        if (mv.tx != null) ax = mv.tx;
+        if (mv.ty != null) ay = mv.ty;
+        if (mv.suppressPin) pinX = null;
+      }
+
       // ── 2) VALUE NUDGE (in possession only) ─────────────────────────────────
       // A BOUNDED pull toward the best nearby zone cell — players drift into space
       // and make runs WITHOUT abandoning the shape. Capped to a few units off the
       // anchor (attackers range a little further), so it perturbs, never replaces.
-      if (inPoss) {
+      if (inPoss && !onRun) {
         const reach = 9 + Math.max(0, lean) * 8;
         const cells = this._zoneGrids?.[team] || [];
         let best = null, bu = -1e9;
@@ -750,8 +896,100 @@
       return {
         tx: clamp(ax + s.dx * 0.5, 4, 96),
         ty: clamp(ay + s.dy * 0.5, 6, 94),
-        mode: inPoss ? (this._isDefender(id) || pinX != null ? 'pushUp' : 'support') : 'hold',
+        // A committed run is RUN (pushUp pace) — an overlap at stroll speed
+        // arrives after the moment has gone.
+        mode: onRun && inPoss ? 'pushUp'
+            : inPoss ? (this._isDefender(id) || pinX != null ? 'pushUp' : 'support') : 'hold',
       };
+    }
+
+    // ── ROLE MOVES — the position-specific runs a player CHOOSES on top of the
+    // formation anchor. The anchor is where his shape WANTS him; a move is what
+    // a real player in that role DOES when the situation invites it: the
+    // full-back OVERLAPS outside his winger (or UNDERLAPS the half-space when
+    // the winger holds width, or TUCKS IN to a back three when the ball is on
+    // the far side), the winger HOLDS WIDTH on the weak side or CUTS INSIDE,
+    // the midfielder arrives LATE IN THE BOX when it's underloaded, the CDM
+    // SCREENS in front of the back line, the striker DROPS TO FEET in build-up
+    // or RUNS THE CHANNEL. Quality is split the way it is everywhere else:
+    // `decisions` picks the run (a poor reader picks the wrong one sometimes),
+    // `positioning` times it (a beat late), pace/stamina are the legs, and the
+    // stray wobble still sits on top — the situation proposes, the player's
+    // quality disposes. A move is COMMITTED (seconds, like a real run), then
+    // cools down so nobody chains sprints forever.
+    _roleMoveFor(id, team, dir, inPoss, now, role, home, p) {
+      const RM = this._roleMove || (this._roleMove = {});
+      const cur = RM[id];
+      if (cur) {
+        if (now < cur.until && cur.poss === inPoss) return cur;   // possession flip kills a run
+        delete RM[id];
+        (this._moveCool || (this._moveCool = {}))[id] = now + this._dur(2600 + Math.random() * 2400);
+      }
+      if ((this._moveCool?.[id] || 0) > now) return null;
+      const a = this._playerFromSlot(id) || {};
+      if ((a.condition ?? 100) < 35) return null;                 // no legs left for a run
+      const lean = (FWD_RUNS[this._ins(id).forwardRuns] ?? 0);
+      if (Math.random() > 0.12 + Math.max(0, lean) * 0.3) return null;   // runs start on impulse, not a metronome
+      const bx = this.ball.x, by = this.ball.y;
+      const adv = (x) => dir > 0 ? x : 100 - x;                   // team-relative advancement
+      const X = (av) => clamp(dir > 0 ? av : 100 - av, 4, 96);    // …and back to world x
+      const ballAdv = adv(bx), myAdv = adv(p.x);
+      const mySide = home.y < 50 ? -1 : 1, ballSide = by < 50 ? -1 : 1;
+      const ballWide = Math.abs(by - 50);
+      const cands = [];
+      const isFB = ['LB', 'RB', 'LWB', 'RWB'].includes(role);
+      const isWide = ['LM', 'RM', 'LW', 'RW'].includes(role);
+      if (inPoss) {
+        if (isFB && ballSide === mySide && ballWide > 12 && ballAdv > 38 && ballAdv > myAdv - 6) {
+          // Has my winger come INSIDE (overlap takes the vacant touchline) or is
+          // he HOLDING WIDTH (then the half-space is mine — underlap)?
+          const w = this._mateByRoles(team, mySide < 0 ? ['LM', 'LW'] : ['RM', 'RW']);
+          const wWide = w != null ? Math.abs(this.players[w].y - 50) : 99;
+          const oTy = mySide < 0 ? 10 : 90, oTx = X(Math.min(ballAdv + 13, 86));
+          if (wWide < 26 && this._nearestOppDist({ x: oTx, y: oTy }, team) > 5)
+            cands.push({ name: 'overlap', w: 0.9 + lean, tx: oTx, ty: oTy });
+          else if (wWide >= 26)
+            cands.push({ name: 'underlap', w: 0.7 + lean, tx: X(Math.min(ballAdv + 7, 76)), ty: 50 + mySide * 16 });
+        }
+        if (isWide && ballSide !== mySide && ballAdv > 45)
+          cands.push({ name: 'holdWidth', w: 0.6, tx: X(Math.min(ballAdv + 9, 86)), ty: mySide < 0 ? 11 : 89 });
+        if (isWide && ballSide === mySide && myAdv > ballAdv + 4 && (a.creativity ?? 60) > 55)
+          cands.push({ name: 'cutInside', w: 0.55 + ((a.creativity ?? 60) - 60) / 80, tx: X(Math.min(ballAdv + 12, 84)), ty: 50 + mySide * 14 });
+        if (['CM', 'CAM'].includes(role) && ballAdv > 64) {
+          // The late arrival is only ON if the box is underloaded.
+          let inBox = 0; const base = team === 'player' ? 0 : 100, of = this._onField(team);
+          for (let i = 1; i < of.length; i++) { const tp = this.players[base + i]; if (tp && adv(tp.x) > 78 && Math.abs(tp.y - 50) < 20) inBox++; }
+          if (inBox < 2) cands.push({ name: 'thirdMan', w: 0.65 + lean, tx: X(82), ty: by < 50 ? 60 : 40 });
+        }
+        if (['ST', 'CF'].includes(role)) {
+          if (ballAdv < 45 && myAdv > ballAdv + 18)              // build-up needs an outlet between the lines
+            cands.push({ name: 'dropToFeet', w: 0.5 - lean, tx: X(Math.max(ballAdv + 13, 30)), ty: 50 + (home.y - 50) * 0.5, suppressPin: true });
+          if (ballAdv >= 45 && ballAdv < 70 && ballWide > 16)    // ball wide: attack the near channel
+            cands.push({ name: 'channel', w: 0.6 + lean, tx: null, ty: 50 + ballSide * 20 });   // x rides the line pin
+        }
+      } else {
+        if (isFB && ballSide !== mySide && ballWide > 16)
+          cands.push({ name: 'tuckIn', w: 0.9, tx: null, ty: 50 + mySide * 13 });   // x from the defensive anchor
+        if (role === 'CDM')
+          cands.push({ name: 'screen', w: 0.8, tx: X(clamp(ballAdv - 14, 16, 45)), ty: clamp(50 + (by - 50) * 0.5, 25, 75) });
+      }
+      if (!cands.length) return null;
+      cands.sort((x, y) => y.w - x.w);
+      let pick = cands[0];
+      // A poor reader picks the WRONG run sometimes (the full-back who bombs on
+      // when the tuck was the ball, the winger who drifts inside into traffic).
+      if (cands.length > 1 && Math.random() < (100 - (a.decisions ?? 60)) / 220)
+        pick = cands[1 + ((Math.random() * (cands.length - 1)) | 0)];
+      // …and a poor TIMER goes a beat late (the sharp reader is already moving).
+      const late = Math.random() * (100 - (a.positioning ?? 60)) * 14;
+      const mv = { ...pick, poss: inPoss, startAt: now + this._dur(late), until: now + this._dur(2400 + Math.random() * 2000) };
+      RM[id] = mv;
+      return mv;
+    }
+    _mateByRoles(team, roles) {
+      const base = team === 'player' ? 0 : 100, of = this._onField(team);
+      for (let i = 1; i < of.length; i++) if (roles.includes(of[i]?.position) && this.players[base + i]) return base + i;
+      return null;
     }
 
     // Persistent positional stray — a player never sits on the perfect spot, and
@@ -870,7 +1108,7 @@
           const p = this.players[id], d = Math.hypot(p.x - b.x, p.y - b.y);
           if (d < od) { od = d; oppId = id; }
         }
-        if (oppId != null) {
+        if (oppId != null && !this._gkRestart) {               // a dead ball can't be tackled
           // FROM BEHIND? The carrier's body is between man and ball — a back-arc
           // challenge is a SHIELDING contest: it only comes off for a clearly
           // stronger defender, and a mistimed lunge through the man is a foul.
@@ -922,12 +1160,15 @@
         this._lastTouch = c < 100 ? 'player' : 'cpu';
         return;
       }
+      // KICK-OFF walk-back: the ball is DEAD on the centre spot — nobody may
+      // claim it while both sides retreat to their halves.
+      if (this._koRestart) return;
       // Free ball: goal? out? otherwise first body to reach it controls it.
       // A lofted ball still high (airLeft) sails over heads: it can't score
       // mid-flight (it's above the bar), it CAN cross a line for out-of-bounds,
       // and nobody can play it until it's dropping into the landing contest.
       if ((b.airLeft || 0) <= 8 && this._goalCheck(now)) return;
-      if (this._oobCheck()) return;
+      if (this._oobCheck(now)) return;
       if ((b.airLeft || 0) > 5) return;
       let nearId = null, nd = 999;
       const bsp = Math.hypot(b.vx, b.vy);
@@ -1112,10 +1353,12 @@
       this.currentCarrier = null;
       this._noReclaim[id] = now + this._dur(E.reclaimMs);
       this._lastTouch = id < 100 ? 'player' : 'cpu';
+      if (it.restart) this._gkRestart = null;   // the kick is away — game live again
       // Offside snapshot — flag any team-mate beyond the second-last defender
       // at the moment of THIS pass. If a flagged man then receives it, it's
-      // offside (judged in the free-ball claim). Shots don't set offside.
-      if (it.mode === 'pass' || it.mode === 'clear' || it.mode === 'cross') {
+      // offside (judged in the free-ball claim). Shots don't set offside —
+      // and neither does a RESTART (law: no offside direct from a goal kick).
+      if (!it.restart && (it.mode === 'pass' || it.mode === 'clear' || it.mode === 'cross')) {
         this._passFrom = id;                  // for the no-instant-return rule
         const team = id < 100 ? 'player' : 'cpu', lineX = this._offsideLineX(team);
         const base = id < 100 ? 0 : 100, of = this._onField(team), flagged = new Set();
@@ -1176,7 +1419,7 @@
     }
 
     // Out of bounds → set piece (corner / goal-kick / throw-in), continuous.
-    _oobCheck() {
+    _oobCheck(now) {
       const b = this.ball;
       if (b.x > 1 && b.x < 99 && b.y > 1 && b.y < 99) return false;
       const touched = this._lastTouch || 'player', other = touched === 'player' ? 'cpu' : 'player';
@@ -1185,13 +1428,30 @@
       // defending side put it out → corner to the attackers; if the attacking
       // side did → goal kick to the defenders.
       if (b.x >= 99) {
-        if (touched === 'player') { team = 'cpu'; spot = { x: 92, y: 50 }; kind = 'restart'; label = 'Goal kick'; }
+        if (touched === 'player') { team = 'cpu'; spot = null; kind = 'restart'; label = 'Goal kick'; }
         else { team = 'player'; spot = { x: 98, y: b.y < 50 ? 6 : 94 }; kind = 'corner'; label = 'Corner'; }
       } else if (b.x <= 1) {
-        if (touched === 'cpu') { team = 'player'; spot = { x: 8, y: 50 }; kind = 'restart'; label = 'Goal kick'; }
+        if (touched === 'cpu') { team = 'player'; spot = null; kind = 'restart'; label = 'Goal kick'; }
         else { team = 'cpu'; spot = { x: 2, y: b.y < 50 ? 6 : 94 }; kind = 'corner'; label = 'Corner'; }
       } else {
         team = other; spot = { x: clamp(b.x, 4, 96), y: b.y <= 1 ? 2 : 98 }; kind = 'restart'; label = 'Throw-in';
+      }
+      // GOAL KICK is a PHASE, not an instant restart: the ball sits at the
+      // six-yard box (the side it went out), the KEEPER walks over to place it,
+      // and during that pause both teams take their goal-kick shape (see
+      // _goalKickPhase). He owns the ball from the award, so there's no
+      // scramble while the game breathes.
+      if (label === 'Goal kick') {
+        const gk = (team === 'player' ? 0 : 100);
+        const gx = team === 'player' ? 4.5 : 95.5;
+        spot = { x: gx, y: b.y < 50 ? 44 : 56 };
+        b.x = spot.x; b.y = spot.y; b.vx = 0; b.vy = 0; b.airLeft = 0;
+        this.currentCarrier = gk; this._lastTouch = team; this._noReclaim = {};
+        this._gkRestart = { team, gk, spot, mode: null,
+                            until: (now || 0) + this._dur(2600 + Math.random() * 1400) };
+        this._offsideFlagged = null; this._offsidePassTeam = null;
+        this.sim.addEvent?.(`▶ Goal kick — ${team === 'player' ? 'Home' : 'Away'}`, kind, team, 'low');
+        return true;
       }
       const taker = this._nearestOf(team, spot);
       if (taker != null && this.players[taker]) { this.players[taker].x = spot.x; this.players[taker].y = spot.y; }
