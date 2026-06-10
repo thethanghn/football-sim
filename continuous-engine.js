@@ -213,7 +213,7 @@
       this._lastTouch = team;
       // A restart wipes the transient picture: runs, one-twos, dead-ball
       // states and offside flags all belong to the passage that just ended.
-      this._gkRestart = null; this._roleMove = {}; this._runThrough = {};
+      this._gkRestart = null; this._cornerRestart = null; this._roleMove = {}; this._runThrough = {};
       this._noReclaim = {}; this._offsideFlagged = null; this._offsidePassTeam = null;
       const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
       this._koRestart = { team, taker: base + idx, until: now + this._dur(2400 + Math.random() * 1200) };
@@ -292,6 +292,7 @@
       // goal-kick gather happens, EVERYONE is repositioning, nobody presses.
       if (this._koRestart) { this._kickoffPhase(now); return; }
       if (this._gkRestart) { this._goalKickPhase(now); return; }
+      if (this._cornerRestart) { this._cornerPhase(now); return; }
       this._computeUrges(now);       // dynamic team intent (mentality + counter + score)
       this._buildZoneGrids();        // value every zone on the pitch, per team
       const c = this.currentCarrier;
@@ -469,6 +470,73 @@
                  ty: clamp(50 + (Math.random() - 0.5) * 36, 12, 88) };
         }
         this._intent[R.gk] = it;       // _resolve releases it; restart ⇒ no offside
+      }
+    }
+
+    // ── CORNER PHASE — the box fills while the taker stands the ball up, then
+    // he swings it in. Attackers load near post / spot / far post (the tall men
+    // come up); defenders drop goal-side across the six-yard and penalty area
+    // with the keeper at his near post; one man each side stays up for the
+    // counter / outlet. At the whistle the taker crosses it — a lofted ball
+    // into the box, so the header contest decides the chance.
+    _cornerPhase(now) {
+      const R = this._cornerRestart, team = R.team, dir = ATTACK[team], side = R.side;
+      const opp = team === 'player' ? 'cpu' : 'player';
+      const gx = OPP_GOAL_X[team];                 // goal the corner attacks
+      // Taker stands over the ball at the flag (no release until the whistle).
+      this._intent[R.taker] = { tx: R.flag.x, ty: R.flag.y, mode: 'gk' };
+
+      // ATTACKERS load the box; the keeper stays home, a holder screens the edge.
+      const aBase = team === 'player' ? 0 : 100, aof = this._onField(team);
+      const boxSpots = [
+        { x: gx - dir * 6,  y: 50 + side * 9 },    // near post
+        { x: gx - dir * 10, y: 50 },               // penalty spot
+        { x: gx - dir * 6,  y: 50 - side * 9 },    // far post
+        { x: gx - dir * 13, y: 50 - side * 11 },   // back-stick lurker
+        { x: gx - dir * 8,  y: 50 + side * 3 },    // central
+      ];
+      let si = 0;
+      for (let i = 1; i < aof.length; i++) {
+        const id = aBase + i; if (id === R.taker || !this.players[id]) continue;
+        const role = aof[i]?.position;
+        if (role === 'GK') { this._intent[id] = { tx: clamp(OWN_GOAL_X[team] + dir * 10, 4, 96), ty: 50, mode: 'gk' }; continue; }
+        if (role === 'CDM') { this._intent[id] = { tx: clamp(gx - dir * 22, 4, 96), ty: 50, mode: 'support' }; continue; }  // edge screen
+        const s = boxSpots[si % boxSpots.length]; si++;
+        this._intent[id] = { tx: clamp(s.x, 4, 96), ty: clamp(s.y, 6, 94), mode: 'pushUp' };
+      }
+      // DEFENDERS drop and mark the box; keeper near post; one striker stays up.
+      const dBase = opp === 'player' ? 0 : 100, dof = this._onField(opp);
+      const defSpots = [
+        { x: gx - dir * 2,  y: 50 + side * 4 },    // near-post guard
+        { x: gx - dir * 2,  y: 50 - side * 4 },    // far-post guard
+        { x: gx - dir * 5,  y: 50 + side * 8 },
+        { x: gx - dir * 5,  y: 50 },
+        { x: gx - dir * 5,  y: 50 - side * 8 },
+        { x: gx - dir * 9,  y: 50 + side * 5 },
+        { x: gx - dir * 9,  y: 50 - side * 5 },
+        { x: gx - dir * 13, y: 50 },               // edge of the box
+      ];
+      let di = 0, leftUp = false;
+      for (let i = 1; i < dof.length; i++) {
+        const id = dBase + i; if (!this.players[id]) continue;
+        const role = dof[i]?.position;
+        if (role === 'GK') { this._intent[id] = { tx: clamp(gx - dir * 1.5, 2, 98), ty: 50 + side * 3, mode: 'gk' }; continue; }
+        if (!leftUp && ['ST', 'CF'].includes(role)) {   // one outlet stays up for the counter
+          leftUp = true; this._intent[id] = { tx: clamp(gx - dir * 58, 4, 96), ty: 50, mode: 'hold' }; continue;
+        }
+        const s = defSpots[di % defSpots.length]; di++;
+        this._intent[id] = { tx: clamp(s.x, 2, 98), ty: clamp(s.y, 6, 94), mode: 'pushUp' };
+      }
+      // The whistle — swing it in (in-swinger toward near post / spot / far post).
+      const tp = this.players[R.taker];
+      if (now >= R.until && tp && Math.hypot(tp.x - R.flag.x, tp.y - R.flag.y) < 3) {
+        const targets = [
+          { x: gx - dir * 6,  y: 50 + side * 8 },
+          { x: gx - dir * 9,  y: 50 },
+          { x: gx - dir * 7,  y: 50 - side * 7 },
+        ];
+        const t = targets[(Math.random() * targets.length) | 0];
+        this._intent[R.taker] = { mode: 'cross', tx: clamp(t.x, 4, 96), ty: clamp(t.y, 6, 94), restart: true, event: 'cross' };
       }
     }
 
@@ -1126,7 +1194,7 @@
           const p = this.players[id], d = Math.hypot(p.x - b.x, p.y - b.y);
           if (d < od) { od = d; oppId = id; }
         }
-        if (oppId != null && !this._gkRestart) {               // a dead ball can't be tackled
+        if (oppId != null && !this._gkRestart && !this._cornerRestart) {   // a dead ball can't be tackled
           // FROM BEHIND? The carrier's body is between man and ball — a back-arc
           // challenge is a SHIELDING contest: it only comes off for a clearly
           // stronger defender, and a mistimed lunge through the man is a foul.
@@ -1381,7 +1449,7 @@
       this.currentCarrier = null;
       this._noReclaim[id] = now + this._dur(E.reclaimMs);
       this._lastTouch = id < 100 ? 'player' : 'cpu';
-      if (it.restart) this._gkRestart = null;   // the kick is away — game live again
+      if (it.restart) { this._gkRestart = null; this._cornerRestart = null; }   // the kick is away — game live again
       // Offside snapshot — flag any team-mate beyond the second-last defender
       // at the moment of THIS pass. If a flagged man then receives it, it's
       // offside (judged in the free-ball claim). Shots don't set offside —
@@ -1585,6 +1653,23 @@
                             until: (now || 0) + this._dur(2600 + Math.random() * 1400) };
         this._offsideFlagged = null; this._offsidePassTeam = null;
         this.sim.addEvent?.(`▶ Goal kick — ${team === 'player' ? 'Home' : 'Away'}`, kind, team, 'low');
+        return true;
+      }
+      // CORNER is a PHASE too: the ball sits on the corner flag, the taker
+      // walks over, and during the pause the box fills — attackers load the
+      // six-yard area and the spot, defenders drop and mark goal-side, the
+      // keeper sets near post — then the corner is SWUNG in (a cross → the
+      // header contest takes over). No scramble while everyone gets set.
+      if (label === 'Corner') {
+        const flag = { x: team === 'player' ? 99 : 1, y: b.y < 50 ? 1 : 99 };
+        const taker = this._nearestOf(team, flag);
+        if (taker != null && this.players[taker]) { this.players[taker].x = flag.x; this.players[taker].y = flag.y; }
+        b.x = flag.x; b.y = flag.y; b.vx = 0; b.vy = 0; b.airLeft = 0;
+        this.currentCarrier = taker; this._lastTouch = team; this._noReclaim = {};
+        this._cornerRestart = { team, taker, flag, side: b.y < 50 ? -1 : 1,
+                                until: (now || 0) + this._dur(3000 + Math.random() * 1600) };
+        this._offsideFlagged = null; this._offsidePassTeam = null;
+        this.sim.addEvent?.(`▶ Corner — ${team === 'player' ? 'Home' : 'Away'}`, kind, team, 'low');
         return true;
       }
       const taker = this._nearestOf(team, spot);
