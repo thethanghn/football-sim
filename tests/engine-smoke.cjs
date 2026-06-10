@@ -121,11 +121,12 @@ function runMatch(tactics, cpuTactics) {
 
   // Capture every release (pass / shoot) and its distance, so we can see the
   // pass-length distribution that drives the "long ball" impression.
-  const pass = { short: 0, medium: 0, long: 0 }; let shootRel = 0;
+  const pass = { short: 0, medium: 0, long: 0 }; let shootRel = 0, crossRel = 0;
   const dirMix = { fwd: 0, square: 0, back: 0 };   // pass direction (progression)
   const origRelease = eng._release.bind(eng);
   eng._release = function (id, it, now) {
     const p = this.players[id]; const d = Math.hypot(it.tx - p.x, it.ty - p.y);
+    if (it.mode === 'cross') crossRel++;
     if (it.mode === 'shoot') shootRel++;
     else {
       if (d < 15) pass.short++; else if (d <= 32) pass.medium++; else pass.long++;
@@ -213,6 +214,9 @@ function runMatch(tactics, cpuTactics) {
     tackles,
     interceptions: Math.max(0, turnovers - tackles),
     restarts: events.restart || 0,
+    crosses: crossRel,
+    headersAtGoal: eng.counters.header || 0,
+    headerClears: eng.counters.headerClear || 0,
     pass, passTotal,
     passShortPct: (100 * pass.short / passTotal).toFixed(0),
     passMedPct: (100 * pass.medium / passTotal).toFixed(0),
@@ -254,6 +258,9 @@ for (let m = 0; m < N; m++) {
   (agg.tackles || (agg.tackles = [])).push(r.tackles);
   (agg.intercepts || (agg.intercepts = [])).push(r.interceptions);
   agg.restarts.push(r.restarts);
+  (agg.crosses || (agg.crosses = [])).push(r.crosses);
+  (agg.hAtGoal || (agg.hAtGoal = [])).push(r.headersAtGoal);
+  (agg.hClears || (agg.hClears = [])).push(r.headerClears);
   (agg.throwin || (agg.throwin = [])).push(r.events.throwin || 0);
   (agg.cornerSP || (agg.cornerSP = [])).push(r.events.cornerSP || 0);
   (agg.goalkick || (agg.goalkick = [])).push(r.events.goalkick || 0);
@@ -287,6 +294,7 @@ console.log(`offsides/match   ${avg(agg.offsides).toFixed(1)}`);
 console.log(`turnovers/match  ${avg(agg.turnovers).toFixed(0)}   (tackles ${avg(agg.tackles).toFixed(0)} + interceptions ${avg(agg.intercepts).toFixed(0)})`);
 console.log(`restarts/match   ${avg(agg.restarts).toFixed(0)}   (throw-in ${avg(agg.throwin).toFixed(0)} / corner ${avg(agg.cornerSP).toFixed(0)} / goal-kick ${avg(agg.goalkick).toFixed(0)})`);
 console.log(`passes/match     ${avg(agg.passes).toFixed(0)}`);
+console.log(`crosses/match    ${avg(agg.crosses).toFixed(1)}   headers at goal ${avg(agg.hAtGoal).toFixed(1)} / clearances ${avg(agg.hClears).toFixed(1)}`);
 console.log(`pass dist S/M/L  ${avg(agg.pShort).toFixed(0)}% / ${avg(agg.pMed).toFixed(0)}% / ${avg(agg.pLong).toFixed(0)}%   (short<15, med 15-32, long>32 units)`);
 console.log(`poss home %      ${avg(agg.poss).toFixed(1)}`);
 console.log(`ball loose/flight%${avg(agg.none).toFixed(1)}`);

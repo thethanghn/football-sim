@@ -678,11 +678,11 @@
       // much as the runners attacking the box make it. This is the wide man's
       // forward option where his only ground passes are square/back balls.
       const wideY = Math.abs(p.y - 50), distLine = Math.abs(goalX - p.x);
-      if (wideY > 22 && distLine < 30) {
+      if (wideY > 16 && distLine < 32) {
         let runners = 0;
         for (let i = 1; i < of.length; i++) {
           const mp2 = this.players[base + i]; if (!mp2 || base + i === id) continue;
-          if (Math.abs(mp2.y - 50) < 20 && Math.abs(goalX - mp2.x) < 22) runners++;
+          if (Math.abs(mp2.y - 50) < 22 && Math.abs(goalX - mp2.x) < 25) runners++;
         }
         if (runners) {
           const cx = clamp(goalX - dir * 8, 4, 96), cy = p.y < 50 ? 56 : 44;
@@ -967,6 +967,24 @@
           if (ballAdv >= 45 && ballAdv < 70 && ballWide > 16)    // ball wide: attack the near channel
             cands.push({ name: 'channel', w: 0.6 + lean, tx: null, ty: 50 + ballSide * 20 });   // x rides the line pin
         }
+        // ATTACK THE BOX — the ball is WIDE and HIGH (a cross is coming): the
+        // strikers gamble the near and far posts, the weak-side winger steals
+        // in at the back stick, an attacking mid holds the penalty spot for the
+        // cut-back. THIS is what gives a crosser someone to aim at — without it
+        // the wide man has no target and recycles. tx pushes into the box but
+        // the offside pin keeps a forward honest at the last shoulder (so the
+        // run is timed against the line, where headers and offsides both live).
+        const wideHigh = ballWide > 16 && ballAdv > 56;
+        if (wideHigh) {
+          if (['ST', 'CF'].includes(role)) {
+            const nearPost = (home.y - 50) * ballSide > 0;       // my flank == the ball's flank?
+            cands.push({ name: 'attackBox', w: 0.9 + lean, tx: X(87), ty: 50 + ballSide * (nearPost ? 10 : -10) });
+          } else if (isWide && ballSide !== mySide) {
+            cands.push({ name: 'backPost', w: 0.78, tx: X(85), ty: 50 - ballSide * 12 });   // weak-side winger, back stick
+          } else if (role === 'CAM') {
+            cands.push({ name: 'pullbackSpot', w: 0.7 + lean, tx: X(79), ty: 50 - ballSide * 5 });  // edge of box for the cut-back
+          }
+        }
       } else {
         if (isFB && ballSide !== mySide && ballWide > 16)
           cands.push({ name: 'tuckIn', w: 0.9, tx: null, ty: 50 + mySide * 13 });   // x from the defensive anchor
@@ -1169,6 +1187,11 @@
       // and nobody can play it until it's dropping into the landing contest.
       if ((b.airLeft || 0) <= 8 && this._goalCheck(now)) return;
       if (this._oobCheck(now)) return;
+      // AERIAL DUEL — a lofted ball DROPPING into a penalty box is met in the
+      // air: attacker and defender climb for it, the winner HEADS it (at goal,
+      // or clear). This is what turns a cross into a chance instead of a tame
+      // trap. Handled before the ground-claim so headers happen above the deck.
+      if (b.lofted && (b.airLeft || 0) <= 12 && this._headerContest(now)) return;
       if ((b.airLeft || 0) > 5) return;
       let nearId = null, nd = 999;
       const bsp = Math.hypot(b.vx, b.vy);
@@ -1349,6 +1372,11 @@
                   : lofted ? clamp(12 + d * 0.35, 14, 30)
                   : clamp(Math.sqrt(2 * E.ballFriction * d) + E.passExtra, 12, 34);
       b.airLeft = lofted ? d * 0.9 : 0;        // airborne distance still to cover
+      // A genuinely AERIAL service (a cross, a hoof) is HEADED when it drops
+      // into the box — flag it so the landing contest knows to climb for it
+      // rather than trap it. A driven shot is not a header ball.
+      b.lofted = lofted && it.mode !== 'shoot';
+      b.fromCross = it.mode === 'cross';
       b.x = p.x; b.y = p.y; b.vx = dx / d * speed; b.vy = dy / d * speed; b.ownerId = null;
       this.currentCarrier = null;
       this._noReclaim[id] = now + this._dur(E.reclaimMs);
@@ -1415,6 +1443,112 @@
       try { this.sim.updateUI?.(); } catch (e) {}
       this.ball.vx = 0; this.ball.vy = 0;
       this._kickoff(team === 'player' ? 'cpu' : 'player');   // conceding side restarts
+      return true;
+    }
+
+    // AERIAL DUEL in a penalty box — returns true if it produced a header
+    // (at goal, a clearance, or a cushioned control), false to fall through to
+    // the normal ground claim. Whoever is FAVOURITE in the air (jump/strength/
+    // determination × quality, near the drop) gets first contact; an attacker's
+    // header is a goal attempt when he's close and central, otherwise a knock-
+    // down he controls; a defender's header is a clearance away from danger.
+    _headerContest(now) {
+      const b = this.ball;
+      // Which box is this? (independent of who last touched it.)
+      let atkSide, dGoalX;
+      if (b.x > 83 && Math.abs(b.y - 50) < 22) { atkSide = 'player'; dGoalX = 100; }
+      else if (b.x < 17 && Math.abs(b.y - 50) < 22) { atkSide = 'cpu'; dGoalX = 0; }
+      else return false;
+      const dBase = atkSide === 'player' ? 100 : 0, aBase = atkSide === 'player' ? 0 : 100;
+      const aerial = (id) => {
+        const g = this._playerFromSlot(id) || {};
+        return ((g.jumping ?? g.strength ?? 60) * 0.5 + (g.strength ?? 60) * 0.3
+              + (g.determination ?? 60) * 0.2) * this._q(id);
+      };
+      // Nearest contestant from each side within heading reach of the drop.
+      const REACH = 4.5;
+      let atk = null, ad = REACH, def = null, dd = REACH, defGK = false;
+      for (let i = 1; i < 11; i++) {
+        const aid = aBase + i, ap = this.players[aid];
+        if (ap && !this._isDown(aid, now) && (this._noReclaim[aid] || 0) <= now) {
+          const d = Math.hypot(ap.x - b.x, ap.y - b.y); if (d < ad) { ad = d; atk = aid; }
+        }
+        const did = dBase + i, dp = this.players[did];
+        if (dp && !this._isDown(did, now)) {
+          const d = Math.hypot(dp.x - b.x, dp.y - b.y); if (d < dd) { dd = d; def = did; defGK = false; }
+        }
+      }
+      // The keeper commands his six-yard box — he comes to PUNCH/CLAIM crosses.
+      const gkId = dBase, gkp = this.players[gkId];
+      if (gkp) { const d = Math.hypot(gkp.x - b.x, gkp.y - b.y); if (d < 6 && d < dd + 1) { dd = d; def = gkId; defGK = true; } }
+      if (atk == null && def == null) return false;
+      if (atk == null) return false;                 // only defenders near → let the ground claim gather it
+
+      // OFFSIDE — an attacker climbing onto a ball he was offside for is flagged
+      // the instant he heads it.
+      if (this._offsideFlagged && this._offsideFlagged.has(atk) && this._offsidePassTeam === atkSide) {
+        this._awardOffside(atk); this._offsideFlagged = null; this._offsidePassTeam = null; return true;
+      }
+
+      // THE DUEL — proximity sharpens the favourite (a man right under it climbs
+      // first); a keeper coming for it is dominant inside his range.
+      const aScore = aerial(atk) * (1.1 - ad / (REACH * 2)) * (0.8 + Math.random() * 0.4);
+      const dScore = def == null ? 0
+        : aerial(def) * (1.1 - dd / (REACH * 2)) * (defGK ? 1.35 : 1) * (0.8 + Math.random() * 0.4);
+      b.lofted = false; b.fromCross = false;         // contested — no second header off the same ball
+      const dir = atkSide === 'player' ? 1 : -1;
+
+      if (dScore >= aScore) {
+        // DEFENDER (or keeper) wins it.
+        if (defGK) {                                  // keeper claims/punches — reuse the catch path
+          b.airLeft = 0; b.vx = 0; b.vy = 0;
+          return false;                               // fall through: GK is nearest, normal claim catches
+        }
+        const gauss = () => (Math.random() + Math.random() + Math.random() - 1.5) / 0.5;
+        const spd = 14 + Math.random() * 6;            // headed away from goal, toward a flank/upfield
+        b.vx = -dir * spd * (0.7 + Math.random() * 0.3);
+        b.vy = (b.y < 50 ? -1 : 1) * spd * (0.4 + Math.random() * 0.5) + gauss() * 3;
+        b.airLeft = 14; b.ownerId = null;
+        this._lastTouch = def < 100 ? 'player' : 'cpu';
+        this._noReclaim[def] = now + this._dur(500);
+        this._offsideFlagged = null; this._offsidePassTeam = null;
+        this.counters.headerClear = (this.counters.headerClear || 0) + 1;
+        this.sim.addEvent?.(`🛡️ ${this._name(def)} heads the cross clear.`, 'pass', def < 100 ? 'player' : 'cpu', 'low');
+        return true;
+      }
+
+      // ATTACKER wins the header.
+      const ap = this.players[atk], a = this._playerFromSlot(atk) || {};
+      const distGoal = Math.hypot(dGoalX - b.x, 50 - b.y);
+      const tightAngle = Math.abs(b.y - 50) > 16;
+      if (distGoal > 17 || (tightAngle && distGoal > 10)) {
+        // Too far / too tight to head at goal — a CUSHIONED header / knock-down
+        // into space: he takes possession (the cross is "met", play continues).
+        this.currentCarrier = atk; this._noReclaim = {};
+        b.vx = 0; b.vy = 0; b.airLeft = 0; b.x = ap.x; b.y = ap.y;
+        this._lastTouch = atk < 100 ? 'player' : 'cpu';
+        (this._facing || (this._facing = {}))[atk] = dir > 0 ? 0 : Math.PI;
+        this._offsideFlagged = null; this._offsidePassTeam = null;
+        return true;
+      }
+      // HEADER AT GOAL — a first-time attempt. Power is lower than a struck
+      // shot (you can't smash a header), accuracy comes from finishing +
+      // composure and the awkwardness of the angle; the keeper's right there,
+      // so the existing dive/save machinery decides it.
+      const gauss = () => (Math.random() + Math.random() + Math.random() - 1.5) / 0.5;
+      const acc = ((a.finishing || 55) + (a.composure || 55)) / 200 * this._q(atk);
+      const gk2 = this.players[dBase];
+      const post = (gk2 && gk2.y < 50) ? 55 : 45;
+      const aimY = clamp((post * acc + 50 * (1 - acc)) + gauss() * (3 + (1 - acc) * 7 + (tightAngle ? 4 : 0)), 30, 70);
+      const dgx = dGoalX - b.x, dgy = aimY - b.y, dd2 = Math.hypot(dgx, dgy) || 1;
+      const power = (16 + (a.strength || 55) / 100 * 8) * (0.9 + Math.random() * 0.2);
+      b.vx = dgx / dd2 * power; b.vy = dgy / dd2 * power; b.airLeft = 0; b.ownerId = null;
+      this.currentCarrier = null;
+      this._lastTouch = atk < 100 ? 'player' : 'cpu';
+      this._noReclaim[atk] = now + this._dur(E.reclaimMs);
+      this._offsideFlagged = null; this._offsidePassTeam = null;
+      this.counters.header = (this.counters.header || 0) + 1;
+      this.sim.addEvent?.(`🎯 ${this._name(atk)} gets his head to it!`, 'pass', atk < 100 ? 'player' : 'cpu', 'medium');
       return true;
     }
 
