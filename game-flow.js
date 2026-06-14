@@ -1133,6 +1133,22 @@ class MatchFlow {
             }
             b.x = pitchX; b.y = pitchY;
             if (t >= 1) { b.from = null; b.to = null; b.arc = false; b.arcHeight = 0; }
+        } else if (!b.physics && b.ownerId == null && (b.airLeft || 0) > 0 && (b.airTotal || 0) > 0.5) {
+            // WALKER-INTEGRATED LOFTED BALL (continuous engine) — a GK punt, a
+            // cross, a clearance. The walker moves b.x/b.y itself frame by frame;
+            // here we only DERIVE the height from how far through the flight it is
+            // (airLeft shrinks from airTotal to 0), so the ball swells near the
+            // apex and a shadow tracks it on the ground — the same parabola the
+            // event tweens use. `b.loft` steepens a keeper's hanging ball.
+            pitchX = b.x; pitchY = b.y;
+            const prog = Math.min(1, Math.max(0, 1 - b.airLeft / b.airTotal));
+            const u0 = this.pitch.getPixelCoords(50, 50);
+            const u1 = this.pitch.getPixelCoords(51, 50);
+            const pxPerUnit = Math.hypot(u1.x - u0.x, u1.y - u0.y) || 3.4;
+            const distPx = b.airTotal * pxPerUnit;
+            const peak = Math.min(110, distPx * 0.30) * (b.loft || 1);
+            // Symmetric-ish arc, apex just past the midpoint so it carries then dips.
+            lift = peak * Math.sin(Math.PI * Math.pow(prog, 1.1));
         }
 
         // Expose the ball's height (pitch-units) on the state so game logic —

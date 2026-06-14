@@ -378,6 +378,7 @@
       // states and offside flags all belong to the passage that just ended.
       this._clearDeadBall(); this._roleMove = {}; this._runThrough = {};
       this._noReclaim = {}; this._offsideFlagged = null; this._offsidePassTeam = null;
+      this._aerialBall = null;
       const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
       // `opening` = the very first kick-off (the side has spread from its penalty
       // area): the whistle waits for EVERY man to be set. A post-goal kick-off
@@ -658,7 +659,7 @@
         // way — and even a chosen short ball bails to long at kick time if
         // every outlet is hunted down (the lane gate below).
         const style = this._teamTac(team).passing;
-        let pShort = style === 'short' ? 0.78 : style === 'direct' ? 0.18 : 0.45;
+        let pShort = style === 'short' ? 0.78 : style === 'direct' ? 0.18 : 0.55;
         if ((CLOSE_DOWN[this._teamTac(opp).closingDown] ?? 2) >= 3) pShort *= 0.55;
         R.mode = Math.random() < pShort ? 'short' : 'long';
       }
@@ -711,12 +712,10 @@
           if (best && best.free > 0.45) it = { mode: 'pass', tx: best.tp.x, ty: best.tp.y, restart: true, event: 'pass' };
         }
         if (!it) {
-          // LONG — high over the halfway line: REACH from his kicking power,
-          // spread from his accuracy (the pass-scatter model reads a.passing).
-          const reach = 42 + ((a.strength || 60) - 60) * 0.3 + Math.random() * 8;
-          it = { mode: 'pass', restart: true, event: 'pass',
-                 tx: clamp(R.spot.x + dir * reach, 8, 92),
-                 ty: clamp(50 + (Math.random() - 0.5) * 36, 12, 88) };
+          // LONG — a contested punt over the halfway line into a forward's lane,
+          // hanging for the midfield aerial duel (the keeper's kick clears halfway,
+          // his accuracy is the scatter, the drop is a header contest).
+          it = this._puntLong(team, R.gk, R.spot.x, R.spot.y, 'launches the goal kick long downfield');
         }
         this._intent[R.gk] = it;       // _resolve releases it; restart ⇒ no offside
       }
@@ -814,35 +813,93 @@
       if (R.counter) pHigh += 0.25;                  // break = get it forward, fast
       const high = Math.random() < clamp(pHigh, 0.05, 0.95);
       R.mode = high ? 'high' : 'low';
-      // Best outlet in the band for the chosen mode.
       const base = team === 'player' ? 0 : 100, of = this._onField(team);
+      const name = this._name(R.gk);
+      const kick = a.kicking ?? a.strength ?? 60;
+
+      const punt = () => this._puntLong(team, R.gk, gkP.x, gkP.y, 'launches a long ball downfield');
+
+      // ── HIGH — a clipped ball into midfield. Usually to a showing outlet's FEET
+      //    (a retainable lofted pass); a direct keeper / a counter / no-outlet
+      //    hits the deep contested punt instead. ──
+      if (high) {
+        let best = null;
+        for (let i = 1; i < of.length; i++) {
+          const id = base + i; if (id === R.gk) continue;
+          const tp = this.players[id]; if (!tp) continue;
+          const d = Math.hypot(tp.x - gkP.x, tp.y - gkP.y);
+          const fwd = dir > 0 ? tp.x - gkP.x : gkP.x - tp.x;
+          if (d < 22 || fwd < 12) continue;
+          const free = this._laneClear(gkP, tp, team) * (0.5 + clamp(this._nearestOppDist(tp, team) / 14, 0, 1) * 0.5);
+          const adv = (dir > 0 ? tp.x : 100 - tp.x) / 100;
+          const score = R.counter ? free * (0.4 + adv) : free * (1.1 - adv * 0.3);
+          if (!best || score > best.score) best = { tp, score };
+        }
+        // Go for the contested punt on a counter, for a direct keeper, or now and
+        // then anyway (route one) — otherwise clip it to the best outlet's feet.
+        const goPunt = R.counter || passing === 'direct' || !best || best.score <= 0.4 || Math.random() < 0.3;
+        if (goPunt) return punt();
+        this.sim.addEvent?.(`🧤 ${name} launches it long`, 'restart', team, 'low');
+        return { mode: 'pass', tx: best.tp.x, ty: best.tp.y, restart: true, event: 'pass' };
+      }
+
+      // ── LOW — rolled / short to a showing defender (a real outlet to feet). ──
       let best = null;
       for (let i = 1; i < of.length; i++) {
         const id = base + i; if (id === R.gk) continue;
         const tp = this.players[id]; if (!tp) continue;
         const d = Math.hypot(tp.x - gkP.x, tp.y - gkP.y);
         const fwd = dir > 0 ? tp.x - gkP.x : gkP.x - tp.x;
-        if (high) { if (d < 22 || fwd < 12) continue; }
-        else      { if (d < 6 || d > 30 || fwd < -4) continue; }
+        if (d < 6 || d > 30 || fwd < -4) continue;
         const free = this._laneClear(gkP, tp, team) * (0.5 + clamp(this._nearestOppDist(tp, team) / 14, 0, 1) * 0.5);
         const adv = (dir > 0 ? tp.x : 100 - tp.x) / 100;
         const score = R.counter ? free * (0.4 + adv) : free * (1.1 - adv * 0.3);
         if (!best || score > best.score) best = { tp, score };
       }
-      const name = this._name(R.gk);
       if (best && best.score > 0.4) {
-        this.sim.addEvent?.(
-          high ? `🧤 ${name} launches it long`
-               : `🧤 ${name} ${R.counter ? 'throws it out to start the break' : 'rolls it out'}`,
+        this.sim.addEvent?.(`🧤 ${name} ${R.counter ? 'throws it out to start the break' : 'rolls it out'}`,
           'restart', team, 'low');
         return { mode: 'pass', tx: best.tp.x, ty: best.tp.y, restart: true, event: 'pass' };
       }
-      // No outlet showing → boot it long downfield.
-      const reach = 40 + ((a.kicking ?? a.strength ?? 60) - 60) * 0.3 + Math.random() * 10;
-      this.sim.addEvent?.(`🧤 ${name} clears it long`, 'restart', team, 'low');
-      return { mode: 'pass', restart: true, event: 'pass',
-               tx: clamp(gkP.x + dir * reach, 8, 92),
-               ty: clamp(50 + (Math.random() - 0.5) * 40, 10, 90) };
+      // No short outlet at all → the contested punt downfield.
+      return punt();
+    }
+
+    // A deep CONTESTED PUNT over halfway — a long ball into a forward's lane that
+    // HANGS for a midfield aerial duel (gkLong ⇒ _aerialDropDuel, loft ⇒ the
+    // rendered high arc). Aimed past the halfway line by the keeper's kicking
+    // power; the keeper's ACCURACY is the scatter — a poor kick drifts off the
+    // target and, now and then, sails straight out for a throw-in. Marks a gather
+    // point (_aerialBall) so the target forward and the nearest defender converge
+    // under it. Shared by open-play distribution and the goal kick.
+    _puntLong(team, gkId, fromX, fromY, label) {
+      const dir = ATTACK[team], a = this._playerFromSlot(gkId) || {};
+      const kick = a.kicking ?? a.strength ?? 60;
+      const base = team === 'player' ? 0 : 100, of = this._onField(team);
+      // Lands just past the halfway line (central midfield), not deep in the final
+      // third — a hanging ball to compete for, not a hopeful bomb into the box.
+      const reach = 47 + (kick - 60) * 0.32 + Math.random() * 8;
+      const tx = clamp(fromX + dir * reach, 10, 78);
+      let aimY = 50, bestF = null;
+      for (let i = 1; i < of.length; i++) {
+        const id = base + i, tp = this.players[id]; if (!tp || id === gkId) continue;
+        if (!['ST', 'CF', 'LW', 'RW', 'CAM'].includes(of[i]?.position)) continue;
+        const fwd = dir > 0 ? tp.x - fromX : fromX - tp.x; if (fwd < 18) continue;
+        const free = 0.5 + clamp(this._nearestOppDist(tp, team) / 14, 0, 1) * 0.5;
+        const adv = (dir > 0 ? tp.x : 100 - tp.x) / 100;
+        const score = free * (0.6 + adv);
+        if (!bestF || score > bestF.score) bestF = { tp, id, score };
+      }
+      if (bestF) aimY = bestF.tp.y;
+      // Most land on the target; ~9% are sliced/hooked badly (a wide miskick that
+      // can sail straight out for a throw-in — the flight's OOB check catches it).
+      const wild = Math.random() < 0.09;
+      const spread = (6 + (100 - kick) * 0.14) * (wild ? 3.2 : 1);
+      const ty = clamp(aimY + (Math.random() + Math.random() - 1) * spread, -4, 104);
+      const lz = { x: tx, y: clamp(ty, 6, 94) };
+      this._aerialBall = { team, tx, ty: lz.y, atk: bestF ? bestF.id : this._nearestOf(team, lz) };
+      this.sim.addEvent?.(`🧤 ${this._name(gkId)} ${label}`, 'restart', team, 'low');
+      return { mode: 'pass', tx, ty, restart: true, event: 'pass', gkLong: true, loft: 1.5 };
     }
 
     // ── DEAD-BALL bookkeeping ──────────────────────────────────────────────
@@ -1684,6 +1741,17 @@
         const breached = dir > 0 ? chase.x < p.x - 2 : chase.x > p.x + 2;
         if (breached) return { tx: clamp(chase.x - dir * 2, 1, 99), ty: chase.y, mode: 'press' };
       }
+      // AERIAL GATHER — while a keeper's long ball still HANGS, the men who'll
+      // contest the drop break to the landing spot: the target forward attacks it,
+      // the nearest defender drops a step goal-side to climb with him. Everyone
+      // else keeps shape (the duel itself is _aerialDropDuel).
+      if (this._aerialBall && this.currentCarrier == null && (this.ball.airLeft || 0) > 2) {
+        const ab = this._aerialBall, opp = ab.team === 'player' ? 'cpu' : 'player';
+        if (team === ab.team && id === ab.atk)
+          return { tx: clamp(ab.tx, 4, 96), ty: clamp(ab.ty, 6, 94), mode: 'pushUp' };
+        if (team === opp && id === this._nearestOf(opp, { x: ab.tx, y: ab.ty }))
+          return { tx: clamp(ab.tx - ATTACK[opp] * 2.5, 4, 96), ty: clamp(ab.ty, 6, 94), mode: 'pushUp' };
+      }
       const urge = this._teamUrge(team);                              // 0..~0.95 (mentality, live)
       const role = this._playerFromSlot(id)?.position;
       const ins = this._ins(id);
@@ -2161,6 +2229,10 @@
       // or clear). This is what turns a cross into a chance instead of a tame
       // trap. Handled before the ground-claim so headers happen above the deck.
       if (b.lofted && (b.airLeft || 0) <= 12 && this._headerContest(now)) return;
+      // MIDFIELD AERIAL DUEL — a keeper's long ball dropping OUTSIDE the boxes is
+      // still contested in the air (a striker climbing a centre-half for the
+      // knock-down), not a free trap. Box drops are the header contest above.
+      if (b.aerialDuel && (b.airLeft || 0) <= 12 && this._aerialDropDuel(now)) return;
       if ((b.airLeft || 0) > 5) return;
       let nearId = null, nd = 999;
       const bsp = Math.hypot(b.vx, b.vy);
@@ -2401,11 +2473,20 @@
                   : lofted ? clamp(12 + d * 0.35, 14, 30)
                   : clamp(Math.sqrt(2 * E.ballFriction * d) + E.passExtra, 12, 34);
       b.airLeft = lofted ? d * 0.9 : 0;        // airborne distance still to cover
+      b.airTotal = b.airLeft;                  // …and the full flight (renderer's arc = airLeft/airTotal)
+      // LOFT — how STEEP the arc is, for the rendered height. A keeper's punt is
+      // hit up under the ball (a high, hanging ball — `it.loft` bumps the peak);
+      // a clipped cross / clearance arcs lower. Read by game-flow's _ballFrameTick.
+      b.loft = it.loft ?? (it.mode === 'clear' ? 1.15 : 1.0);
       // A genuinely AERIAL service (a cross, a hoof) is HEADED when it drops
       // into the box — flag it so the landing contest knows to climb for it
       // rather than trap it. A driven shot is not a header ball.
       b.lofted = lofted && it.mode !== 'shoot';
       b.fromCross = it.mode === 'cross';
+      // A keeper's long ball is contested in the AIR where it drops (a midfield
+      // aerial duel, not just box headers) — strikers and centre-halves climb for
+      // the knock-down. Flagged so _aerialDropDuel fires outside the boxes too.
+      b.aerialDuel = !!it.gkLong;
       b.x = p.x; b.y = p.y; b.vx = dx / d * speed; b.vy = dy / d * speed; b.ownerId = null;
       // A THROW-IN leaves the thrower's hands from the touchLINE, not from where
       // he stands (off the pitch): start the ball just inside so it isn't judged
@@ -2589,7 +2670,7 @@
         const spd = 14 + Math.random() * 6;            // headed away from goal, toward a flank/upfield
         b.vx = -dir * spd * (0.7 + Math.random() * 0.3);
         b.vy = (b.y < 50 ? -1 : 1) * spd * (0.4 + Math.random() * 0.5) + gauss() * 3;
-        b.airLeft = 14; b.ownerId = null;
+        b.airLeft = 14; b.airTotal = 14; b.loft = 1.0; b.ownerId = null;
         this._lastTouch = def < 100 ? 'player' : 'cpu';
         this._noReclaim[def] = now + this._dur(500);
         this._offsideFlagged = null; this._offsidePassTeam = null;
@@ -2631,6 +2712,72 @@
       this.counters.header = (this.counters.header || 0) + 1;
       this.sim.addEvent?.(`🎯 ${this._name(atk)} gets his head to it!`, 'pass', atk < 100 ? 'player' : 'cpu', 'medium');
       return true;
+    }
+
+    // MIDFIELD AERIAL DUEL — a keeper's long ball coming down in open play (the
+    // box drops are _headerContest). The kicking side's nearest man and the
+    // opponent's nearest both climb; the duel is jumping × strength × the felt
+    // weight of who's closer under it. The WINNER heads it on: an attacker FLICKS
+    // it forward into space (his side keeps the loose ball), a defender HEADS it
+    // back upfield (clearance). Either way it's a contested touch, not a free
+    // trap — which is what "players gather to win the aerial" should produce.
+    _aerialDropDuel(now) {
+      const b = this.ball, ab = this._aerialBall;
+      const team = ab?.team || this._lastTouch || 'player';      // the side that launched it
+      const opp = team === 'player' ? 'cpu' : 'player';
+      const aBase = team === 'player' ? 0 : 100, dBase = opp === 'player' ? 0 : 100;
+      const dir = ATTACK[team];
+      const aerial = (id) => { const g = this._playerFromSlot(id) || {};
+        return ((g.jumping ?? g.strength ?? 60) * 0.5 + (g.strength ?? 60) * 0.3 + (g.determination ?? 60) * 0.2) * this._q(id); };
+      const REACH = 5.5;
+      let atk = null, ad = REACH, def = null, dd = REACH;
+      for (let i = 1; i < 11; i++) {
+        const aid = aBase + i, ap = this.players[aid];
+        if (ap && !this._isDown(aid, now) && (this._noReclaim[aid] || 0) <= now) {
+          const d = Math.hypot(ap.x - b.x, ap.y - b.y); if (d < ad) { ad = d; atk = aid; }
+        }
+        const did = dBase + i, dp = this.players[did];
+        if (dp && !this._isDown(did, now) && (this._noReclaim[did] || 0) <= now) {
+          const d = Math.hypot(dp.x - b.x, dp.y - b.y); if (d < dd) { dd = d; def = did; }
+        }
+      }
+      if (atk == null && def == null) return false;              // nobody under it → ground claim
+      const aScore = atk == null ? 0 : aerial(atk) * (1.1 - ad / (REACH * 2)) * (0.8 + Math.random() * 0.4);
+      const dScore = def == null ? 0 : aerial(def) * (1.1 - dd / (REACH * 2)) * (0.8 + Math.random() * 0.4);
+      this._aerialBall = null; b.aerialDuel = false; b.lofted = false;
+      const gauss = () => (Math.random() + Math.random() + Math.random() - 1.5) / 0.5;
+      if (atk != null && aScore >= dScore) {
+        // ATTACKER wins — he CHESTS / heads it down and takes possession (his side
+        // keeps the ball, the long ball "stuck"); a clean win occasionally flicks
+        // it on instead, but mostly he settles it so play continues, not churns.
+        const ap = this.players[atk];
+        this.counters.aerialWon = (this.counters.aerialWon || 0) + 1;
+        if (Math.random() < 0.75) {
+          this.currentCarrier = atk; this._noReclaim = {};
+          b.vx = 0; b.vy = 0; b.airLeft = 0; b.x = ap.x; b.y = ap.y; b.ownerId = null;
+          this._lastTouch = team;
+          (this._facing || (this._facing = {}))[atk] = dir > 0 ? 0 : Math.PI;
+          this.sim.addEvent?.(`🎯 ${this._name(atk)} climbs and brings it down`, 'pass', team, 'low');
+          return true;
+        }
+        const spd = 9 + Math.random() * 4;
+        b.vx = dir * spd * (0.7 + Math.random() * 0.3); b.vy = gauss() * 3;
+        b.airLeft = 6; b.airTotal = 6; b.loft = 1.0; b.ownerId = null; this._lastTouch = team;
+        this._noReclaim[atk] = now + this._dur(450);
+        this.sim.addEvent?.(`🎯 ${this._name(atk)} flicks it on`, 'pass', team, 'low');
+        return true;
+      }
+      if (def != null) {
+        // DEFENDER wins — heads it back upfield (away from his goal), a clearance.
+        const spd = 13 + Math.random() * 6;
+        b.vx = -dir * spd * (0.7 + Math.random() * 0.3); b.vy = gauss() * 5;
+        b.airLeft = 12; b.airTotal = 12; b.loft = 1.0; b.ownerId = null; this._lastTouch = opp;
+        this._noReclaim[def] = now + this._dur(450);
+        this.counters.aerialWon = (this.counters.aerialWon || 0) + 1;
+        this.sim.addEvent?.(`🛡️ ${this._name(def)} wins the header and clears`, 'pass', opp, 'low');
+        return true;
+      }
+      return false;
     }
 
     // Out of bounds → set piece (corner / goal-kick / throw-in), continuous.
