@@ -136,6 +136,98 @@
   const FWD_RUNS    = { rarely: -0.15, mixed: 0, often: 0.18 };
   const CLOSE_DOWN  = { always: 3, standard: 2, 'stand-off': 1, 'own-half': 2 };  // # of pressers
 
+  // ── OFF-BALL MOVEMENT TABLE (role × situation → weighted runs) ──────────────
+  // The off-ball analogue of the on-ball zone table: how a team-mate WITHOUT the
+  // ball chooses where to run. Each action carries the role's appetite (`baseW`),
+  // a `kind` for the tactic multiplier, a `lean` (how the per-player forwardRuns /
+  // mentality instruction tilts it: +1 = a forward run it encourages, −1 = a safe
+  // drop it discourages), a `when` D-gate (the live geometry that makes it
+  // eligible) and an `at` target. Team-mates roll a DECISIONS-tempered SOFTMAX
+  // over the eligible, tactic-weighted menu — a sharp reader takes the best run,
+  // a poor one drifts to a lesser one; `positioning` times it. See
+  // offball-movement-design.md. The cells reproduce the runs the engine already
+  // made (so smoke stays in band); `transAtk` adds the headline new behaviour —
+  // a break the instant the ball is won, before the defence re-sets.
+  const _mv = (name, baseW, kind, lean, when, at) => ({ name, baseW, kind, lean, when, at });
+  // ctx (built in _roleMoveFor) carries: eng, id, team, dir, p, home, a, bx/by,
+  // ballAdv, myAdv, mySide, ballSide, ballWide, bc (ball cell), mc (my cell),
+  // lean, X(av) → world-x, nopp(x,y) → nearest-opponent distance, mate(roles).
+  const A_overlap = _mv('overlap', 0.9, 'wide', 1,
+    c => c.ballSide === c.mySide && c.bc.wide >= WIDE_OFFSPINE && c.bc.col > Z_OWN_END && c.ballAdv > c.myAdv - 6
+      && (() => { const w = c.mate(c.mySide < 0 ? ['LM', 'LW'] : ['RM', 'RW']);
+                  const wWide = w ? Math.abs(w.y - 50) : 99;
+                  return wWide < 26 && c.nopp(c.X(Math.min(c.ballAdv + 13, 86)), c.mySide < 0 ? 10 : 90) > 5; })(),
+    c => ({ tx: c.X(Math.min(c.ballAdv + 13, 86)), ty: c.mySide < 0 ? 10 : 90 }));
+  const A_underlap = _mv('underlap', 0.7, 'narrow', 1,
+    c => c.ballSide === c.mySide && c.bc.wide >= WIDE_OFFSPINE && c.bc.col > Z_OWN_END && c.ballAdv > c.myAdv - 6
+      && (() => { const w = c.mate(c.mySide < 0 ? ['LM', 'LW'] : ['RM', 'RW']);
+                  return (w ? Math.abs(w.y - 50) : 99) >= 26; })(),
+    c => ({ tx: c.X(Math.min(c.ballAdv + 7, 76)), ty: 50 + c.mySide * 16 }));
+  const A_tuckIn = _mv('tuckIn', 0.9, 'safe', 0,
+    c => c.ballSide !== c.mySide && c.bc.wide >= WIDE_OFFSPINE,
+    c => ({ tx: null, ty: 50 + c.mySide * 13 }));
+  const A_breakWide = _mv('breakWide', 0.8, 'wide', 1,
+    c => c.myAdv < 82 && c.nopp(c.X(Math.min(c.ballAdv + 16, 88)), c.mySide < 0 ? 12 : 88) > 5,
+    c => ({ tx: c.X(Math.min(c.ballAdv + 16, 88)), ty: c.mySide < 0 ? 12 : 88 }));
+  const A_holdWidth = _mv('holdWidth', 0.6, 'wide', 0,
+    c => c.ballSide !== c.mySide && c.bc.col >= 6,
+    c => ({ tx: c.X(Math.min(c.ballAdv + 9, 86)), ty: c.mySide < 0 ? 11 : 89 }));
+  const A_cutInside = _mv('cutInside', c => 0.55 + ((c.a.creativity ?? 60) - 60) / 80, 'narrow', 0,
+    c => c.ballSide === c.mySide && c.myAdv > c.ballAdv + 4 && (c.a.creativity ?? 60) > 55,
+    c => ({ tx: c.X(Math.min(c.ballAdv + 12, 84)), ty: 50 + c.mySide * 14 }));
+  const A_backPost = _mv('backPost', 0.78, 'run', 0,
+    c => c.bc.wide >= WIDE_OFFSPINE && c.bc.col >= 8 && c.ballSide !== c.mySide,
+    c => ({ tx: c.X(85), ty: 50 - c.ballSide * 12 }));
+  const A_sprintChannel = _mv('sprintChannel', 0.8, 'run', 1,
+    c => c.myAdv < 84 && c.nopp(c.X(Math.min(c.ballAdv + 18, 90)), 50 + c.mySide * 18) > 5,
+    c => ({ tx: c.X(Math.min(c.ballAdv + 18, 90)), ty: 50 + c.mySide * 18 }));
+  const A_thirdMan = _mv('thirdMan', 0.65, 'run', 1,
+    c => c.bc.col > Z_MID_END && c.eng._boxLoad(c.team) < 2,
+    c => ({ tx: c.X(82), ty: c.by < 50 ? 60 : 40 }));
+  const A_surgeCentral = _mv('surgeCentral', 0.7, 'run', 1,
+    c => c.myAdv < 80,
+    c => ({ tx: c.X(Math.min(c.ballAdv + 16, 84)), ty: 50 + (c.home.y - 50) * 0.4 }));
+  const A_pullbackSpot = _mv('pullbackSpot', 0.7, 'run', 1,
+    c => c.bc.wide >= WIDE_OFFSPINE && c.bc.col >= 8,
+    c => ({ tx: c.X(79), ty: 50 - c.ballSide * 5 }));
+  const A_runBeyond = _mv('runBeyond', 0.75, 'run', 1,
+    c => c.myAdv < 84 && c.nopp(c.X(Math.min(c.ballAdv + 18, 88)), 50 + (c.home.y - 50) * 0.3) > 5,
+    c => ({ tx: c.X(Math.min(c.ballAdv + 18, 88)), ty: clamp(50 + (c.home.y - 50) * 0.3, 30, 70) }));
+  const A_dropToFeet = _mv('dropToFeet', 0.5, 'safe', -1,
+    c => c.bc.col < 6 && c.myAdv > c.ballAdv + 18,
+    c => ({ tx: c.X(Math.max(c.ballAdv + 13, 30)), ty: 50 + (c.home.y - 50) * 0.5, suppressPin: true }));
+  const A_channel = _mv('channel', 0.6, 'run', 1,
+    c => c.bc.col >= 6 && c.bc.col <= 9 && c.bc.wide >= WIDE_OFFSPINE,
+    c => ({ tx: null, ty: 50 + c.ballSide * 20 }));
+  const A_attackBox = _mv('attackBox', 0.9, 'run', 1,
+    c => c.bc.wide >= WIDE_OFFSPINE && c.bc.col >= 8,
+    c => { const nearPost = (c.home.y - 50) * c.ballSide > 0; return { tx: c.X(87), ty: 50 + c.ballSide * (nearPost ? 10 : -10) }; });
+  const A_stretchInBehind = _mv('stretchInBehind', 0.9, 'run', 1,
+    c => c.myAdv < 88 && c.nopp(c.X(Math.min(c.ballAdv + 20, 92)), 50 + (c.home.y - 50) * 0.3) > 4,
+    c => ({ tx: c.X(Math.min(c.ballAdv + 20, 92)), ty: clamp(50 + (c.home.y - 50) * 0.3, 28, 72) }));
+  const A_screen = _mv('screen', 0.8, 'safe', 0,
+    () => true,
+    c => ({ tx: c.X(clamp(c.ballAdv - 14, 16, 45)), ty: clamp(50 + (c.by - 50) * 0.5, 25, 75) }));
+  // bucket → menus. `in` = in-possession runs (each self-gated by `when`, so the
+  // eligible set matches what the if-ladder produced); `out` = defending runs;
+  // `transAtk` fires ONLY in the ~0.6 s after winning the ball (break before they
+  // set). Roles not listed (GK, CB) make no situational run beyond the anchor.
+  const MOVE_TABLE = {
+    FB:   { in: [A_overlap, A_underlap], out: [A_tuckIn], transAtk: [A_breakWide] },
+    WIDE: { in: [A_holdWidth, A_cutInside, A_backPost], transAtk: [A_sprintChannel] },
+    CDM:  { out: [A_screen] },
+    CM:   { in: [A_thirdMan], transAtk: [A_surgeCentral] },
+    CAM:  { in: [A_thirdMan, A_pullbackSpot], transAtk: [A_runBeyond] },
+    ST:   { in: [A_dropToFeet, A_channel, A_attackBox], transAtk: [A_stretchInBehind] },
+  };
+  const _roleBucket = (role) => {
+    if (['LB', 'RB', 'LWB', 'RWB'].includes(role)) return 'FB';
+    if (['LM', 'RM', 'LW', 'RW'].includes(role)) return 'WIDE';
+    if (['ST', 'CF'].includes(role)) return 'ST';
+    if (role === 'CDM' || role === 'CM' || role === 'CAM') return role;
+    return null;
+  };
+
   // ── PITCH SUBZONES (14 × 9) ────────────────────────────────────────────────
   // The pitch carved into TEAM-RELATIVE cells — 14 columns from own goal-line
   // (col 0) to the opponent's (col 13), 9 rows from touchline (0) to touchline
@@ -1759,90 +1851,98 @@
         (this._moveCool || (this._moveCool = {}))[id] = now + this._dur(2600 + Math.random() * 2400);
       }
       if ((this._moveCool?.[id] || 0) > now) return null;
+      const bucket = _roleBucket(role);
+      if (!bucket) return null;                                   // GK/CB: anchor only
       const a = this._playerFromSlot(id) || {};
       if ((a.condition ?? 100) < 35) return null;                 // no legs left for a run
-      const lean = (FWD_RUNS[this._ins(id).forwardRuns] ?? 0);
+      const lean = (PLAYER_MENT[this._ins(id).mentality] ?? 0) + (FWD_RUNS[this._ins(id).forwardRuns] ?? 0);
       if (Math.random() > 0.12 + Math.max(0, lean) * 0.3) return null;   // runs start on impulse, not a metronome
       const bx = this.ball.x, by = this.ball.y;
       const adv = (x) => dir > 0 ? x : 100 - x;                   // team-relative advancement
       const X = (av) => clamp(dir > 0 ? av : 100 - av, 4, 96);    // …and back to world x
-      const ballAdv = adv(bx), myAdv = adv(p.x);
-      const mySide = home.y < 50 ? -1 : 1, ballSide = by < 50 ? -1 : 1;
-      const ballWide = Math.abs(by - 50);
-      // Grid cells gate the runs in ZONE terms (which third / how wide) instead
-      // of raw advancement numbers; the geometry below still uses ballAdv etc.
       const bc = this._cell(bx, by, team), mc = this._cell(p.x, p.y, team);
+      // ── ctx: the live geometry every action's `when`/`at` reads. ────────────
+      const ctx = {
+        eng: this, id, team, dir, p, home, a, bx, by,
+        ballAdv: adv(bx), myAdv: adv(p.x),
+        mySide: home.y < 50 ? -1 : 1, ballSide: by < 50 ? -1 : 1,
+        ballWide: Math.abs(by - 50), bc, mc, lean, X,
+        nopp: (x, y) => this._nearestOppDist({ x, y }, team),
+        mate: (roles) => { const m = this._mateByRoles(team, roles); return m != null ? this.players[m] : null; },
+      };
+      // ── A) SITUATION → which menu. The in/out runs reproduce the if-ladder
+      //      (each still self-gated by its `when`); transAtk is the new break. ──
+      const sit = this._situation(team, inPoss, bc, now);
+      const cell = MOVE_TABLE[bucket] || {};
+      let menu = inPoss ? (cell.in || []) : (cell.out || []);
+      if (sit === 'TRANS_ATK' && cell.transAtk) menu = menu.concat(cell.transAtk);
+      // ── B/C/D) eligible (D-gate) × weighted (role baseW × tactic mult). ─────
       const cands = [];
-      const isFB = ['LB', 'RB', 'LWB', 'RWB'].includes(role);
-      const isWide = ['LM', 'RM', 'LW', 'RW'].includes(role);
-      if (inPoss) {
-        if (isFB && ballSide === mySide && bc.wide >= WIDE_OFFSPINE && bc.col > Z_OWN_END && ballAdv > myAdv - 6) {
-          // Has my winger come INSIDE (overlap takes the vacant touchline) or is
-          // he HOLDING WIDTH (then the half-space is mine — underlap)?
-          const w = this._mateByRoles(team, mySide < 0 ? ['LM', 'LW'] : ['RM', 'RW']);
-          const wWide = w != null ? Math.abs(this.players[w].y - 50) : 99;
-          const oTy = mySide < 0 ? 10 : 90, oTx = X(Math.min(ballAdv + 13, 86));
-          if (wWide < 26 && this._nearestOppDist({ x: oTx, y: oTy }, team) > 5)
-            cands.push({ name: 'overlap', w: 0.9 + lean, tx: oTx, ty: oTy });
-          else if (wWide >= 26)
-            cands.push({ name: 'underlap', w: 0.7 + lean, tx: X(Math.min(ballAdv + 7, 76)), ty: 50 + mySide * 16 });
-        }
-        if (isWide && ballSide !== mySide && bc.col >= 6)            // ball past the middle of the pitch
-          cands.push({ name: 'holdWidth', w: 0.6, tx: X(Math.min(ballAdv + 9, 86)), ty: mySide < 0 ? 11 : 89 });
-        if (isWide && ballSide === mySide && myAdv > ballAdv + 4 && (a.creativity ?? 60) > 55)
-          cands.push({ name: 'cutInside', w: 0.55 + ((a.creativity ?? 60) - 60) / 80, tx: X(Math.min(ballAdv + 12, 84)), ty: 50 + mySide * 14 });
-        if (['CM', 'CAM'].includes(role) && bc.col > Z_MID_END) {     // ball in the final third
-          // The late arrival is only ON if the box is underloaded.
-          let inBox = 0; const base = team === 'player' ? 0 : 100, of = this._onField(team);
-          for (let i = 1; i < of.length; i++) {
-            const tp = this.players[base + i]; if (!tp) continue;
-            const tc = this._cell(tp.x, tp.y, team);
-            if (tc.col >= 11 && tc.wide <= 1) inBox++;                // a body in the central box
-          }
-          if (inBox < 2) cands.push({ name: 'thirdMan', w: 0.65 + lean, tx: X(82), ty: by < 50 ? 60 : 40 });
-        }
-        if (['ST', 'CF'].includes(role)) {
-          if (bc.col < 6 && myAdv > ballAdv + 18)                // build-up (ball in own half): drop between the lines
-            cands.push({ name: 'dropToFeet', w: 0.5 - lean, tx: X(Math.max(ballAdv + 13, 30)), ty: 50 + (home.y - 50) * 0.5, suppressPin: true });
-          if (bc.col >= 6 && bc.col <= 9 && bc.wide >= WIDE_OFFSPINE)   // ball wide in the middle/final third: attack the near channel
-            cands.push({ name: 'channel', w: 0.6 + lean, tx: null, ty: 50 + ballSide * 20 });   // x rides the line pin
-        }
-        // ATTACK THE BOX — the ball is WIDE and HIGH (a cross is coming): the
-        // strikers gamble the near and far posts, the weak-side winger steals
-        // in at the back stick, an attacking mid holds the penalty spot for the
-        // cut-back. THIS is what gives a crosser someone to aim at — without it
-        // the wide man has no target and recycles. tx pushes into the box but
-        // the offside pin keeps a forward honest at the last shoulder (so the
-        // run is timed against the line, where headers and offsides both live).
-        const wideHigh = bc.wide >= WIDE_OFFSPINE && bc.col >= 8;   // ball wide AND high (a cross is brewing)
-        if (wideHigh) {
-          if (['ST', 'CF'].includes(role)) {
-            const nearPost = (home.y - 50) * ballSide > 0;       // my flank == the ball's flank?
-            cands.push({ name: 'attackBox', w: 0.9 + lean, tx: X(87), ty: 50 + ballSide * (nearPost ? 10 : -10) });
-          } else if (isWide && ballSide !== mySide) {
-            cands.push({ name: 'backPost', w: 0.78, tx: X(85), ty: 50 - ballSide * 12 });   // weak-side winger, back stick
-          } else if (role === 'CAM') {
-            cands.push({ name: 'pullbackSpot', w: 0.7 + lean, tx: X(79), ty: 50 - ballSide * 5 });  // edge of box for the cut-back
-          }
-        }
-      } else {
-        if (isFB && ballSide !== mySide && bc.wide >= WIDE_OFFSPINE)   // ball worked to the far flank → tuck into a back three
-          cands.push({ name: 'tuckIn', w: 0.9, tx: null, ty: 50 + mySide * 13 });   // x from the defensive anchor
-        if (role === 'CDM')
-          cands.push({ name: 'screen', w: 0.8, tx: X(clamp(ballAdv - 14, 16, 45)), ty: clamp(50 + (by - 50) * 0.5, 25, 75) });
+      for (const act of menu) {
+        if (!act.when(ctx)) continue;
+        const base = typeof act.baseW === 'function' ? act.baseW(ctx) : act.baseW;
+        const w = (base + act.lean * lean) * this._tacticMult(act, team);
+        if (w > 0.02) cands.push({ act, w });
       }
       if (!cands.length) return null;
-      cands.sort((x, y) => y.w - x.w);
-      let pick = cands[0];
-      // A poor reader picks the WRONG run sometimes (the full-back who bombs on
-      // when the tuck was the ball, the winger who drifts inside into traffic).
-      if (cands.length > 1 && Math.random() < (100 - (a.decisions ?? 60)) / 220)
-        pick = cands[1 + ((Math.random() * (cands.length - 1)) | 0)];
+      // ── selection: a DECISIONS-tempered softmax over the eligible weights. A
+      // sharp reader (low τ) takes the top run; a poor one (flat τ) drifts to a
+      // lesser one. τ = (100 − decisions)/40 reproduces the old top-vs-lesser
+      // odds (a 75-decisions mover takes the best ~80%, a 45 one ~55%). ────────
+      const tau = Math.max(0.22, (100 - (a.decisions ?? 60)) / 40);
+      let sum = 0; for (const c of cands) { c.e = Math.exp(c.w / tau); sum += c.e; }
+      let r = Math.random() * sum, pick = cands[cands.length - 1];
+      for (const c of cands) { r -= c.e; if (r <= 0) { pick = c; break; } }
+      const tgt = pick.act.at(ctx);
       // …and a poor TIMER goes a beat late (the sharp reader is already moving).
       const late = Math.random() * (100 - (a.positioning ?? 60)) * 14;
-      const mv = { ...pick, poss: inPoss, startAt: now + this._dur(late), until: now + this._dur(2400 + Math.random() * 2000) };
+      const mv = { name: pick.act.name, tx: tgt.tx, ty: tgt.ty, suppressPin: tgt.suppressPin,
+                   poss: inPoss, startAt: now + this._dur(late), until: now + this._dur(2400 + Math.random() * 2000) };
       RM[id] = mv;
       return mv;
+    }
+    // The situation (A axis) — which menu a team-mate reads, from possession,
+    // ball zone, and how recently the ball was won. The new transition tags
+    // (TRANS_ATK/TRANS_DEF) open a brief window to break / recover before shape
+    // re-sets; the rest fall back on the in/out menus (gated by each action's D).
+    _situation(team, inPoss, bc, now) {
+      if (inPoss) {
+        if (now - (this._wonAt?.[team] ?? -1e9) < this._dur(600)) return 'TRANS_ATK';
+        if (bc.wide >= WIDE_OFFSPINE && bc.col >= 8) return 'WIDE_HIGH';
+        if (bc.col <= Z_OWN_END) return 'BUILD';
+        if (bc.col <= 7) return 'PROGRESS';
+        return 'CREATE';
+      }
+      const opp = team === 'player' ? 'cpu' : 'player';
+      if (now - (this._wonAt?.[opp] ?? -1e9) < this._dur(600)) return 'TRANS_DEF';
+      return 'BLOCK';
+    }
+    // How many of a team's bodies are in the central penalty box right now (used
+    // to gate the late midfield arrival — only run in when the box is underloaded).
+    _boxLoad(team) {
+      let n = 0; const base = team === 'player' ? 0 : 100, of = this._onField(team);
+      for (let i = 1; i < of.length; i++) {
+        const tp = this.players[base + i]; if (!tp) continue;
+        const tc = this._cell(tp.x, tp.y, team);
+        if (tc.col >= 11 && tc.wide <= 1) n++;
+      }
+      return n;
+    }
+    // Tactic multiplier (C axis) on an action's weight — mentality lifts forward
+    // runs and trims safe drops (inverse for low mentality), passing style tilts
+    // penetration vs support, width favours touchline vs half-space runs. Gentle
+    // (≈0.7–1.4) so it colours the menu without overriding the role's appetite.
+    _tacticMult(act, team) {
+      const tac = this._teamTac(team), urge = this._teamUrge(team);   // 0..~0.95
+      const fwd = act.kind === 'run' || act.kind === 'wide' || act.kind === 'narrow';
+      let m = fwd ? (0.7 + urge * 0.9) : act.kind === 'safe' ? (1.3 - urge * 0.6) : 1;
+      const passing = tac.passing;
+      if (passing === 'direct') m *= fwd ? 1.15 : 0.9;
+      else if (passing === 'short') m *= act.kind === 'safe' ? 1.15 : 0.92;
+      const width = tac.width;
+      if (width === 'wide') { if (act.kind === 'wide') m *= 1.2; if (act.kind === 'narrow') m *= 0.85; }
+      else if (width === 'narrow') { if (act.kind === 'narrow') m *= 1.2; if (act.kind === 'wide') m *= 0.85; }
+      return m;
     }
     _mateByRoles(team, roles) {
       const base = team === 'player' ? 0 : 100, of = this._onField(team);
