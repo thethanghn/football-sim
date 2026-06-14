@@ -301,6 +301,7 @@
       this._lastTouch = null;
       this._offsideFlagged = null;   // Set of team-mates offside at the last pass
       this._offsidePassTeam = null;
+      this._offsideTrap = null;      // active offside-trap step-up { team, targetLineX, since, until }
       this._passFrom = null;         // who released the ball now in flight
       this._receivedFrom = {};       // id → { from, until } — don't return it straight away
       this._gkHold = null;           // keeper-has-the-ball-after-a-save distribution phase
@@ -378,7 +379,7 @@
       // states and offside flags all belong to the passage that just ended.
       this._clearDeadBall(); this._roleMove = {}; this._runThrough = {};
       this._noReclaim = {}; this._offsideFlagged = null; this._offsidePassTeam = null;
-      this._aerialBall = null;
+      this._aerialBall = null; this._offsideTrap = null;
       const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
       // `opening` = the very first kick-off (the side has spread from its penalty
       // area): the whistle waits for EVERY man to be set. A post-goal kick-off
@@ -579,6 +580,7 @@
       } else { nearestOf('player', 1); nearestOf('cpu', 1); }
 
       this._assignMarks(posTeam, now);  // team-wide marker→man map (danger × role-fit) for the defending side
+      this._updateOffsideTrap(posTeam, now);  // high line stepping up to spring a runner
       for (const team of ['player', 'cpu']) {
         const base = team === 'player' ? 0 : 100, dir = ATTACK[team];
         const of = this._onField(team), inPoss = team === posTeam;
@@ -1335,6 +1337,17 @@
       const a = this._playerFromSlot(id) || {};
       const goalX = OPP_GOAL_X[team], oppSide = team === 'player' ? 'cpu' : 'player';
       const lineX = this._offsideLineX(team);   // a smart passer reads the line
+      // …but if the opponent is SPRINGING AN OFFSIDE TRAP, he reads it late: he
+      // sees the line where it WAS (fromLineX), lerped toward the real one by how
+      // sharp he is. A poor reader plays the now-offside runner (caught); a sharp
+      // one sees the step and pulls out (the trap merely deters). Used only for the
+      // pass-target offside gate below — the snapshot at release uses the real line.
+      let osLine = lineX;
+      const _tr = this._offsideTrap;
+      if (_tr && _tr.team !== team && _tr.fromLineX != null) {
+        const read = clamp(((a.anticipation ?? 60) * 0.4 + (a.decisions ?? 60) * 0.35 + (a.composure ?? 60) * 0.25) / 100, 0.2, 0.95);
+        osLine = lineX + (_tr.fromLineX - lineX) * (1 - read);
+      }
       // 1v1: beaten the last man? Unlocks shoot-with-conviction, round-the-keeper,
       // and a square ball to a better-placed man (the keeper can't cover both).
       const through = this._throughOnGoal(id, team);
@@ -1377,7 +1390,7 @@
         // Don't play him OBVIOUSLY offside — a runner timing the line (within a
         // couple of units of it) is still a target; sometimes he's mistimed it
         // and IS off at release. That borderline ball is where offsides live.
-        if (this._offsidePositioned(mid, team, lineX + dir * 2.5, p.x)) continue;
+        if (this._offsidePositioned(mid, team, osLine + dir * 2.5, p.x)) continue;
         const d = Math.hypot(mp.x - p.x, mp.y - p.y); if (d < 5 || d > 55) continue;
         let comp = clamp(this._laneClear(p, mp, team, clamp(Math.sqrt(2 * E.ballFriction * d) + E.passExtra, 12, 34))
                        * (0.55 + (a.passing || 60) / 250), 0.05, 0.97);
@@ -1701,6 +1714,75 @@
       return clamp(1 + lead * 0.18 * (0.4 + prog) + ment, 0.5, 1.9);
     }
 
+    _isBackLine(role) { return ['CB', 'SW', 'LB', 'RB', 'LWB', 'RWB'].includes(role); }
+    // The back line's flatness (x spread, world units) — a trap is sprung from a
+    // SET line, not a staggered one.
+    _backLineSpread(defTeam) {
+      const base = defTeam === 'player' ? 0 : 100, of = this._onField(defTeam), xs = [];
+      for (let i = 1; i < of.length; i++) {
+        const p = this.players[base + i]; if (p && this._isBackLine(of[i]?.position)) xs.push(p.x);
+      }
+      if (xs.length < 2) return 99;
+      const m = xs.reduce((a, b) => a + b, 0) / xs.length;
+      return Math.sqrt(xs.reduce((s, x) => s + (x - m) ** 2, 0) / xs.length);
+    }
+    // When a back-line man BREAKS to step up — gated by anticipation. A sharp
+    // reader goes at once and the line holds together; a slow one lags and stays
+    // deep, playing everyone onside (the trap that fails). Deterministic (no jitter).
+    _trapLag(id) {
+      const a = this._playerFromSlot(id) || {};
+      return this._dur((100 - (a.anticipation ?? 60)) * 5);   // ant 80 ⇒ ~100ms, ant 40 ⇒ ~300ms
+    }
+    // OFFSIDE TRAP — should the defending back line STEP UP in unison to spring a
+    // runner? Only a high-line side does it (an explicit offsideTrap / high
+    // defensive-line instruction, or an attacking mentality that pushes the line);
+    // only from a roughly SET line in a sensible band of the pitch; only when the
+    // carrier is facing up to slip a through ball AND a forward is pinning the
+    // shoulder. The line freezes a couple of units up-pitch of that runner and
+    // holds for ~1 s — each defender breaks on his own anticipation, so the spring
+    // works when they read it together and fails (a clean ball in behind) when a
+    // slow man lags. The existing offside snapshot at the pass does the whistling.
+    _updateOffsideTrap(posTeam, now) {
+      const t = this._offsideTrap;
+      if (t && now >= t.until) this._offsideTrap = null;       // step completed → release
+      const c = this.currentCarrier;
+      if (c == null) { this._offsideTrap = null; return; }
+      const atkTeam = c < 100 ? 'player' : 'cpu';
+      if (atkTeam !== posTeam) return;
+      const defTeam = atkTeam === 'player' ? 'cpu' : 'player';
+      if (this._offsideTrap && this._offsideTrap.team === defTeam) return;   // already trapping — let it run
+      const tac = this._teamTac(defTeam);
+      const explicit = tac.offsideTrap === 'yes' || tac.defensiveLine === 'high';
+      const highLine = this._teamUrge(defTeam) > 0.62;         // attacking sides push up and gamble the line
+      if (!explicit && !highLine) return;
+      const ddir = ATTACK[defTeam], cdir = ATTACK[atkTeam];
+      const lineX = this._offsideLineX(atkTeam);               // current line (2nd-last defender)
+      const lineAdv = ddir > 0 ? lineX : 100 - lineX;          // how high our line is (0 own goal … 100 opp)
+      if (lineAdv < 40 || lineAdv > 72) return;                // trap from the middle band, not your own box
+      if (this._backLineSpread(defTeam) > 8) return;           // line too staggered to spring a trap
+      // The carrier must be set and facing up to slip it.
+      const cp = this.players[c], facing = this._facing?.[c];
+      const facingFwd = facing == null || Math.cos(facing - (cdir > 0 ? 0 : Math.PI)) > 0.2;
+      if (!facingFwd) return;
+      // A runner pinning the shoulder — an attacker right around the line who'd be
+      // caught if it steps up.
+      const obase = atkTeam === 'player' ? 0 : 100, oof = this._onField(atkTeam);
+      const lineAdvAtk = cdir > 0 ? lineX : 100 - lineX;
+      let runner = null;
+      for (let i = 1; i < oof.length; i++) {
+        const oid = obase + i, op = this.players[oid]; if (!op || oid === c) continue;
+        const opAdv = cdir > 0 ? op.x : 100 - op.x;
+        if (opAdv > lineAdvAtk - 7 && opAdv < lineAdvAtk + 2 && Math.abs(op.y - 50) < 30) { runner = op; break; }
+      }
+      if (!runner) return;
+      // TRAP ON — freeze the line a couple of units up-pitch of the runner and
+      // hold. `fromLineX` is where the line WAS — a passer who reads the spring
+      // late (low decisions/anticipation) still sees that deeper line and gets
+      // caught playing the now-offside runner; a sharp one reads it and pulls out.
+      this._offsideTrap = { team: defTeam, targetLineX: clamp(runner.x + ddir * 2.5, 4, 96),
+                            fromLineX: lineX, since: now, until: now + this._dur(1000) };
+    }
+
     // MARKING ASSIGNMENT — once per deliberation, hand the DEFENDING side's
     // defenders + defensive-mids (the men who pay attention to marking off the
     // ball) the OPPONENTS to watch, worst threat first, by role-fit + proximity:
@@ -1769,6 +1851,14 @@
         if (team === opp && id === this._nearestOf(opp, { x: ab.tx, y: ab.ty }))
           return { tx: clamp(ab.tx - ATTACK[opp] * 2.5, 4, 96), ty: clamp(ab.ty, 6, 94), mode: 'pushUp' };
       }
+      // OFFSIDE TRAP — the back line breaks UP to the trap line in unison. Each man
+      // goes on his own anticipation (_trapLag): read it together and the runner is
+      // sprung; lag (slow CB) and you play him onside and leave a ball in behind.
+      const trap = this._offsideTrap;
+      if (!inPoss && trap && trap.team === team && this._isBackLine(this._playerFromSlot(id)?.position)
+          && now >= trap.since + this._trapLag(id)) {
+        return { tx: clamp(trap.targetLineX, 2, 98), ty: clamp(p.y + (50 - p.y) * 0.06, 6, 94), mode: 'press' };
+      }
       const urge = this._teamUrge(team);                              // 0..~0.95 (mentality, live)
       const role = this._playerFromSlot(id)?.position;
       const ins = this._ins(id);
@@ -1821,7 +1911,16 @@
         // (a step onside). Their positional stray then mistimes some runs a
         // touch beyond it — which is exactly where real offsides come from.
         if (['ST', 'CF', 'LW', 'RW'].includes(role)) {
-          const shoulder = this._offsideLineX(team) - dir * 1.0;
+          let sl = this._offsideLineX(team);
+          // Against a SPRINGING TRAP, a forward reads the step-up late and stays
+          // on the OLD shoulder — now beyond the line, caught offside. A sharp
+          // reader (anticipation/positioning) checks his run back and stays on.
+          const tr = this._offsideTrap;
+          if (tr && tr.team !== team && tr.fromLineX != null) {
+            const read = clamp(((pa.anticipation ?? 60) * 0.5 + (pa.positioning ?? 60) * 0.3 + (pa.decisions ?? 60) * 0.2) / 100, 0.2, 0.95);
+            sl = sl + (tr.fromLineX - sl) * (1 - read);
+          }
+          const shoulder = sl - dir * 1.0;
           if ((shoulder - targetX) * dir > 0) { targetX = clamp(shoulder, 4, 96); pinX = targetX; }
         }
         ax = ax * 0.32 + targetX * 0.68;
