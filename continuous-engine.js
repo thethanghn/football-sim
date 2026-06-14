@@ -2057,10 +2057,20 @@
     _containOrChallenge(defId, carrierId, team, now) {
       const dp = this.players[defId], cp = this.players[carrierId];
       const gx = OWN_GOAL_X[team], gy = 50;
+      const distGoal = Math.hypot(gx - cp.x, gy - cp.y);
+      // IN SHOOTING RANGE (a dangerous subzone) you do NOT keep backing off — a
+      // few yards is all he needs. Close him RIGHT down to block the shot and
+      // force the challenge: press onto the ball, tight, on his line to goal.
+      // (Radial distance, so a man stranded on the byline isn't "dangerous".)
+      if (distGoal < E.shootRange + 3) {
+        const d = distGoal || 1, gap = 1.2;
+        return { tx: clamp(cp.x + (gx - cp.x) / d * gap, 1, 99),
+                 ty: clamp(cp.y + (gy - cp.y) / d * gap, 1, 99), mode: 'press' };
+      }
       if (this._canWinChallenge(defId, carrierId, now)) return { tx: cp.x, ty: cp.y, mode: 'press' };
       // Jockey spot: goal-side of the carrier on his line to our goal, ~2.6u off —
       // close enough to pressure and block the shot, far enough not to be rounded.
-      const d = Math.hypot(gx - cp.x, gy - cp.y) || 1, gap = 2.6;
+      const d = distGoal || 1, gap = 2.6;
       return { tx: clamp(cp.x + (gx - cp.x) / d * gap, 1, 99),
                ty: clamp(cp.y + (gy - cp.y) / d * gap, 1, 99), mode: 'press' };
     }
