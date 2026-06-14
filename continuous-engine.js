@@ -2755,6 +2755,14 @@
       } else if (d > 32) {
         this.sim.addEvent?.(`⚪ ${this._name(id)} switches it long.`, 'pass', id < 100 ? 'player' : 'cpu', 'low');
       }
+      // ACTION FEED — optional hook (a no-op headless): the player and the action
+      // he just took, for the test page's film strip. Restarts aren't "play".
+      if (!it.restart) {
+        const act = it.mode === 'shoot' ? 'shot' : it.mode === 'clear' ? 'clear'
+                  : it.mode === 'cross' ? 'cross' : it.through ? 'through'
+                  : d > 32 ? 'long ball' : 'pass';
+        this.sim.onAction?.(id, act);
+      }
     }
 
     _goalCheck(now) {
@@ -2880,6 +2888,7 @@
         this._offsideFlagged = null; this._offsidePassTeam = null;
         this.counters.headerClear = (this.counters.headerClear || 0) + 1;
         this.sim.addEvent?.(`🛡️ ${this._name(def)} heads the cross clear.`, 'pass', def < 100 ? 'player' : 'cpu', 'low');
+        this.sim.onAction?.(def, 'header');
         return true;
       }
 
@@ -2892,6 +2901,7 @@
         // into space: he takes possession (the cross is "met", play continues).
         this.currentCarrier = atk; this._noReclaim = {};
         b.vx = 0; b.vy = 0; b.airLeft = 0; b.x = ap.x; b.y = ap.y;
+        this.sim.onAction?.(atk, 'header');
         this._lastTouch = atk < 100 ? 'player' : 'cpu';
         (this._facing || (this._facing = {}))[atk] = dir > 0 ? 0 : Math.PI;
         this._offsideFlagged = null; this._offsidePassTeam = null;
@@ -2915,6 +2925,7 @@
       this._offsideFlagged = null; this._offsidePassTeam = null;
       this.counters.header = (this.counters.header || 0) + 1;
       this.sim.addEvent?.(`🎯 ${this._name(atk)} gets his head to it!`, 'pass', atk < 100 ? 'player' : 'cpu', 'medium');
+      this.sim.onAction?.(atk, 'header');
       return true;
     }
 
@@ -2962,6 +2973,7 @@
           this._lastTouch = team;
           (this._facing || (this._facing = {}))[atk] = dir > 0 ? 0 : Math.PI;
           this.sim.addEvent?.(`🎯 ${this._name(atk)} climbs and brings it down`, 'pass', team, 'low');
+          this.sim.onAction?.(atk, 'header');
           return true;
         }
         const spd = 9 + Math.random() * 4;
@@ -2969,6 +2981,7 @@
         b.airLeft = 6; b.airTotal = 6; b.loft = 1.0; b.ownerId = null; this._lastTouch = team;
         this._noReclaim[atk] = now + this._dur(450);
         this.sim.addEvent?.(`🎯 ${this._name(atk)} flicks it on`, 'pass', team, 'low');
+        this.sim.onAction?.(atk, 'header');
         return true;
       }
       if (def != null) {
@@ -2979,6 +2992,7 @@
         this._noReclaim[def] = now + this._dur(450);
         this.counters.aerialWon = (this.counters.aerialWon || 0) + 1;
         this.sim.addEvent?.(`🛡️ ${this._name(def)} wins the header and clears`, 'pass', opp, 'low');
+        this.sim.onAction?.(def, 'header');
         return true;
       }
       return false;

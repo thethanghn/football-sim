@@ -150,6 +150,43 @@
             font-family: monospace; font-size: 10px;
             color: #ffd700;
         }
+        /* 🎞️ Action film strip — avatars of who touched the ball, newest on the
+           LEFT, pushing older frames right until they fall off the end. */
+        .film-strip {
+            display: flex; flex-direction: row; gap: 4px;
+            align-items: flex-end;
+            background: #0c1322; border: 1px solid #2a3854; border-radius: 4px;
+            padding: 6px; margin: 6px 0;
+            overflow: hidden; min-height: 62px;
+        }
+        .film-frame {
+            position: relative; flex: 0 0 auto;
+            width: 44px;
+            display: flex; flex-direction: column; align-items: center; gap: 2px;
+            animation: film-in 0.28s ease-out;
+        }
+        @keyframes film-in {
+            from { opacity: 0; transform: translateX(-14px) scale(0.85); }
+            to   { opacity: 1; transform: none; }
+        }
+        .film-frame .ff-disc {
+            position: relative;
+            width: 34px; height: 34px; border-radius: 50%;
+            display: flex; align-items: center; justify-content: center;
+            font: 700 13px/1 monospace; color: #fff;
+            box-shadow: inset 0 0 0 2px rgba(255,255,255,0.35), 0 1px 3px rgba(0,0,0,0.5);
+        }
+        .film-frame .ff-act {
+            position: absolute; top: 0; left: 50%; transform: translate(-50%, -52%);
+            background: rgba(8, 12, 22, 0.62); color: #fff;
+            font: 600 8px/1.2 monospace; letter-spacing: 0.3px;
+            padding: 2px 4px; border-radius: 3px; white-space: nowrap;
+            text-transform: uppercase;
+        }
+        .film-frame .ff-name {
+            font: 600 8px/1.1 monospace; color: #9fb2cf;
+            max-width: 44px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        }
         .events-feed {
             background: #131a2d; border: 1px solid #2a3854;
             border-radius: 4px;
@@ -345,6 +382,7 @@
                 <div class="team-intent home" id="teamIntentHome" style="display:none;"></div>
                 <div class="team-intent away" id="teamIntentAway" style="display:none;"></div>
             </div>
+            <div class="film-strip" id="filmStrip" title="Action film strip — newest touch on the left"></div>
             <div class="events-feed" id="eventsFeed"></div>
             <h2 style="margin:8px 0 4px; color:#ffd700; font-size:11px; letter-spacing:1.2px; text-transform:uppercase;">Off-ball analysis</h2>
             <div class="ofb-analysis" id="offballAnalysis"><span style="color:#94a3b8;">Running once V5 starts…</span></div>
@@ -382,7 +420,7 @@
     <script src="personality-system.js?v=295"></script>
     <script src="game-flow.js?v=324"></script>
     <script src="football-sim.js?v=324"></script>
-    <script src="continuous-engine.js?v=325"></script>
+    <script src="continuous-engine.js?v=326"></script>
 
     <script>
     (() => {
@@ -433,6 +471,8 @@
         function paintSquads() {
             // Tear down any prior simulator + pitch state.
             stopAutoMatch();
+            const _fs = document.getElementById('filmStrip'); if (_fs) _fs.innerHTML = '';
+            _carryWatch = { id: null, fromX: 0, fromY: 0, logged: false };
             pitch.createPitchSVG('pitchSVG');
 
             // Re-roll both formations for this match.
@@ -565,6 +605,12 @@
                 }
                 if (kind === 'goal') dropConfetti(team);   // 🎉 the net bulges — confetti on the pitch
             };
+
+            // 🎞️ Action film strip — the engine reports each on-ball action
+            // (pass / cross / shot / clear / header / through) via onAction; we
+            // prepend a frame for the player who took it. Dribbles are detected
+            // separately in the clock loop (a sustained carry has no release).
+            sim.onAction = function (id, action) { addFilmFrame(id, action); };
 
             // Expose for devtools inspection.
             window.sim = sim;
@@ -735,6 +781,66 @@
             // Keep last 20 entries
             while (feed.children.length > 20) feed.removeChild(feed.lastChild);
         }
+
+        // 🎞️ Film strip — prepend a frame (avatar + semi-transparent action
+        // label) for the player who just acted. Newest sits on the LEFT and
+        // pushes the rest right; the oldest falls off the end.
+        const FILM_MAX = 24;
+        function addFilmFrame(id, action) {
+            const strip = document.getElementById('filmStrip');
+            if (!strip || !sim?.walker) return;
+            const pl = sim.walker._playerFromSlot(id) || {};
+            const isHome = id < 100;
+            const color = isHome ? homeColor : awayColor;
+            const num = pl.number != null ? pl.number : (id % 100);
+            const name = lastName(pl.name) || `#${num}`;
+
+            const frame = document.createElement('div');
+            frame.className = 'film-frame';
+
+            const disc = document.createElement('div');
+            disc.className = 'ff-disc';
+            disc.style.background = color;
+            disc.textContent = num;
+
+            const act = document.createElement('div');
+            act.className = 'ff-act';
+            act.textContent = action;
+            disc.appendChild(act);
+
+            const nm = document.createElement('div');
+            nm.className = 'ff-name';
+            nm.textContent = name;
+
+            frame.appendChild(disc);
+            frame.appendChild(nm);
+            strip.insertBefore(frame, strip.firstChild);
+            while (strip.children.length > FILM_MAX) strip.removeChild(strip.lastChild);
+        }
+
+        // Dribbles have no "release" event (a carry is continuous), so detect them
+        // here: once a carrier has CARRIED the ball ~9+ units in one spell, log a
+        // single 'dribble' frame, then re-arm when possession or carrier changes.
+        let _carryWatch = { id: null, fromX: 0, fromY: 0, logged: false };
+        function watchDribble() {
+            const w = sim?.walker; if (!w) return;
+            const c = w.currentCarrier;
+            const b = w.ball;
+            if (c == null) { _carryWatch.id = null; return; }
+            const it = w._intent?.[c];
+            const carrying = it && it.mode === 'carry';
+            if (c !== _carryWatch.id) {            // new carrier → start a fresh spell
+                _carryWatch = { id: c, fromX: b.x, fromY: b.y, logged: false };
+                return;
+            }
+            if (!carrying) { _carryWatch.fromX = b.x; _carryWatch.fromY = b.y; return; }
+            const moved = Math.hypot(b.x - _carryWatch.fromX, b.y - _carryWatch.fromY);
+            if (!_carryWatch.logged && moved > 9) {
+                addFilmFrame(c, 'dribble');
+                _carryWatch.logged = true;         // one per spell; re-arm on carrier change
+            }
+        }
+        setInterval(watchDribble, 120);
 
         // 🎉 GOAL confetti — a burst of tumbling, drifting bits rains over the
         // pitch box for a few seconds (tinted toward the scoring side), with a
