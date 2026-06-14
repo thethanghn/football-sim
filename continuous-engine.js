@@ -599,7 +599,12 @@
         if (sp < 0.5) return { x: b.x, y: b.y };
         const air = Math.max(0, b.airLeft || 0);
         const landSp = air > 0 ? 7 : sp;                 // touchdown kills most pace
-        const total = air + landSp * landSp / (2 * E.ballFriction);
+        let total = air + landSp * landSp / (2 * E.ballFriction);
+        // A high ball BOUNCES on landing (one short hop, then rolls again), so its
+        // path ends BEYOND where it first hits the ground — add the hop + the
+        // second roll-out, or the chase aims at the touchdown spot and the ball
+        // skips past everyone who gathered there.
+        if (air > 0 && (b.loft || 0) > 1.1 && !b._bounced) total += 4 + landSp * landSp / (2 * E.ballFriction);
         return { x: clamp(b.x + b.vx / sp * total, 1, 99), y: clamp(b.y + b.vy / sp * total, 1, 99) };
       })();
       // …but only the side that PLAYED the ball knows where it's going. A
