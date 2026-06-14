@@ -369,7 +369,11 @@
     _kickoff(team, opening = false) {
       const base = team === 'player' ? 0 : 100;
       const onField = this._onField(team);
-      let idx = onField.findIndex(p => ['CM', 'CDM', 'CAM'].includes(p?.position));
+      // The kick-off is taken by ONE man — normally a STRIKER stepping over the
+      // ball on the centre spot. Fall back to an attacker, then a central mid.
+      let idx = onField.findIndex(p => ['ST', 'CF'].includes(p?.position));
+      if (idx < 0) idx = onField.findIndex(p => ['CAM', 'LW', 'RW'].includes(p?.position));
+      if (idx < 0) idx = onField.findIndex(p => ['CM', 'CDM'].includes(p?.position));
       if (idx < 0) idx = Math.min(5, onField.length - 1);
       this.ball.x = 50; this.ball.y = 50; this.ball.vx = 0; this.ball.vy = 0; this.ball.airLeft = 0;
       this.ball.ownerId = null;
@@ -2723,7 +2727,7 @@
       // give-and-go is how a side WORKS THE BALL THROUGH MIDFIELD too: it fires
       // from his own half up, when there's grass ahead to run into, and far more
       // for a creative, possession-minded team (low urge) than a direct one.
-      if (it.mode === 'pass') {
+      if (it.mode === 'pass' && !it.restart) {   // a restart (kick-off etc.) is not a one-two
         const team = id < 100 ? 'player' : 'cpu', dir = id < 100 ? 1 : -1;
         const pc = this._cell(p.x, p.y, team);             // the passer's subzone
         if (id % 100 !== 0 && pc.col >= 5) {               // from the middle third up (not deep in his own half)
