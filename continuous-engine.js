@@ -700,7 +700,9 @@
             else                    { adv = isDef ? 34 : isFB ? 38 : isFwd ? 58 : 48; }
           } else if (pressers) {       // hunt the short ball at the box
             adv = isFwd ? 80 : isDef ? 44 : 60;
-          } else {                     // track the push, hold the line at halfway
+          } else if (this._highLineDisposed(t)) {   // HIGH LINE — squeeze up to halfway, ready to spring the trap on the launch
+            adv = isFwd ? 70 : isDef ? 50 : 58;
+          } else {                     // track the push, hold the line deeper
             adv = isFwd ? 62 : isDef ? 38 : 50;
           }
           const tdir = ATTACK[t];
@@ -790,6 +792,10 @@
           let adv = advHome;
           if (attacking && R.counter && ['ST', 'CF', 'LW', 'RW', 'LM', 'RM'].includes(role)) {
             adv = Math.max(advHome, 62);                 // outlets sprint the channels
+          } else if (!attacking && this._highLineDisposed(t)) {
+            // HIGH LINE — step the line up toward halfway to squeeze the keeper's
+            // distribution (the offside trap on the long ball), not drop off.
+            adv = this._isBackLine(role) ? Math.max(advHome, 47) : Math.max(advHome, 54);
           } else if (!attacking) {
             adv = Math.min(advHome, 56);                 // defenders drop off, don't press
           }
@@ -1715,6 +1721,15 @@
     }
 
     _isBackLine(role) { return ['CB', 'SW', 'LB', 'RB', 'LWB', 'RWB'].includes(role); }
+    // A side that plays a HIGH LINE — by an explicit offside-trap / high
+    // defensive-line instruction, or an attacking mentality that pushes the line
+    // up and gambles it. Drives both the trap step-up AND how high the line sits
+    // when the opponent keeper is on the ball.
+    _highLineDisposed(team) {
+      const tac = this._teamTac(team);
+      return tac.offsideTrap === 'yes' || tac.defensiveLine === 'high'
+          || tac.mentality === 'attacking' || tac.mentality === 'gung-ho';
+    }
     // The back line's flatness (x spread, world units) — a trap is sprung from a
     // SET line, not a staggered one.
     _backLineSpread(defTeam) {
@@ -1751,10 +1766,7 @@
       if (atkTeam !== posTeam) return;
       const defTeam = atkTeam === 'player' ? 'cpu' : 'player';
       if (this._offsideTrap && this._offsideTrap.team === defTeam) return;   // already trapping — let it run
-      const tac = this._teamTac(defTeam);
-      const explicit = tac.offsideTrap === 'yes' || tac.defensiveLine === 'high';
-      const highLine = this._teamUrge(defTeam) > 0.62;         // attacking sides push up and gamble the line
-      if (!explicit && !highLine) return;
+      if (!this._highLineDisposed(defTeam)) return;
       const ddir = ATTACK[defTeam], cdir = ATTACK[atkTeam];
       const lineX = this._offsideLineX(atkTeam);               // current line (2nd-last defender)
       const lineAdv = ddir > 0 ? lineX : 100 - lineX;          // how high our line is (0 own goal … 100 opp)
