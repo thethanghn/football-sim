@@ -228,6 +228,40 @@
     return null;
   };
 
+  // ── DEFEND TABLE — how a defender ENGAGING the ball chooses his response ─────
+  // The defensive analogue of the on-ball ZONE_TABLE / off-ball MOVE_TABLE: an
+  // ORDERED ladder of pressure actions, first matching `when` wins (defending is
+  // a right-response decision, not a creative dice). The dispatch decides WHO
+  // engages (nearest pressers to the ball); this table decides WHAT he does, by
+  // the carrier's zone + the match-up. ctx (built in _defendBall) carries: eng,
+  // defId, carrierId, team, dp (defender), cp (carrier), gx/gy (our goal),
+  // distGoal (carrier→our goal, RADIAL — so a man on the byline isn't "dangerous"),
+  // dist (defender→carrier), nearest (is he the closest presser, i.e. the engager
+  // vs a cover man), now. A goal-side spot sits `gap` units off the carrier on his
+  // line to our goal — the jockey/contain geometry.
+  const _dv = (name, kind, when, at) => ({ name, kind, when, at });
+  const _goalSide = (c, gap, shadeY = 0) => {
+    const d = c.distGoal || 1;
+    return { tx: clamp(c.cp.x + (c.gx - c.cp.x) / d * gap, 1, 99),
+             ty: clamp(c.cp.y + (c.gy - c.cp.y) / d * gap + (c.gy - c.cp.y) * shadeY, 1, 99),
+             mode: 'press' };
+  };
+  const DEFEND_TABLE = [
+    // A SECOND presser doesn't double the lunge — he drops behind the engager,
+    // goal-side and shaded to the centre, as the safety / screen of the next pass.
+    _dv('cover',     'cover', c => !c.nearest,                          c => _goalSide(c, 7, 0.15)),
+    // In SHOOTING RANGE you don't keep backing off — close right down onto the
+    // ball, on his line to goal, into tackling range, to BLOCK the shot.
+    _dv('blockShot', 'block', c => c.distGoal < E.shootRange + 3,       c => _goalSide(c, 1.2)),
+    // It's ON — step onto the ball and challenge (back-to-goal / unsettled /
+    // trapped / a duel edge / breaking into the box; judged by _canWinChallenge).
+    _dv('challenge', 'duel',  c => c.eng._canWinChallenge(c.defId, c.carrierId, c.now),
+                                                                        c => ({ tx: c.cp.x, ty: c.cp.y, mode: 'press' })),
+    // Otherwise CONTAIN — jockey a couple of steps off, goal-side, show him wide /
+    // backwards rather than diving in and getting beaten.
+    _dv('contain',   'jockey', () => true,                             c => _goalSide(c, 2.6)),
+  ];
+
   // ── PITCH SUBZONES (14 × 9) ────────────────────────────────────────────────
   // The pitch carved into TEAM-RELATIVE cells — 14 columns from own goal-line
   // (col 0) to the opponent's (col 13), 9 rows from touchline (0) to touchline
@@ -640,8 +674,7 @@
                 if (Math.hypot(this.players[pid].x - bx, this.players[pid].y - by)
                   < Math.hypot(this.players[id].x - bx, this.players[id].y - by)) { nearer = true; break; }
               }
-              this._intent[id] = nearer ? this._coverAngle(id, c, team)
-                                        : this._containOrChallenge(id, c, team, now);
+              this._intent[id] = this._defendBall(id, c, team, now, !nearer);
             } else {
               const t = readPoint(id); this._intent[id] = { tx: t.x, ty: t.y, mode: 'press' };
             }
@@ -2054,25 +2087,17 @@
     // to the touchline, or the defender simply has the duel edge. Otherwise he
     // CONTAINS a couple of steps off (covering the shooting angle), forcing the
     // play wide / backwards instead of lunging and getting beaten.
-    _containOrChallenge(defId, carrierId, team, now) {
-      const dp = this.players[defId], cp = this.players[carrierId];
+    // The ball-engaging defender's response — walk DEFEND_TABLE (ordered ladder,
+    // first match wins): cover / blockShot / challenge / contain. `nearest` is
+    // whether he's the closest presser to the ball (the engager) or a cover man.
+    _defendBall(defId, carrierId, team, now, nearest) {
+      const cp = this.players[carrierId], dp = this.players[defId];
       const gx = OWN_GOAL_X[team], gy = 50;
-      const distGoal = Math.hypot(gx - cp.x, gy - cp.y);
-      // IN SHOOTING RANGE (a dangerous subzone) you do NOT keep backing off — a
-      // few yards is all he needs. Close him RIGHT down to block the shot and
-      // force the challenge: press onto the ball, tight, on his line to goal.
-      // (Radial distance, so a man stranded on the byline isn't "dangerous".)
-      if (distGoal < E.shootRange + 3) {
-        const d = distGoal || 1, gap = 1.2;
-        return { tx: clamp(cp.x + (gx - cp.x) / d * gap, 1, 99),
-                 ty: clamp(cp.y + (gy - cp.y) / d * gap, 1, 99), mode: 'press' };
-      }
-      if (this._canWinChallenge(defId, carrierId, now)) return { tx: cp.x, ty: cp.y, mode: 'press' };
-      // Jockey spot: goal-side of the carrier on his line to our goal, ~2.6u off —
-      // close enough to pressure and block the shot, far enough not to be rounded.
-      const d = distGoal || 1, gap = 2.6;
-      return { tx: clamp(cp.x + (gx - cp.x) / d * gap, 1, 99),
-               ty: clamp(cp.y + (gy - cp.y) / d * gap, 1, 99), mode: 'press' };
+      const ctx = { eng: this, defId, carrierId, team, dp, cp, gx, gy,
+                    distGoal: Math.hypot(gx - cp.x, gy - cp.y),
+                    dist: Math.hypot(dp.x - cp.x, dp.y - cp.y), nearest, now };
+      for (const act of DEFEND_TABLE) if (act.when(ctx)) { const t = act.at(ctx); t.act = act.name; return t; }
+      return { tx: cp.x, ty: cp.y, mode: 'press' };
     }
     // Does the defender reckon he can WIN the ball if he steps in? A judgement, not
     // a coin-flip (the actual duel is resolved on contact) — used only to decide
@@ -2097,15 +2122,6 @@
       // usher a shot from 12 yards. Near our goal the contain becomes a commit.
       if (this._cell(cp.x, cp.y, cTeam).col >= 12) p += 0.4;
       return p > 0.62;
-    }
-    // COVER — a second presser drops behind the engager, goal-side of the carrier,
-    // shading to the centre of goal: he screens the obvious forward pass and is the
-    // safety if the first man is beaten, rather than doubling up on the lunge.
-    _coverAngle(defId, carrierId, team) {
-      const cp = this.players[carrierId], gx = OWN_GOAL_X[team], gy = 50;
-      const d = Math.hypot(gx - cp.x, gy - cp.y) || 1, gap = 7;
-      return { tx: clamp(cp.x + (gx - cp.x) / d * gap, 1, 99),
-               ty: clamp(cp.y + (gy - cp.y) / d * gap + (gy - cp.y) * 0.15, 1, 99), mode: 'press' };
     }
 
     // ── ROLE MOVES — the position-specific runs a player CHOOSES on top of the
