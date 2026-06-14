@@ -5366,13 +5366,14 @@ class PitchRenderer {
       if (sh) sh.setAttribute("display", "none");
       return;
     }
-    // Normalise against the engine's tallest arc (~95 px after the long-ball
-    // loft increase). Using the true peak means the size/shadow track the
-    // whole rise instead of saturating halfway up (which read as flat).
-    const h = Math.min(1, lift / 95);
-    // Ball swells as it nears the camera (perspective). Up to ~1.7× at apex —
-    // a clearly airborne ball, not a dot that nudges upward.
-    ball.setAttribute("r", (baseR * (1 + 0.7 * h)).toFixed(2));
+    // Normalise against the tallest arc (~190 px — a full-loft goal kick / GK
+    // punt). A higher ceiling means a low clip, a cross and a towering punt map
+    // to DIFFERENT sizes instead of all saturating at the top (which read as
+    // "every high ball is the same height").
+    const h = Math.min(1, lift / 190);
+    // Ball swells as it nears the camera (perspective). Up to ~1.85× at the very
+    // top — a clearly airborne ball, with real spread between low and high ones.
+    ball.setAttribute("r", (baseR * (1 + 0.85 * h)).toFixed(2));
     if (sh && gx != null) {
       // The shadow STAYS on the ground under the ball while the sprite lifts
       // away (the gap sells the height). It shrinks and fades a little as the

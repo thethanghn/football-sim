@@ -1146,7 +1146,11 @@ class MatchFlow {
             const u1 = this.pitch.getPixelCoords(51, 50);
             const pxPerUnit = Math.hypot(u1.x - u0.x, u1.y - u0.y) || 3.4;
             const distPx = b.airTotal * pxPerUnit;
-            const peak = Math.min(110, distPx * 0.30) * (b.loft || 1);
+            // Apex scales with the FLIGHT and the LOFT of the kick — the cap is
+            // applied AFTER the loft and set high, so a short clip, a cross and a
+            // long punt read at clearly different heights (the old min(110,…)
+            // before the loft flattened every long ball to the same apex).
+            const peak = Math.min(190, distPx * 0.32 * (b.loft || 1));
             // Symmetric-ish arc, apex just past the midpoint so it carries then dips.
             lift = peak * Math.sin(Math.PI * Math.pow(prog, 1.1));
         }
