@@ -15,7 +15,7 @@
         }
         .harness {
             display: grid;
-            grid-template-columns: 280px 1fr;
+            grid-template-columns: 280px minmax(0, 1fr);   /* minmax(0,…) lets the pitch column shrink so the film strip scrolls instead of blowing the page wide */
             grid-template-rows: auto 1fr;
             grid-template-areas:
                 "header header"
@@ -49,6 +49,7 @@
             background: #0e1320;
             padding: 16px;
             display: flex; flex-direction: column; gap: 12px;
+            min-width: 0;            /* allow children (the film strip) to overflow-scroll, not stretch the column */
         }
         .pitch-box {
             position: relative;
@@ -159,6 +160,7 @@
             background: #0c1322; border: 1px solid #2a3854; border-radius: 4px;
             padding: 6px 6px 8px; margin: 6px 0;
             overflow-x: auto; overflow-y: hidden; min-height: 62px;
+            width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box;
             scrollbar-width: thin; scrollbar-color: #2f425f #0c1322;
         }
         .film-strip::-webkit-scrollbar { height: 7px; }
