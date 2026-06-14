@@ -622,7 +622,24 @@
             this._intent[id] = sweep ? { tx: chase.x, ty: chase.y, mode: 'gk' }
                                      : { tx: dir > 0 ? 3 : 97, ty: clamp(50 + (by - 50) * 0.35, 44, 56), mode: 'gk' };
           }
-          else if (pressers.has(id)){ const t = readPoint(id); this._intent[id] = { tx: t.x, ty: t.y, mode: 'press' }; }
+          else if (pressers.has(id)){
+            // An OPPONENT on the ball is CONTAINED, not chased down: the nearest
+            // man jockeys goal-side to cover the shooting/driving angle and only
+            // DIVES IN when he reckons he can win it; a second presser drops to
+            // cover behind him. (A loose / flighted ball is still raced for.)
+            if (c != null && (c < 100) !== (id < 100)) {
+              let nearer = false;
+              for (const pid of pressers) {
+                if (pid === id || (pid < 100) !== (id < 100)) continue;   // same defending team
+                if (Math.hypot(this.players[pid].x - bx, this.players[pid].y - by)
+                  < Math.hypot(this.players[id].x - bx, this.players[id].y - by)) { nearer = true; break; }
+              }
+              this._intent[id] = nearer ? this._coverAngle(id, c, team)
+                                        : this._containOrChallenge(id, c, team, now);
+            } else {
+              const t = readPoint(id); this._intent[id] = { tx: t.x, ty: t.y, mode: 'press' };
+            }
+          }
           else {
             // REACTION — a sharp reader adopts the new off-ball read at once; a
             // slow one LAGS a beat on his last spot (late to the switch, caught
@@ -1834,14 +1851,33 @@
         const manId = this._markBy?.[id];
         if (manId != null && this.players[manId]) {
           const man = this.players[manId], tightInstr = ins.tightMarking === 'yes';
-          const gap = markMode === 'man' ? (tightInstr ? 1.4 : 2.8) : 3.4;
-          const markX = clamp(man.x - dir * gap, 2, 98), markY = man.y;
-          const intoOurThird = clamp(1 - Math.abs(OWN_GOAL_X[team] - man.x) / 40, 0, 1);  // 0 our edge … 1 on our goal
-          const tight = markMode === 'man' ? (tightInstr ? 0.9 : 0.78) : (0.15 + intoOurThird * 0.72);
+          const gx = OWN_GOAL_X[team], gy = 50;
+          const intoOurThird = clamp(1 - Math.abs(gx - man.x) / 40, 0, 1);   // 0 our edge … 1 on our goal
+          const ballMan = Math.hypot(bx - man.x, by - man.y);               // how near the ball is to my man
+          // The pass is COMING toward my man (ball loose / in flight and close) →
+          // step across to intercept; otherwise I sit OFF him and watch both.
+          const passIncoming = this.currentCarrier == null && ballMan < 18;
+          // STANDOFF — a few steps off, not touch-tight: looser when the ball is
+          // far (no immediate pass to him), tighter as he climbs into our third or
+          // when the pass is actually coming.
+          let gap = markMode === 'man' ? (tightInstr ? 1.8 : 3.2) : 3.8;
+          gap += clamp((ballMan - 24) / 20, 0, 1) * 1.6;                    // ball far → sag off
+          gap -= intoOurThird * 1.4;                                        // dangerous man → tighten
+          if (passIncoming) gap = Math.min(gap, 1.6);
+          gap = clamp(gap, 1.4, 5.5);
+          // GOAL-SIDE & BALL-SIDE — stand off the man toward a blend of our goal
+          // and the ball, so he's always IN FRONT (never caught behind when the
+          // ball comes) and the defender can step in front of the pass.
+          const tgX = gx * 0.62 + bx * 0.38, tgY = gy * 0.62 + by * 0.38;
+          let vX = tgX - man.x, vY = tgY - man.y; const vd = Math.hypot(vX, vY) || 1;
+          const markX = clamp(man.x + vX / vd * gap, 2, 98), markY = clamp(man.y + vY / vd * gap, 4, 96);
+          const tight = markMode === 'man' ? (tightInstr ? 0.9 : 0.74)
+                      : (0.12 + intoOurThird * 0.6 + (passIncoming ? 0.25 : 0));
           ax = ax * (1 - tight) + markX * tight;
           ay = ay * (1 - tight) + markY * tight;
           const s2 = this._strayOffset(id, now);   // marking still isn't perfect
-          return { tx: clamp(ax + s2.dx * 0.3, 2, 98), ty: clamp(ay + s2.dy * 0.3, 4, 96), mode: 'mark' };
+          return { tx: clamp(ax + s2.dx * 0.3, 2, 98), ty: clamp(ay + s2.dy * 0.3, 4, 96),
+                   mode: passIncoming ? 'press' : 'mark' };   // jump the lane vs track
         }
       }
 
@@ -1894,6 +1930,57 @@
         mode: onRun && inPoss ? 'pushUp'
             : inPoss ? (this._isDefender(id) || pinX != null ? 'pushUp' : 'support') : 'hold',
       };
+    }
+
+    // CONTAIN-OR-CHALLENGE — the nearest defender to an opponent carrier. Real
+    // defending: jockey goal-side, show him away from goal, and only DIVE IN when
+    // it's on. He commits when he's close AND the moment favours him — the carrier
+    // has his back to goal (an easy nick), hasn't settled the ball yet, is pinned
+    // to the touchline, or the defender simply has the duel edge. Otherwise he
+    // CONTAINS a couple of steps off (covering the shooting angle), forcing the
+    // play wide / backwards instead of lunging and getting beaten.
+    _containOrChallenge(defId, carrierId, team, now) {
+      const dp = this.players[defId], cp = this.players[carrierId];
+      const gx = OWN_GOAL_X[team], gy = 50;
+      if (this._canWinChallenge(defId, carrierId, now)) return { tx: cp.x, ty: cp.y, mode: 'press' };
+      // Jockey spot: goal-side of the carrier on his line to our goal, ~2.6u off —
+      // close enough to pressure and block the shot, far enough not to be rounded.
+      const d = Math.hypot(gx - cp.x, gy - cp.y) || 1, gap = 2.6;
+      return { tx: clamp(cp.x + (gx - cp.x) / d * gap, 1, 99),
+               ty: clamp(cp.y + (gy - cp.y) / d * gap, 1, 99), mode: 'press' };
+    }
+    // Does the defender reckon he can WIN the ball if he steps in? A judgement, not
+    // a coin-flip (the actual duel is resolved on contact) — used only to decide
+    // whether to commit or keep containing. Threshold (no per-tick randomness) so
+    // he doesn't flicker between lunging and holding.
+    _canWinChallenge(defId, carrierId, now) {
+      const dp = this.players[defId], cp = this.players[carrierId];
+      const dist = Math.hypot(dp.x - cp.x, dp.y - cp.y);
+      if (dist > 3.6) return false;                                  // too far to lunge — contain
+      const dA = this._playerFromSlot(defId) || {}, cA = this._playerFromSlot(carrierId) || {};
+      const cTeam = carrierId < 100 ? 'player' : 'cpu', cdir = ATTACK[cTeam];
+      const facing = this._facing?.[carrierId];
+      const backToGoal = facing != null && Math.cos(facing - (cdir > 0 ? 0 : Math.PI)) < -0.1;
+      const settled = (now - (this._carrierSince || 0)) > this._dur(E.settleMs);
+      const trapped = Math.abs(cp.y - 50) > 38;                      // pinned to the touchline
+      const edge = ((dA.tackling ?? 60) + (dA.strength ?? 60)) - ((cA.dribbling ?? 60) + (cA.strength ?? 60));
+      let p = clamp((3.6 - dist) / 3.6, 0, 1) * 0.35 + clamp(edge / 130, -0.25, 0.4);
+      if (backToGoal) p += 0.45;
+      if (!settled) p += 0.35;
+      if (trapped) p += 0.3;
+      // Last line: a carrier breaking INTO our box must be challenged — you can't
+      // usher a shot from 12 yards. Near our goal the contain becomes a commit.
+      if (this._cell(cp.x, cp.y, cTeam).col >= 12) p += 0.4;
+      return p > 0.62;
+    }
+    // COVER — a second presser drops behind the engager, goal-side of the carrier,
+    // shading to the centre of goal: he screens the obvious forward pass and is the
+    // safety if the first man is beaten, rather than doubling up on the lunge.
+    _coverAngle(defId, carrierId, team) {
+      const cp = this.players[carrierId], gx = OWN_GOAL_X[team], gy = 50;
+      const d = Math.hypot(gx - cp.x, gy - cp.y) || 1, gap = 7;
+      return { tx: clamp(cp.x + (gx - cp.x) / d * gap, 1, 99),
+               ty: clamp(cp.y + (gy - cp.y) / d * gap + (gy - cp.y) * 0.15, 1, 99), mode: 'press' };
     }
 
     // ── ROLE MOVES — the position-specific runs a player CHOOSES on top of the
