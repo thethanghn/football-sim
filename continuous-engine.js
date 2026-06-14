@@ -336,6 +336,7 @@
       this._offsideFlagged = null;   // Set of team-mates offside at the last pass
       this._offsidePassTeam = null;
       this._offsideTrap = null;      // active offside-trap step-up { team, targetLineX, since, until }
+      this._outOfPlay = null;        // ball out over a line, bouncing off the boarding before the restart sets up
       this._passFrom = null;         // who released the ball now in flight
       this._receivedFrom = {};       // id → { from, until } — don't return it straight away
       this._gkHold = null;           // keeper-has-the-ball-after-a-save distribution phase
@@ -540,6 +541,12 @@
 
     // ── DELIBERATION — decision tree as guidance, writes intents only ──────
     _deliberate(now) {
+      // BALL OUT OF PLAY — it's bouncing off the boarding behind the line; once
+      // the beat passes, set up the deferred restart (goal kick / corner / throw).
+      if (this._outOfPlay) {
+        if (now > this._outOfPlay.until) { const s = this._outOfPlay.setup; this._outOfPlay = null; s(now); }
+        return;
+      }
       // Restart phases suspend open play: while the kick-off walk-back or the
       // goal-kick gather happens, EVERYONE is repositioning, nobody presses.
       if (this._celebration) { this._celebrationPhase(now); return; }
@@ -970,12 +977,13 @@
     // read, so adding a phase never means hunting down every `!this._xRestart`.
     get _deadBall() {
       return this._koRestart || this._gkRestart || this._cornerRestart || this._gkHold
-          || this._throwInRestart || this._fkRestart || this._penRestart || this._celebration || null;
+          || this._throwInRestart || this._fkRestart || this._penRestart || this._celebration
+          || this._outOfPlay || null;
     }
     _clearDeadBall() {
       this._koRestart = null; this._gkRestart = null; this._cornerRestart = null;
       this._gkHold = null; this._throwInRestart = null; this._fkRestart = null; this._penRestart = null;
-      this._celebration = null;
+      this._celebration = null; this._outOfPlay = null;
     }
     // Best man on a team by an attribute function (dead-ball taker selection).
     _bestBy(team, fn) {
@@ -2363,9 +2371,30 @@
         const b = this.ball, sp = Math.hypot(b.vx, b.vy);
         if (sp > 0.01) {
           b.x += b.vx * sdt; b.y += b.vy * sdt;
-          if ((b.airLeft || 0) > 0) {
+          if (this._outOfPlay) {
+            // OUT OF PLAY — the ball runs into the BOARDING a few units behind the
+            // line, bounces off it (energy lost on impact) and rolls, instead of
+            // vanishing into a restart the instant it crosses the line.
+            const D = 0.45;
+            if (b.x < -3) { b.x = -3; b.vx = -b.vx * D; } else if (b.x > 103) { b.x = 103; b.vx = -b.vx * D; }
+            if (b.y < -3) { b.y = -3; b.vy = -b.vy * D; } else if (b.y > 103) { b.y = 103; b.vy = -b.vy * D; }
+            b.airLeft = 0;
+            const ns = Math.max(0, sp - E.ballFriction * sdt), k = ns / sp; b.vx *= k; b.vy *= k;
+          } else if ((b.airLeft || 0) > 0) {
             b.airLeft -= sp * sdt;
-            if (b.airLeft <= 0) { const land = 5 + Math.random() * 4, k = land / sp; b.vx *= k; b.vy *= k; }
+            if (b.airLeft <= 0) {
+              // TOUCHDOWN — a genuinely HIGH ball takes ONE visible bounce and
+              // skids on, instead of dropping dead into a slow roll. Pace settles
+              // to a skid (≈ as before, so it doesn't run out of play any more
+              // than it used to); the hop is short. Crosses / driven balls (low
+              // loft) are met or trapped — they don't bounce.
+              b.lofted = false;
+              const land = 5 + Math.random() * 3, k = Math.min(1, land / sp); b.vx *= k; b.vy *= k;
+              if ((b.loft || 0) > 1.1 && !b._bounced && sp > 7) {
+                b._bounced = true;
+                b.airTotal = 4; b.airLeft = 4; b.loft = 0.5;     // one short, low hop
+              }
+            }
           } else {
             const ns = Math.max(0, sp - E.ballFriction * sdt), k = ns / sp;
             b.vx *= k; b.vy *= k;
@@ -2708,6 +2737,7 @@
                   : clamp(Math.sqrt(2 * E.ballFriction * d) + E.passExtra, 12, 34);
       b.airLeft = lofted ? d * 0.9 : 0;        // airborne distance still to cover
       b.airTotal = b.airLeft;                  // …and the full flight (renderer's arc = airLeft/airTotal)
+      b._bounced = false;                      // fresh flight — reset the touchdown bounce flag
       // LOFT — how STEEP the arc is, for the rendered height. A keeper's punt is
       // hit up under the ball (a high, hanging ball — `it.loft` bumps the peak);
       // a clipped cross / clearance arcs lower. Read by game-flow's _ballFrameTick.
@@ -3029,75 +3059,60 @@
     }
 
     // Out of bounds → set piece (corner / goal-kick / throw-in), continuous.
+    // The CALL is decided at the moment the ball crosses the line (captured below),
+    // so a ball driven over the BYLINE can run into the boarding and bounce
+    // (_outOfPlay) before the restart is set up — instead of teleporting straight
+    // into the keeper's hands. A tame trickler over the line restarts at once.
     _oobCheck(now) {
       const b = this.ball;
       if (b.x > 1 && b.x < 99 && b.y > 1 && b.y < 99) return false;
+      const oy = b.y, ox = b.x, sp = Math.hypot(b.vx, b.vy);
       const touched = this._lastTouch || 'player', other = touched === 'player' ? 'cpu' : 'player';
-      let team, spot, kind, label;
-      // Over a goal line: the LAST toucher decides corner vs goal kick. If the
-      // defending side put it out → corner to the attackers; if the attacking
-      // side did → goal kick to the defenders.
-      if (b.x >= 99) {
-        if (touched === 'player') { team = 'cpu'; spot = null; kind = 'restart'; label = 'Goal kick'; }
-        else { team = 'player'; spot = { x: 98, y: b.y < 50 ? 6 : 94 }; kind = 'corner'; label = 'Corner'; }
-      } else if (b.x <= 1) {
-        if (touched === 'cpu') { team = 'player'; spot = null; kind = 'restart'; label = 'Goal kick'; }
-        else { team = 'cpu'; spot = { x: 2, y: b.y < 50 ? 6 : 94 }; kind = 'corner'; label = 'Corner'; }
-      } else {
-        // The thrower stands OUTSIDE the touchline (just beyond it, ball in his
-        // hands), not on the line — the spot is pushed off the pitch; he throws
-        // the ball back IN to a team-mate. (Renderer has a touchline margin, so a
-        // y just outside 0/100 still paints, and the movement clamp below allows
-        // a player to step off for exactly this.)
-        team = other; spot = { x: clamp(b.x, 4, 96), y: b.y <= 1 ? -2 : 102 }; kind = 'restart'; label = 'Throw-in';
-      }
-      // GOAL KICK is a PHASE, not an instant restart: the ball sits at the
-      // six-yard box (the side it went out), the KEEPER walks over to place it,
-      // and during that pause both teams take their goal-kick shape (see
-      // _goalKickPhase). He owns the ball from the award, so there's no
-      // scramble while the game breathes.
-      if (label === 'Goal kick') {
-        const gk = (team === 'player' ? 0 : 100);
-        const gx = team === 'player' ? 4.5 : 95.5;
-        spot = { x: gx, y: b.y < 50 ? 44 : 56 };
-        b.x = spot.x; b.y = spot.y; b.vx = 0; b.vy = 0; b.airLeft = 0;
-        this.currentCarrier = gk; this._lastTouch = team; this._noReclaim = {};
-        this._gkRestart = { team, gk, spot, mode: null,
-                            until: (now || 0) + this._dur(2600 + Math.random() * 1400) };
-        this._offsideFlagged = null; this._offsidePassTeam = null;
-        this.sim.addEvent?.(`▶ Goal kick — ${team === 'player' ? 'Home' : 'Away'}`, kind, team, 'low');
-        return true;
-      }
-      // CORNER is a PHASE too: the ball sits on the corner flag, the taker
-      // walks over, and during the pause the box fills — attackers load the
-      // six-yard area and the spot, defenders drop and mark goal-side, the
-      // keeper sets near post — then the corner is SWUNG in (a cross → the
-      // header contest takes over). No scramble while everyone gets set.
-      if (label === 'Corner') {
-        const flag = { x: team === 'player' ? 99 : 1, y: b.y < 50 ? 1 : 99 };
-        const taker = this._nearestOf(team, flag);
-        if (taker != null && this.players[taker]) { this.players[taker].x = flag.x; this.players[taker].y = flag.y; }
-        b.x = flag.x; b.y = flag.y; b.vx = 0; b.vy = 0; b.airLeft = 0;
-        this.currentCarrier = taker; this._lastTouch = team; this._noReclaim = {};
-        this._cornerRestart = { team, taker, flag, side: b.y < 50 ? -1 : 1,
-                                until: (now || 0) + this._dur(3000 + Math.random() * 1600) };
-        this._offsideFlagged = null; this._offsidePassTeam = null;
-        this.sim.addEvent?.(`▶ Corner — ${team === 'player' ? 'Home' : 'Away'}`, kind, team, 'low');
-        return true;
-      }
-      // THROW-IN is a PHASE: the thrower lifts the ball at the line while team-
-      // mates peel off to offer (short to feet, a run down the line, a drop
-      // inside) and the defenders shadow those outlets — then he throws short or
-      // long down the line (a specialist deep in the attacking third hurls it
-      // into the box like a corner). See _throwInPhase.
-      const taker = this._nearestOf(team, spot);
-      if (taker != null && this.players[taker]) { this.players[taker].x = spot.x; this.players[taker].y = spot.y; }
-      b.x = spot.x; b.y = spot.y; b.vx = 0; b.vy = 0; b.airLeft = 0;
-      this.currentCarrier = taker; this._lastTouch = team; this._noReclaim = {};
-      this._throwInRestart = { team, taker, spot, side: spot.y < 50 ? -1 : 1,
-                               until: (now || 0) + this._dur(1400 + Math.random() * 1000) };
-      this._offsideFlagged = null; this._offsidePassTeam = null;
-      this.sim.addEvent?.(`▶ ${label} — ${team === 'player' ? 'Home' : 'Away'}`, kind, team, 'low');
+      const overByline = b.x >= 99 || b.x <= 1;
+      let team, kind, label;
+      // Over a goal line: the LAST toucher decides corner vs goal kick.
+      if (b.x >= 99)      { if (touched === 'player') { team = 'cpu'; kind = 'restart'; label = 'Goal kick'; } else { team = 'player'; kind = 'corner'; label = 'Corner'; } }
+      else if (b.x <= 1)  { if (touched === 'cpu')    { team = 'player'; kind = 'restart'; label = 'Goal kick'; } else { team = 'cpu'; kind = 'corner'; label = 'Corner'; } }
+      else                { team = other; kind = 'restart'; label = 'Throw-in'; }
+
+      // The actual restart setup — run now, or after the boarding bounce. Uses the
+      // CAPTURED crossing position (oy/ox), so a bounce that carries the ball back
+      // inside doesn't change which side / which restart it is.
+      const setup = (tnow) => {
+        if (label === 'Goal kick') {
+          const gk = (team === 'player' ? 0 : 100), gx = team === 'player' ? 4.5 : 95.5;
+          const spot = { x: gx, y: oy < 50 ? 44 : 56 };
+          b.x = spot.x; b.y = spot.y; b.vx = 0; b.vy = 0; b.airLeft = 0;
+          this.currentCarrier = gk; this._lastTouch = team; this._noReclaim = {};
+          this._gkRestart = { team, gk, spot, mode: null, until: (tnow || 0) + this._dur(2600 + Math.random() * 1400) };
+          this._offsideFlagged = null; this._offsidePassTeam = null;
+          this.sim.addEvent?.(`▶ Goal kick — ${team === 'player' ? 'Home' : 'Away'}`, kind, team, 'low');
+        } else if (label === 'Corner') {
+          const flag = { x: team === 'player' ? 99 : 1, y: oy < 50 ? 1 : 99 };
+          const taker = this._nearestOf(team, flag);
+          if (taker != null && this.players[taker]) { this.players[taker].x = flag.x; this.players[taker].y = flag.y; }
+          b.x = flag.x; b.y = flag.y; b.vx = 0; b.vy = 0; b.airLeft = 0;
+          this.currentCarrier = taker; this._lastTouch = team; this._noReclaim = {};
+          this._cornerRestart = { team, taker, flag, side: oy < 50 ? -1 : 1, until: (tnow || 0) + this._dur(3000 + Math.random() * 1600) };
+          this._offsideFlagged = null; this._offsidePassTeam = null;
+          this.sim.addEvent?.(`▶ Corner — ${team === 'player' ? 'Home' : 'Away'}`, kind, team, 'low');
+        } else {
+          // Thrower stands just OUTSIDE the touchline; the spot is pushed off-pitch.
+          const spot = { x: clamp(ox, 4, 96), y: oy <= 1 ? -2 : 102 };
+          const taker = this._nearestOf(team, spot);
+          if (taker != null && this.players[taker]) { this.players[taker].x = spot.x; this.players[taker].y = spot.y; }
+          b.x = spot.x; b.y = spot.y; b.vx = 0; b.vy = 0; b.airLeft = 0;
+          this.currentCarrier = taker; this._lastTouch = team; this._noReclaim = {};
+          this._throwInRestart = { team, taker, spot, side: spot.y < 50 ? -1 : 1, until: (tnow || 0) + this._dur(1400 + Math.random() * 1000) };
+          this._offsideFlagged = null; this._offsidePassTeam = null;
+          this.sim.addEvent?.(`▶ Throw-in — ${team === 'player' ? 'Home' : 'Away'}`, kind, team, 'low');
+        }
+      };
+
+      // A ball DRIVEN over the byline hits the boarding and bounces first; a tame
+      // roll-out (or any throw-in) just restarts.
+      if (overByline && sp > 6) { this._outOfPlay = { setup, until: now + this._dur(850) }; return true; }
+      setup(now);
       return true;
     }
 
