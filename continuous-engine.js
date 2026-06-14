@@ -2071,6 +2071,12 @@
         }
         // Speed is fatigue-scaled (tired players are slower).
         let sp = this._topSpeed(a.pace || 60, cond) * (E.speedByMode[it.mode] ?? 0.7);
+        // EYE-CANDY PACING (visual only) — during the goal celebration and the
+        // kick-off re-position, everyone hustles ~1.75× so the dead time between a
+        // goal and the restart doesn't drag. This scales ONLY the rendered velocity;
+        // it never touches the clock, phase timers, decisions or physics, so it's
+        // not part of the game logic (and is fine being unrealistically brisk).
+        if (this._celebration || this._koRestart) sp *= 1.75;
         // ARRIVAL RAMP — real players don't sprint flat-out to a spot then snap
         // to a halt; they cover ground fast, then DECELERATE into position. An
         // off-ball man near his target eases to a walk — so a side holding its
