@@ -1133,7 +1133,10 @@
       // subzone's width band (on the spine vs out wide) — the kick is a direct
       // SHOT only from close AND central, a CROSS from wide/deeper, else a BUILD.
       const dist = Math.hypot(gx - spot.x, 50 - spot.y), central = this._cell(spot.x, spot.y, team).wide <= 1;
-      const mode = forceMode || (dist < 30 && central ? 'shot' : dist < 40 ? 'cross' : 'build');
+      // A danger-area free kick (direct shot, or whipped into a loaded box) vs a
+      // deep one played short. Cross range reaches ~44u so wide/deep-but-dangerous
+      // kicks still load the box rather than building out.
+      const mode = forceMode || (dist < 30 && central ? 'shot' : dist < 44 ? 'cross' : 'build');
       const taker = mode === 'build'
         ? this._nearestOf(team, spot)
         : this._bestBy(team, mode === 'shot'
@@ -1217,20 +1220,48 @@
           this._intent[m.id] = { tx: clamp(wallCx - ug.y * off, 2, 98), ty: clamp(wallCy + ug.x * off, 4, 96), mode: 'hold' };
         } else { const s = defSpots[ds++ % defSpots.length]; this._intent[m.id] = { tx: clamp(s.x, 2, 98), ty: clamp(s.y, 6, 94), mode: 'pushUp' }; }
       });
-      // Attackers: load the box on a cross; on a direct shot a couple lurk at the
-      // edge for the rebound and the rest hold a sensible shape.
+      // Attackers: it's a SET-PIECE PLAN — most of the team (the big men too, the
+      // centre-backs come up) loads the opponent's box for the delivery; only TWO
+      // hold back as cover against the counter. (Defenders barely ever trap a set
+      // piece, so loading up is safe — they drop and mark, see defSpots above.)
       const boxSpots = [
-        { x: gx - dir * 6, y: 50 + side * 9 }, { x: gx - dir * 10, y: 50 }, { x: gx - dir * 6, y: 50 - side * 9 },
-        { x: gx - dir * 13, y: 50 - side * 6 }, { x: gx - dir * 8, y: 50 + side * 3 },
+        { x: gx - dir * 5,  y: 50 + side * 10 },   // near post
+        { x: gx - dir * 5,  y: 50 - side * 10 },   // far post
+        { x: gx - dir * 9,  y: 50 + side * 4 },    // spot, near side
+        { x: gx - dir * 9,  y: 50 - side * 4 },    // spot, far side
+        { x: gx - dir * 6,  y: 50 },               // six-yard centre
+        { x: gx - dir * 13, y: 50 + side * 7 },    // edge of box, near
+        { x: gx - dir * 13, y: 50 - side * 7 },    // edge, far (cut-back)
+        { x: gx - dir * 12, y: 50 },               // top of the box (lay-off / second ball)
       ];
+      // Pick the two DEEPEST outfielders (by home position) to stay back as cover.
+      const outs = [];
+      for (let i = 1; i < aof.length; i++) {
+        const id = aBase + i; if (id === R.taker || !this.players[id] || aof[i]?.position === 'GK') continue;
+        const h = this._home(id) || this.players[id];
+        outs.push({ id, adv: dir > 0 ? h.x : 100 - h.x });
+      }
+      outs.sort((a, b) => a.adv - b.adv);
+      const cover = new Set(outs.slice(0, 2).map(o => o.id));
       let bs = 0;
       for (let i = 1; i < aof.length; i++) {
         const id = aBase + i; if (id === R.taker || !this.players[id]) continue;
         const role = aof[i]?.position;
         if (role === 'GK') { this._intent[id] = { tx: clamp(OWN_GOAL_X[team] + dir * 10, 4, 96), ty: 50, mode: 'gk' }; continue; }
-        if (R.mode === 'cross') { const s = boxSpots[bs++ % boxSpots.length]; this._intent[id] = { tx: clamp(s.x, 4, 96), ty: clamp(s.y, 6, 94), mode: 'pushUp' }; }
-        else if (bs < 2 && ['ST', 'CF', 'LW', 'RW'].includes(role)) { const s = boxSpots[bs++]; this._intent[id] = { tx: clamp(s.x, 4, 96), ty: clamp(s.y, 6, 94), mode: 'pushUp' }; }
-        else { const h = this._home(id) || this.players[id]; this._intent[id] = { tx: clamp(h.x, 4, 96), ty: clamp(h.y, 8, 92), mode: 'support' }; }
+        if (cover.has(id)) {                        // rest-defence on the halfway line
+          const h = this._home(id) || this.players[id];
+          this._intent[id] = { tx: clamp(dir > 0 ? 46 : 54, 4, 96), ty: clamp(h.y, 12, 88), mode: 'support' };
+        } else if (R.mode === 'cross') {            // WHIPPED set piece → load the box
+          const s = boxSpots[bs++ % boxSpots.length];
+          this._intent[id] = { tx: clamp(s.x, 4, 96), ty: clamp(s.y, 6, 94), mode: 'pushUp' };
+        } else if (bs < 3 && ['ST', 'CF', 'LW', 'RW', 'CAM'].includes(role)) {
+          // DIRECT shot → a few forwards lurk in the box for the rebound…
+          const s = boxSpots[bs++];
+          this._intent[id] = { tx: clamp(s.x, 4, 96), ty: clamp(s.y, 6, 94), mode: 'pushUp' };
+        } else {                                    // …the rest push up to the edge of the final third, not their own half
+          const h = this._home(id) || this.players[id];
+          this._intent[id] = { tx: clamp(gx - dir * 24, 4, 96), ty: clamp(h.y, 10, 90), mode: 'support' };
+        }
       }
       // The kick — only once the wall is set and the box is loaded (and the
       // defenders the mandated 10 yards off the ball).
