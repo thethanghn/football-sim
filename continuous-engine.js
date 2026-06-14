@@ -531,6 +531,10 @@
           const newTeam = this.currentCarrier < 100 ? 'player' : 'cpu';
           if (this._possTeam && this._possTeam !== newTeam) (this._wonAt || (this._wonAt = {}))[newTeam] = now;
           this._possTeam = newTeam;
+          // The keeper's long ball is collected — drop the aerial-gather point so a
+          // stale one can't drag a defender (a CB) toward an old landing spot the
+          // next time ANY ball goes airborne.
+          this._aerialBall = null; this.ball.aerialDuel = false;
         }
         this._prevCarrier = this.currentCarrier;
       }
@@ -1937,7 +1941,7 @@
       // contest the drop break to the landing spot: the target forward attacks it,
       // the nearest defender drops a step goal-side to climb with him. Everyone
       // else keeps shape (the duel itself is _aerialDropDuel).
-      if (this._aerialBall && this.currentCarrier == null && (this.ball.airLeft || 0) > 2) {
+      if (this._aerialBall && this.ball.aerialDuel && this.currentCarrier == null && (this.ball.airLeft || 0) > 2) {
         const ab = this._aerialBall, opp = ab.team === 'player' ? 'cpu' : 'player';
         if (team === ab.team && id === ab.atk)
           return { tx: clamp(ab.tx, 4, 96), ty: clamp(ab.ty, 6, 94), mode: 'pushUp' };
