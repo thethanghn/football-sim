@@ -151,14 +151,20 @@
             color: #ffd700;
         }
         /* 🎞️ Action film strip — avatars of who touched the ball, newest on the
-           LEFT, pushing older frames right until they fall off the end. */
+           LEFT; older frames extend to the right and the strip scrolls
+           horizontally so you can scrub back through the match. */
         .film-strip {
-            display: flex; flex-direction: row; gap: 4px;
+            display: flex; flex-direction: row; flex-wrap: nowrap; gap: 4px;
             align-items: flex-end;
             background: #0c1322; border: 1px solid #2a3854; border-radius: 4px;
-            padding: 6px; margin: 6px 0;
-            overflow: hidden; min-height: 62px;
+            padding: 6px 6px 8px; margin: 6px 0;
+            overflow-x: auto; overflow-y: hidden; min-height: 62px;
+            scrollbar-width: thin; scrollbar-color: #2f425f #0c1322;
         }
+        .film-strip::-webkit-scrollbar { height: 7px; }
+        .film-strip::-webkit-scrollbar-track { background: #0c1322; }
+        .film-strip::-webkit-scrollbar-thumb { background: #2f425f; border-radius: 4px; }
+        .film-strip::-webkit-scrollbar-thumb:hover { background: #3d557a; }
         .film-frame {
             position: relative; flex: 0 0 auto;
             width: 44px;
@@ -171,13 +177,11 @@
         }
         .film-frame .ff-disc {
             position: relative;
-            width: 36px; height: 36px; border-radius: 50%;
+            width: 34px; height: 34px; border-radius: 50%;
             display: flex; align-items: center; justify-content: center;
             font: 700 13px/1 monospace; color: #fff;
-            overflow: hidden;                 /* clip the avatar head to a circle */
-            box-shadow: inset 0 0 0 2px rgba(255,255,255,0.45), 0 1px 3px rgba(0,0,0,0.55);
+            box-shadow: inset 0 0 0 2px rgba(255,255,255,0.35), 0 1px 3px rgba(0,0,0,0.5);
         }
-        .film-frame .ff-disc svg { width: 100%; height: 100%; display: block; }
         .film-frame .ff-act {
             position: absolute; top: 0; left: 50%; transform: translate(-50%, -52%);
             background: rgba(8, 12, 22, 0.62); color: #fff;
@@ -786,8 +790,9 @@
 
         // 🎞️ Film strip — prepend a frame (avatar + semi-transparent action
         // label) for the player who just acted. Newest sits on the LEFT and
-        // pushes the rest right; the oldest falls off the end.
-        const FILM_MAX = 24;
+        // pushes the rest right; the strip scrolls horizontally so you can scrub
+        // back, and the oldest frames fall off only past a generous cap.
+        const FILM_MAX = 150;
         function addFilmFrame(id, action) {
             const strip = document.getElementById('filmStrip');
             if (!strip || !sim?.walker) return;
@@ -802,16 +807,8 @@
 
             const disc = document.createElement('div');
             disc.className = 'ff-disc';
-            disc.style.background = color;     // team-tinted backdrop behind the portrait
-            // Real game avatar (head portrait) — same generator the squad/cards use;
-            // falls back to the shirt number if avatar machinery isn't available.
-            let head = null;
-            try {
-                const av = (typeof Team !== 'undefined' && Team.playerAvatar) ? Team.playerAvatar(pl) : null;
-                if (av && typeof AvatarGenerator !== 'undefined') head = AvatarGenerator.createHeadSVG(av, 36);
-            } catch (e) { head = null; }
-            if (head) disc.innerHTML = head;
-            else disc.textContent = num;
+            disc.style.background = color;     // team-coloured disc, shirt number
+            disc.textContent = num;
 
             const act = document.createElement('div');
             act.className = 'ff-act';
@@ -824,7 +821,12 @@
 
             frame.appendChild(disc);
             frame.appendChild(nm);
+            // If the user has scrolled back through history, keep their view put by
+            // shifting scroll by the incoming frame's width; at the newest end stay
+            // pinned left so the latest touch is in view.
+            const wasScrolled = strip.scrollLeft > 2;
             strip.insertBefore(frame, strip.firstChild);
+            if (wasScrolled) strip.scrollLeft += frame.offsetWidth + 4;   // +gap
             while (strip.children.length > FILM_MAX) strip.removeChild(strip.lastChild);
         }
 
