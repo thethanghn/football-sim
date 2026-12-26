@@ -447,6 +447,23 @@
         const homeColor = '#CC0000';
         const awayColor = '#1133CC';
 
+        // REPLAY MODE — test-match.html?a=80&b=70&seed=1006000 plays the exact match
+        // the win-rate test simulated for that seed (same teams, same engine, same
+        // random stream as server/sim-match.js), on the real match view.
+        const Q = new URLSearchParams(location.search);
+        let REPLAY = Q.has('seed') ? { a: +Q.get('a') || 70, b: +Q.get('b') || 70, seed: +Q.get('seed') } : null;
+        let SIM = null;                                 // server/sim-match.js, loaded for replay mode
+        const DEF_TAC = { mentality: 'normal', passing: 'mixed', counterAttack: 'no', closingDown: 'standard' };
+        const mix = seed => { let s = seed >>> 0; return () => { s = (s + 0x6D2B79F5) | 0; let t = Math.imul(s ^ s >>> 15, 1 | s); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; };   // same as test-winrate.html
+        function replayTeams() {
+            const r = mix(REPLAY.seed);
+            const home = SIM.normalizeTeam(SIM.synthTeam(0, REPLAY.a - 70, r), 0);
+            const away = SIM.normalizeTeam(SIM.synthTeam(100, REPLAY.b - 70, r), 100);
+            REPLAY.rng = SIM.makeRng(1 + Math.floor(r() * 4e9));
+            const pos = base => Array.from({ length: 11 }, (_, i) => SIM.homeMap().get(base + i));
+            return { home, away, homePos: pos(0), awayPos: pos(100) };
+        }
+
         const pitch = new PitchRenderer();
         const anim  = new AnimationEngine(pitch);
         const flow  = new MatchFlow(pitch, anim);
@@ -493,18 +510,27 @@
             // drive events through them. Lineups come from Team's own
             // squad picker (the original `buildLineup` is kept only for
             // legacy helpers below).
-            const homeTeam = new Team('Home XI', null, null, { budget: 80 });
+            let homeTeam, awayTeam, homePositions, awayPositions;
+            if (REPLAY) {
+                FORMATION_HOME = FORMATION_AWAY = '442';
+                const t = replayTeams();
+                homeTeam = t.home; awayTeam = t.away; homePositions = t.homePos; awayPositions = t.awayPos;
+                homeTeam.clubName = `A (${REPLAY.a})`; awayTeam.clubName = `B (${REPLAY.b})`;
+                homeTeam.jerseyColor = homeColor; awayTeam.jerseyColor = awayColor;
+            } else {
+            homeTeam = new Team('Home XI', null, null, { budget: 80 });
             homeTeam.clubName = 'Home XI';
             homeTeam.jerseyColor = homeColor;
             homeTeam.setupSquad(FORMATION_HOME);
 
-            const awayTeam = new Team('Away XI', null, null, { budget: 80 });
+            awayTeam = new Team('Away XI', null, null, { budget: 80 });
             awayTeam.clubName = 'Away XI';
             awayTeam.jerseyColor = awayColor;
             awayTeam.setupSquad(FORMATION_AWAY);
 
-            const homePositions = pitch.calculatePositions(parseFormation(FORMATION_HOME), 1);
-            const awayPositions = pitch.calculatePositions(parseFormation(FORMATION_AWAY), 2);
+            homePositions = pitch.calculatePositions(parseFormation(FORMATION_HOME), 1);
+            awayPositions = pitch.calculatePositions(parseFormation(FORMATION_AWAY), 2);
+            }
 
             homeTeam.onField.forEach((p, i) => {
                 pitch.renderPlayer(i, homePositions[i].x, homePositions[i].y, p.number || (i + 1), homeColor, lastName(p.name));
@@ -631,6 +657,14 @@
             sim.walker._externalClock = true;   // the test page owns the clock (see matchClock)
             // Freeze Team B (cpu) BEFORE run() so the opening kickoff is given
             // to a team that can actually move.
+            if (REPLAY) {
+                sim.tactics = { ...DEF_TAC }; sim.cpuTactics = { ...DEF_TAC };
+                ContinuousEngine.setRandom(REPLAY.rng);
+                log(`🎬 Replay — A ${REPLAY.a} v B ${REPLAY.b}, seed ${REPLAY.seed}`, 'sys');
+                sim.walker.run(REPLAY.rng() < 0.5 ? 'player' : 'cpu');
+                return;
+            }
+            ContinuousEngine.setRandom(null);
             applyFreezeTeamB();
             sim.walker.run();
         }
@@ -1872,7 +1906,11 @@
 
         // Initial mount — paintSquads() starts MatchFlow + V5 walker.
         // Manual buttons and scripted scenarios still work.
-        paintSquads();
+        if (REPLAY) fetch('server/sim-match.js').then(r => r.text()).then(src => {
+            SIM = new Function('module', 'require', 'global', src + '\n;return module.exports')({ exports: {} }, () => ContinuousEngine, window);
+            paintSquads();
+        }).catch(e => { log(`Replay unavailable (${e.message}) — serve the folder over http`, 'sys'); REPLAY = null; paintSquads(); });
+        else paintSquads();
     })();
     </script>
 </body>

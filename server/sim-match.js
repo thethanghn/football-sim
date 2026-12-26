@@ -21,12 +21,9 @@
  *   exactly what tests/engine-smoke.cjs does, so behaviour is identical to the
  *   validated headless harness.
  *
- * CONCURRENCY WARNING (read before deploying):
- *   Overriding Math.random + performance.now is PROCESS-GLOBAL. Do NOT run two
- *   simulateMatch() calls concurrently in the same process/isolate — their RNG
- *   streams would interleave and determinism breaks. Run ONE match per
- *   invocation (Supabase Edge Function / worker), or serialize a queue. The
- *   try/finally below restores the globals so sequential calls are safe.
+ * CONCURRENCY: the seeded random source is set on the engine module
+ *   (ContinuousEngine.setRandom), so run ONE simulateMatch() at a time per
+ *   process/isolate. Calls are synchronous, so sequential use is always safe.
  * ========================================================================== */
 'use strict';
 
@@ -134,7 +131,6 @@ function normalizeTeam(team, base) {
  * @param {object}  opts.awayTactics
  * @param {number}  opts.seed         integer seed — SAME seed ⇒ SAME result
  * @param {number} [opts.frames]     safety cap on 60 Hz host frames; the engine ends the match itself
- * @param {function} [opts.onFrame]  called with the engine after every frame (to record a replay)
  * @param {string} [opts.speed]      'slow' | 'normal' | 'fast' — playback rate only, never the result
  * @returns {{seed:number, score:{home:number,away:number}, events:object,
  *            scorers:string[], commentary:string[]}}
@@ -172,21 +168,12 @@ function simulateMatch(opts) {
     updateUI() {},
   };
 
-  // ── install deterministic globals; ALWAYS restore in finally ────────────
-  const origRandom = Math.random;
-  const origNow = (typeof performance !== 'undefined' && performance.now) ? performance.now : null;
-  let VNOW = 0;
-  if (typeof performance === 'undefined') global.performance = {};
-  performance.now = () => VNOW;
-  Math.random = rng;
-
+  ContinuousEngine.setRandom(rng);   // the engine's own random source — nothing global is touched
   try {
     const eng = new ContinuousEngine(sim);
-    eng._externalClock = true;
-    eng._seed();
-    eng._kickoff(rng() < 0.5 ? 'player' : 'cpu');
+    eng.run(rng() < 0.5 ? 'player' : 'cpu');
 
-    for (let f = 0; sim.isRunning && f < frames; f++) { eng._hybridStep(16); opts.onFrame?.(eng); }   // one 60 Hz frame of wall time; the engine blows full time itself
+    for (let f = 0; sim.isRunning && f < frames; f++) eng._hybridStep(16);   // one 60 Hz frame of wall time; the engine blows full time itself
 
     return {
       seed,
@@ -198,9 +185,8 @@ function simulateMatch(opts) {
       commentary,
     };
   } finally {
-    Math.random = origRandom;
-    if (origNow) performance.now = origNow;
+    ContinuousEngine.setRandom(null);
   }
 }
 
-module.exports = { simulateMatch, synthTeam, normalizeTeam };
+module.exports = { simulateMatch, synthTeam, normalizeTeam, makeRng, homeMap };

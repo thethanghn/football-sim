@@ -268,3 +268,4 @@ class ZoneStrength {
         }));
     }
 }
+if (typeof module !== 'undefined' && module.exports) module.exports = ZoneStrength;   // headless (Node / worker) loads the same model

@@ -22,7 +22,15 @@
  * (window.xtValue + attribute-driven odds), not reimplemented as heuristics.
  * ========================================================================== */
 (function () {
+  // The engine draws every random number from its OWN source (setRandom), not the
+  // page's Math.random — so the renderer's animations can't perturb a seeded match,
+  // and the same seed plays the same match headless and on screen.
+  let RNG = null;
+  const Math = Object.create(globalThis.Math, { random: { value: () => (RNG || globalThis.Math.random)() } });
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  // ONE player-quality model everywhere — the game's own. In a browser it is the
+  // global from zone-strength.js; headless (Node / worker) requires the same file.
+  const ZS = typeof ZoneStrength !== 'undefined' ? ZoneStrength : require('./zone-strength.js');
   // The value surface — reuse the decision tree's expected-threat function.
   const xt = (typeof xtValue === 'function')
     ? xtValue
@@ -359,15 +367,17 @@
     static interpAt(p) { return p ? { x: p.x, y: p.y } : null; }
 
     // ── lifecycle ────────────────────────────────────────────────────────
-    run() {
+    // `kick` (optional) fixes who kicks off — a seeded match passes it; unset = the
+    // live game's opening kick-off (random side, waits for everyone to be set).
+    run(kick) {
       const flow = this.sim.matchFlow;
       if (flow) { flow._walker = this; flow._suspendAutoMovers?.(); }
       this._seed();
       // Kick off with a team that can actually move (the test page may have
       // frozen one side). Default random when both are free.
       const frozen = team => { const b = team === 'player' ? 0 : 100; return this._hold[b + 5] || this._hold[b + 1]; };
-      const kick = frozen('cpu') ? 'player' : frozen('player') ? 'cpu' : (Math.random() < 0.5 ? 'player' : 'cpu');
-      this._kickoff(kick, true);            // match start — the spread-out, wait-for-everyone kick-off
+      if (kick) this._kickoff(kick);
+      else this._kickoff(frozen('cpu') ? 'player' : frozen('player') ? 'cpu' : (Math.random() < 0.5 ? 'player' : 'cpu'), true);   // match start — the spread-out, wait-for-everyone kick-off
       flow?._startBallFrameLoop?.();
     }
 
@@ -3398,7 +3408,6 @@
     //   morale    PES-style match-day lift/dip (ZoneStrength.moraleMult)
     //   role-fit  out of position = the role's attributes penalised
     //             (Team.formationRoleOverall via ZoneStrength.roleOverall)
-    // Falls back to an inline fatigue+morale curve headless (no ZoneStrength).
     // Cached ~2s per player — it's read in hot per-frame paths.
     _q(id) {
       const now = this.matchTime || 0;
@@ -3408,14 +3417,12 @@
       const pl = this._playerFromSlot(id);
       let m = 1;
       if (pl) {
-        if (typeof ZoneStrength !== 'undefined') {
-          m = ZoneStrength.perPlayerMult(pl)
-            * clamp(ZoneStrength.roleOverall(pl) / Math.max(pl.overall || 50, 1), 0.7, 1.05);
-        } else {
-          const c = pl.condition ?? 100;
-          m = (c >= 90 ? 1 : Math.max(0.72, 1 - (90 - c) * 0.009))
-            * (({ top: 1.10, good: 1.05, poor: 0.95, terrible: 0.88 })[pl.morale] ?? 1);
-        }
+        // Role-fit only bites OUT of position: in his natural role the ratio is 1 by
+        // definition (any drift there is just a stored overall that disagrees with
+        // the recomputed one — noise, not football).
+        const fit = pl.naturalPosition && pl.naturalPosition === pl.position ? 1
+                  : clamp(ZS.roleOverall(pl) / Math.max(pl.overall || 50, 1), 0.7, 1.05);
+        m = ZS.perPlayerMult(pl) * fit;
       }
       const v = clamp(m, 0.6, 1.15);
       this._qCache[id] = { t: now, v };
@@ -3496,6 +3503,7 @@
     getSummary() { return { score: `${this.sim.playerScore || 0}-${this.sim.cpuScore || 0}`, carrier: this.currentCarrier }; }
   }
 
+  ContinuousEngine.setRandom = fn => { RNG = fn || null; };
   if (typeof window !== 'undefined') window.ContinuousEngine = ContinuousEngine;
   if (typeof module !== 'undefined' && module.exports) module.exports = ContinuousEngine;
 })();
