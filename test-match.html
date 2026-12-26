@@ -564,7 +564,7 @@
             sim.cpuTeam        = awayTeam;
             sim.playerFormation = FORMATION_HOME;
             sim.cpuFormation    = FORMATION_AWAY;
-            sim.matchSpeed     = 'normal';
+            sim.matchSpeed     = document.querySelector('.speed-btn.active')?.dataset.speed || 'normal';
             sim.isRunning      = true;
             sim.isPaused       = false;
             sim._attackPhase   = null;
@@ -1651,6 +1651,7 @@
                 document.querySelectorAll('.speed-btn').forEach(b => b.classList.remove('active'));
                 btn.classList.add('active');
                 flow.setSpeed(SPEED_MULT[btn.dataset.speed]);
+                sim.matchSpeed = btn.dataset.speed;   // engine playback rate (steps per frame) — never changes the result
                 log(`▶ Speed → ${btn.dataset.speed}`, 'sys');
             });
         });

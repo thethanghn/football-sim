@@ -30,7 +30,12 @@ console.log(`identical stream  : ${sameStream ? 'YES ✓' : 'NO ✗'}`);
 console.log('── variation ────────────────────────────────');
 console.log(`5 seeds → scores  : ${scores.join('  ')}  (${distinct} distinct)`);
 
-const ok = sameScore && sameStream && distinct > 1;
+// 3. match speed is playback only → the same seed plays the same match at any speed
+const stream = (speed) => JSON.stringify(simulateMatch({ homeTactics: tac, awayTactics: tac, seed: 123456, speed }).commentary);
+const sameAtAnySpeed = ['slow', 'fast'].every(sp => stream(sp) === JSON.stringify(a.commentary));
+console.log(`same at any speed : ${sameAtAnySpeed ? 'YES ✓' : 'NO ✗'}`);
+
+const ok = sameScore && sameStream && distinct > 1 && sameAtAnySpeed;
 console.log(ok ? '\nPASS — sim is deterministic per seed AND varies across seeds.'
                : '\nFAIL — see above.');
 process.exit(ok ? 0 : 1);

@@ -72,6 +72,8 @@
     },
   };
   const FULL_TIME_MS = 90 * 60 * 1000;   // game clock at the final whistle
+  const STEP_MS = 16, CLOCK_MULT = 19.2;  // one physics step; game-ms per simulated ms (90' = 17,578 steps ≈ 4.7 min of football)
+  const STEPS_PER_FRAME = { vslow: 0.25, slow: 0.5, normal: 1, fast: 3 };   // playback rate only
   const ATTACK = { player: 1, cpu: -1 };
   const OWN_GOAL_X = { player: 0, cpu: 100 };
   const OPP_GOAL_X = { player: 100, cpu: 0 };
@@ -328,6 +330,7 @@
       this._carrierSince = 0;
       this.matchTime = 0;
       this._externalClock = false;
+      this._vnow = 0; this._acc = 0;        // the engine's own clock (ms of simulated football) + step accumulator
       this._intent = {};
       this._hold = {};
       this._goTo = {};
@@ -423,7 +426,7 @@
       this._clearDeadBall(); this._roleMove = {}; this._runThrough = {};
       this._noReclaim = {}; this._offsideFlagged = null; this._offsidePassTeam = null;
       this._aerialBall = null; this._offsideTrap = null;
-      const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
+      const now = this._vnow;
       // `opening` = the very first kick-off (the side has spread from its penalty
       // area): the whistle waits for EVERY man to be set. A post-goal kick-off
       // doesn't — the players just jog back into their own half and it restarts.
@@ -512,25 +515,28 @@
       return { mode: 'pass', tx: t.x, ty: t.y, restart: true, event: 'pass' };
     }
 
-    // Game clock — the host feeds wall-dt; physics uses real frame dt separately.
-    advanceClock(dtMs) {
-      if (!this.sim.isRunning || this.sim.isPaused) return;
-      const mult = ({ slow: 12, normal: 19.2, fast: 60 })[this.sim.matchSpeed] || 19.2;
-      this.matchTime += (dtMs || 0) * mult;
-      // FULL TIME — the engine ends the match itself (same contract as the old
-      // walker): without this the host's clock ran on past 90' forever.
+    // The clock now ticks inside _step (one fixed step = one slice of match time);
+    // kept as a no-op so hosts that still feed it wall-dt don't double-count.
+    advanceClock() {}
+
+    // ── the loop: deliberate (guidance) → integrate → resolve ─────────────
+    // The host feeds wall-dt; the engine turns it into FIXED 16 ms steps on its own
+    // clock. Match speed only changes how many steps run per wall-second, never the
+    // football inside a step — so the same seed plays the same match at any speed.
+    _hybridStep(dtMs) {
+      this._acc = Math.min(this._acc + (dtMs || STEP_MS) * (STEPS_PER_FRAME[this.sim.matchSpeed] || 1), STEP_MS * 12);   // cap: a stalled tab doesn't replay minutes at once
+      for (; this._acc >= STEP_MS && this.sim.isRunning && !this.sim.isPaused; this._acc -= STEP_MS) this._step();
+    }
+    _step() {
+      const dt = STEP_MS / 1000, now = (this._vnow += STEP_MS);
+      this.sim.matchTime = this.matchTime += STEP_MS * CLOCK_MULT;   // events are stamped off sim.matchTime
+      // FULL TIME — the engine ends the match itself (same contract as the old walker).
       if (this.matchTime >= FULL_TIME_MS) {
         this.sim.isRunning = false;
         this.sim.addEvent?.(`⏱ FULL TIME — ${this.sim.playerScore || 0} - ${this.sim.cpuScore || 0}`, 'restart', null, 'high');
         try { this.sim.endMatch?.(); } catch (e) {}
+        return;
       }
-    }
-
-    // ── the loop: deliberate (guidance) → integrate → resolve ─────────────
-    _hybridStep(dtMs) {
-      if (!this.sim.isRunning || this.sim.isPaused) return;
-      const dt = Math.min(0.05, (dtMs || 16) / 1000);
-      const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
       // Stamp when a NEW player gains the ball — he then needs a settle window
       // (control + look up) before he can release, so play has rhythm instead
       // of hot-potato instant passing.
@@ -2344,8 +2350,8 @@
       // Scale the physics step by match speed — like player speed is anchored
       // to the pitch ratio, the whole action (and, paired with _dur, the intent
       // timings) speeds up / slows down together. Normal = real-life pace.
-      const sdt = dt * this._speedMult();
-      const staminaScale = (({ slow: 12, normal: 19.2, fast: 60 })[this.sim.matchSpeed] || 19.2) / 3.2;
+      const sdt = dt;
+      const staminaScale = CLOCK_MULT / 3.2;
       for (const idStr in this.players) {
         const id = +idStr; if (this._hold[id]) continue;
         // A player who just lost a duel is DOWN — off-balance on the ground,
@@ -3356,13 +3362,8 @@
       }
     }
     _mentCap(team) { return ATTACK_CAP[this._teamTac(team).mentality] ?? 0.55; }
-    // Match-speed multiplier for the ACTION (movement + timings) — Normal is
-    // real-life pace; Fast/Slow scale the whole sim in lockstep with the clock.
-    _speedMult() { return ({ slow: 0.6, normal: 1, fast: 2 })[this.sim.matchSpeed] || 1; }
-    // A wall-clock duration scaled by match speed: real-life value at Normal,
-    // shorter when the action runs faster — the timing counterpart to movement
-    // scaling, so an intent always covers the same amount of football.
-    _dur(ms) { return ms / this._speedMult(); }
+    // ponytail: identity since match speed became playback-only; inline the ~40 callers if it ever gets in the way.
+    _dur(ms) { return ms; }
     _durMs(team, type) {
       const row = INTENT_MS[this._teamTac(team).mentality] || INTENT_MS.normal;
       const [lo, hi] = row[type] || [3000, 5000];
@@ -3444,7 +3445,7 @@
       const offTeam = offsideId < 100 ? 'player' : 'cpu', defTeam = offTeam === 'player' ? 'cpu' : 'player';
       const op = this.players[offsideId];
       const spot = { x: clamp(op?.x ?? 50, 4, 96), y: clamp(op?.y ?? 50, 6, 94) };
-      const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
+      const now = this._vnow;
       this.sim.addEvent?.(`🚩 Offside against ${this._name(offsideId)}`, 'offside', offTeam, 'medium');
       // An indirect free kick to the defending side — the same play-out as a
       // deep free kick: the offside side drops back onside, the defenders show

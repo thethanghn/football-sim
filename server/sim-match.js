@@ -133,13 +133,14 @@ function normalizeTeam(team, base) {
  * @param {object}  opts.homeTactics  { mentality, passing, counterAttack, closingDown }
  * @param {object}  opts.awayTactics
  * @param {number}  opts.seed         integer seed — SAME seed ⇒ SAME result
- * @param {number} [opts.frames=17600] ~90 game-minutes at 16ms/frame
+ * @param {number} [opts.frames]     safety cap on 60 Hz host frames; the engine ends the match itself
+ * @param {string} [opts.speed]      'slow' | 'normal' | 'fast' — playback rate only, never the result
  * @returns {{seed:number, score:{home:number,away:number}, events:object,
  *            scorers:string[], commentary:string[]}}
  */
 function simulateMatch(opts) {
   const seed = (opts.seed >>> 0) || 0x2545f491;
-  const frames = opts.frames || 17600;
+  const frames = opts.frames || 80000;   // safety cap (vslow needs ~70,000 frames)
   const rng = makeRng(seed);
 
   const home = normalizeTeam(opts.home || synthTeam(0, 5, rng), 0);
@@ -156,7 +157,7 @@ function simulateMatch(opts) {
   const sim = {
     playerTeam: home, cpuTeam: away,
     tactics: homeTactics, cpuTactics: awayTactics,
-    isRunning: true, isPaused: false, matchSpeed: 'normal',
+    isRunning: true, isPaused: false, matchSpeed: opts.speed || 'normal',
     playerScore: 0, cpuScore: 0, matchTime: 0,
     matchFlow: { _home: homeMap(), _suspendAutoMovers() {}, _startBallFrameLoop() {} },
     addEvent(text, kind) {
@@ -184,13 +185,7 @@ function simulateMatch(opts) {
     eng._seed();
     eng._kickoff(rng() < 0.5 ? 'player' : 'cpu');
 
-    const DT = 16;
-    for (let f = 0; sim.isRunning && f < frames; f++) {   // the engine blows full time itself
-      VNOW += DT;
-      sim.matchTime = eng.matchTime;   // events are stamped off sim.matchTime — keep it on the engine's clock
-      eng.advanceClock(DT);
-      eng._hybridStep(DT);
-    }
+    for (let f = 0; sim.isRunning && f < frames; f++) eng._hybridStep(16);   // one 60 Hz frame of wall time; the engine blows full time itself
 
     return {
       seed,
