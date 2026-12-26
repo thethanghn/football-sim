@@ -185,7 +185,7 @@ function simulateMatch(opts) {
     eng._kickoff(rng() < 0.5 ? 'player' : 'cpu');
 
     const DT = 16;
-    for (let f = 0; f < frames; f++) {
+    for (let f = 0; sim.isRunning && f < frames; f++) {   // the engine blows full time itself
       VNOW += DT;
       sim.matchTime = eng.matchTime;   // events are stamped off sim.matchTime — keep it on the engine's clock
       eng.advanceClock(DT);
