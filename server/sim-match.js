@@ -187,6 +187,7 @@ function simulateMatch(opts) {
     const DT = 16;
     for (let f = 0; f < frames; f++) {
       VNOW += DT;
+      sim.matchTime = eng.matchTime;   // events are stamped off sim.matchTime — keep it on the engine's clock
       eng.advanceClock(DT);
       eng._hybridStep(DT);
     }

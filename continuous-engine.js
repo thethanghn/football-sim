@@ -71,6 +71,7 @@
       recoverPerSec: 0.015,  // condition regained per (scaled) sec while resting
     },
   };
+  const FULL_TIME_MS = 90 * 60 * 1000;   // game clock at the final whistle
   const ATTACK = { player: 1, cpu: -1 };
   const OWN_GOAL_X = { player: 0, cpu: 100 };
   const OPP_GOAL_X = { player: 100, cpu: 0 };
@@ -516,6 +517,13 @@
       if (!this.sim.isRunning || this.sim.isPaused) return;
       const mult = ({ slow: 12, normal: 19.2, fast: 60 })[this.sim.matchSpeed] || 19.2;
       this.matchTime += (dtMs || 0) * mult;
+      // FULL TIME — the engine ends the match itself (same contract as the old
+      // walker): without this the host's clock ran on past 90' forever.
+      if (this.matchTime >= FULL_TIME_MS) {
+        this.sim.isRunning = false;
+        this.sim.addEvent?.(`⏱ FULL TIME — ${this.sim.playerScore || 0} - ${this.sim.cpuScore || 0}`, 'restart', null, 'high');
+        try { this.sim.endMatch?.(); } catch (e) {}
+      }
     }
 
     // ── the loop: deliberate (guidance) → integrate → resolve ─────────────
@@ -2490,7 +2498,11 @@
             const rash = 1 + (70 - (dA.composure ?? 60)) / 120;
             const tacMul = tk === 'hard' ? 1.45 : tk === 'easy' ? 0.6 : 1.0;
             const bookMul = this._booked?.[oppId] ? 0.45 : 1;
-            const foulP = (fromBehind ? 0.55 : 0.21) * tacMul * rash * bookMul;
+            // IN HIS OWN BOX a defender stays on his feet — a mistimed lunge there
+            // is a penalty, so he risks far fewer of them (was ~0.5 penalties a match).
+            const ownGx = OWN_GOAL_X[oppTeam];
+            const boxCare = (Math.abs(ownGx - cp.x) <= 16 && cp.y >= 21 && cp.y <= 79) ? 0.5 : 1;
+            const foulP = (fromBehind ? 0.55 : 0.21) * tacMul * rash * bookMul * boxCare;
             if (Math.random() < foulP) { this._foul(oppId, c, fromBehind, now); return; }
             if (this._duelWin(oppId, c, mult)) {
               // Carrier loses the challenge — knocked off-balance, the ball spills
