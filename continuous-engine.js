@@ -406,10 +406,13 @@
       const onField = this._onField(team);
       // The kick-off is taken by ONE man — normally a STRIKER stepping over the
       // ball on the centre spot. Fall back to an attacker, then a central mid.
-      let idx = onField.findIndex(p => ['ST', 'CF'].includes(p?.position));
-      if (idx < 0) idx = onField.findIndex(p => ['CAM', 'LW', 'RW'].includes(p?.position));
-      if (idx < 0) idx = onField.findIndex(p => ['CM', 'CDM'].includes(p?.position));
-      if (idx < 0) idx = Math.min(5, onField.length - 1);
+      // Only men still on the pitch: a sent-off player keeps his onField slot.
+      const pick = (...roles) => onField.findIndex((p, i) => this.players[base + i] && roles.includes(p?.position));
+      let idx = pick('ST', 'CF');
+      if (idx < 0) idx = pick('CAM', 'LW', 'RW');
+      if (idx < 0) idx = pick('CM', 'CDM');
+      if (idx < 0) idx = onField.findIndex((p, i) => i >= Math.min(5, onField.length - 1) && this.players[base + i]);
+      if (idx < 0) idx = 0;
       this.ball.x = 50; this.ball.y = 50; this.ball.vx = 0; this.ball.vy = 0; this.ball.airLeft = 0;
       this.ball.ownerId = null;
       this.currentCarrier = null;            // dead ball — nobody owns it during the walk-back

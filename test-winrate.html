@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kiểm tra tỉ lệ thắng</title>
+<meta name="claude:search" content="Football match engine win-rate check, in Vietnamese. Runs ten strong-versus-weak fixtures 10 to 50 times each in the browser and compares win, draw and loss rates with a Poisson model as paired stacked bars. A Monte Carlo balance test or simulation benchmark.">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0b1726);--ink:light-dark(#10223a,#eef4fa);--mute:light-dark(#52637a,#a5b6c9);--line:light-dark(#d9e1ea,#26384d);--band:light-dark(#10223a,#060e18);
+--w:light-dark(#2a78d6,#3987e5);--d:light-dark(#b9c0c8,#5d6978);--l:light-dark(#e34948,#e66767)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,'Segoe UI',sans-serif}
+header{background:var(--band);color:#fff}
+header>div,main{max-width:1160px;margin:auto;padding:28px max(4vw,16px)}
+h1{font-size:clamp(28px,4vw,44px);line-height:1.08;margin:0 0 8px;text-wrap:balance}
+header p{margin:0 0 20px;max-width:68ch;color:#d5e0ec}
+form{display:flex;flex-wrap:wrap;gap:14px 22px;align-items:center}
+label{display:flex;gap:10px;align-items:center}
+input{font:inherit;accent-color:#4fb3e8}#seed{width:7em;height:44px;padding:0 10px;border-radius:6px;border:1px solid #6b7f97;background:#fff;color:#10223a}#loops{height:44px}
+button{font:600 16px system-ui,sans-serif;height:44px;padding:0 22px;border:0;border-radius:6px;background:#4fb3e8;color:#10223a;cursor:pointer}button:disabled{opacity:.55;cursor:default}
+:focus-visible{outline:3px solid #ff7a1a;outline-offset:2px}
+progress{width:100%;height:8px;margin-top:18px;accent-color:#4fb3e8}
+#key{display:flex;flex-wrap:wrap;gap:6px 20px;margin:0 0 6px;font-size:14px;color:var(--mute)}#key i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:6px}
+section{display:grid;grid-template-columns:minmax(0,15em) minmax(0,1fr) minmax(0,11em);gap:6px 24px;padding:16px 0;border-top:1px solid var(--line);align-items:center}
+h2{font-size:17px;margin:0;line-height:1.25}small{font-size:14px;color:var(--mute)}
+.r{display:grid;grid-template-columns:5.2em minmax(0,1fr) 8.2em;gap:10px;align-items:center;font-size:14px;margin:4px 0}
+.b{display:flex;gap:2px;height:18px}.b i{border-radius:2px;transition:flex-basis .2s}.r b{font-weight:600;font-variant-numeric:tabular-nums;text-align:right}
+.w{background:var(--w)}.d{background:var(--d)}.l{background:var(--l)}
+.v{font-size:14px;font-variant-numeric:tabular-nums}.v strong{display:block;font-size:16px}
+footer{border-top:1px solid var(--line);padding-top:16px;font-size:14px;color:var(--mute);max-width:75ch}
+@media(max-width:760px){section{grid-template-columns:minmax(0,1fr)}.r{grid-template-columns:4.6em minmax(0,1fr) 7.6em}}
+@media(prefers-reduced-motion:reduce){.b i{transition:none}}
+</style>
+</head>
+<body>
+<header><div>
+<h1 id="title">Engine so với lý thuyết: 10 kèo mạnh yếu</h1>
+<p id="sub" role="status">Đang tải engine…</p>
+<form id="f">
+<label>Số lần mỗi kèo <input id="loops" type="range" min="10" max="50" step="5" value="10"> <output id="n">10</output></label>
+<label>Seed <input id="seed" type="number" min="1" max="99999" value="1"></label>
+<button id="go" disabled>Chạy</button>
+</form>
+<progress id="bar" value="0" max="1" aria-label="Tiến độ"></progress>
+</div></header>
+<main>
+<div id="key"><span><i class="w"></i>Đội A thắng</span><span><i class="d"></i>Hoà</span><span><i class="l"></i>Đội B thắng</span></div>
+<div id="rows"></div>
+<footer>
+<p>Lý thuyết là công thức Poisson mà game đang dùng cho các trận giải đấu (<code>_simClubMatch</code> trong competitions-engine.js): bàn kỳ vọng của mỗi đội = 1,35 ± chênh lệch chỉ số / 12, thấp nhất 0,2. Lợi thế sân nhà được bỏ vì engine không có yếu tố này. Đây là mốc nội bộ của game, không phải số liệu bóng đá thật.</p>
+<p>“Lệch” nghĩa là nếu lý thuyết đúng thì xác suất gặp kết quả lệch tới mức này dưới 1%. Mẫu 10 đến 50 trận khá nhỏ, nên các chênh lệch vừa phải có thể không bị phát hiện. Mỗi trận dùng hai đội hình tạo ngẫu nhiên quanh mức chỉ số đã nêu, cùng sơ đồ 4-4-2.</p>
+</footer>
+</main>
+<script>
+{
+// [tên, chỉ số đội A, chỉ số đội B]
+const SC=[['Ngang sức, trung bình',75,75],['Ngang sức, hàng đầu',90,90],['Ngang sức, yếu',55,55],['A nhỉnh hơn',75,72],['A khá hơn',78,72],
+['B khá hơn (đảo sân)',72,78],['A mạnh hơn',80,70],['A mạnh hơn hẳn',85,70],['B áp đảo',65,85],['A quá mạnh',88,58]];
+const $=i=>document.getElementById(i),pc=x=>Math.round(x*100),vn=(x,k=2)=>x.toFixed(k).replace('.',',');
+
+// Xác suất thắng/hoà/thua chính xác từ hai Poisson độc lập.
+function theory(diff){
+  const la=Math.max(.2,1.35+diff/12),lb=Math.max(.2,1.35-diff/12);
+  const P=l=>{const a=[Math.exp(-l)];for(let k=1;k<25;k++)a[k]=a[k-1]*l/k;return a};
+  const a=P(la),b=P(lb),r=[0,0,0];
+  a.forEach((x,i)=>b.forEach((y,j)=>r[i>j?0:i===j?1:2]+=x*y));
+  return {p:r,la,lb};
+}
+// p-value của kiểm định chi bình phương, ước lượng bằng Monte Carlo (đúng cả với mẫu nhỏ).
+function pValue(obs,p){
+  const n=obs[0]+obs[1]+obs[2],chi=o=>o.reduce((s,x,i)=>s+(x-n*p[i])**2/(n*p[i]),0),t=chi(obs)-1e-9;
+  let hit=0;const M=4000;
+  for(let m=0;m<M;m++){const o=[0,0,0];for(let i=0;i<n;i++){const u=Math.random();o[u<p[0]?0:u<p[0]+p[1]?1:2]++}if(chi(o)>=t)hit++}
+  return (hit+1)/(M+1);
+}
+{ const t=theory(0),s=t.p[0]+t.p[1]+t.p[2];
+  console.assert(Math.abs(s-1)<1e-9&&Math.abs(t.p[0]-t.p[2])<1e-12&&theory(10).p[0]>t.p[0]);
+  console.assert(pValue([10,0,0],[.1,.3,.6])<.01&&pValue([4,3,3],[.4,.3,.3])>.5); }
+
+const MIX=function(seed){let s=seed>>>0;return()=>{s=(s+0x6D2B79F5)|0;let t=Math.imul(s^s>>>15,1|s);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}};
+const WORK=function(e){
+  const {k,a,b,seed}=e.data,r=MIX(seed),avg=t=>t.onField.reduce((s,p)=>s+p.overall,0)/11;
+  const home=SIM.synthTeam(0,a-70,r),away=SIM.synthTeam(100,b-70,r);
+  const m=SIM.simulateMatch({home,away,seed:1+Math.floor(r()*4e9)});
+  postMessage({k,h:m.score.home,a:m.score.away,diff:avg(home)-avg(away)});
+};
+// Mỗi worker có Math.random riêng nên các trận chạy song song vẫn tái lập được theo seed.
+let url,res=[],stop=[];
+async function load(){
+  const [eng,sim]=await Promise.all(['continuous-engine.js','server/sim-match.js'].map(async u=>{const r=await fetch(u);if(!r.ok)throw Error(u+' '+r.status);return r.text()}));
+  const wrap=s=>`(function(module,require){${s}\n;return module.exports})`;
+  url=URL.createObjectURL(new Blob([`self.global=self;const ENG=${wrap(eng)};const SIM=${wrap(sim)}({exports:{}},()=>ENG({exports:{}}));const MIX=${MIX};onmessage=${WORK}`],{type:'text/javascript'}));
+}
+const bar=p=>`<span class="b">${['w','d','l'].map((c,i)=>`<i class="${c}" style="flex:0 1 ${p[i]*100}%" title="${['A thắng','Hoà','B thắng'][i]} ${pc(p[i])}%"></i>`).join('')}</span><b>${p.map(pc).join(' / ')}%</b>`;
+function row(k){
+  const [name,a,b]=SC[k],r=res[k],n=r?r.o[0]+r.o[1]+r.o[2]:0;
+  const th=n?r.t.map(x=>x/n):theory(a-b).p,la=n?r.la/n:theory(a-b).la,lb=n?r.lb/n:theory(a-b).lb;
+  const done=r&&r.pv!=null;
+  $('s'+k).innerHTML=`<div><h2>${name}</h2><small>A ${a} – B ${b}, ${n} trận</small></div>
+  <div><div class="r"><span>Lý thuyết</span>${bar(th)}</div><div class="r"><span>Engine</span>${n?bar(r.o.map(x=>x/n)):'<span></span><b>…</b>'}</div></div>
+  <div class="v"><strong>${done?(r.pv<.01?'▲ Lệch':'✓ Khớp'):'Đang chờ'}</strong>${done?`p = ${r.pv<.001?'&lt; 0,001':vn(r.pv,3)}<br>`:''}${n?`Bàn: ${vn(r.gh/n,1)}–${vn(r.ga/n,1)} (LT ${vn(la,1)}–${vn(lb,1)})`:''}</div>`;
+}
+function run(){
+  const N=+$('loops').value,base=Math.max(1,+$('seed').value|0),jobs=[];let done=0;const t0=performance.now();
+  stop.forEach(w=>w.terminate());
+  res=SC.map(()=>({o:[0,0,0],t:[0,0,0],la:0,lb:0,gh:0,ga:0,pv:null}));SC.forEach((_,k)=>row(k));
+  for(let i=0;i<N;i++)SC.forEach(([,a,b],k)=>jobs.push({k,a,b,seed:base*1e6+k*1000+i}));
+  const total=jobs.length;$('go').disabled=true;$('bar').max=total;$('title').textContent='Engine so với lý thuyết: 10 kèo mạnh yếu';window.__done=null;
+  const cores=Math.min(4,Math.max(1,(navigator.hardwareConcurrency||2)));
+  stop=Array.from({length:cores},()=>{
+    const w=new Worker(url),next=()=>{const j=jobs.shift();if(j)w.postMessage(j);else w.terminate()};
+    w.onerror=e=>{$('sub').textContent='Lỗi khi mô phỏng: '+e.message;$('go').disabled=false;stop.forEach(x=>x.terminate())};
+    w.onmessage=({data:{k,h,a,diff}})=>{
+      const r=res[k],t=theory(diff);r.o[h>a?0:h===a?1:2]++;t.p.forEach((x,i)=>r.t[i]+=x);r.la+=t.la;r.lb+=t.lb;r.gh+=h;r.ga+=a;
+      if(r.o[0]+r.o[1]+r.o[2]===N)r.pv=pValue(r.o,r.t.map(x=>x/N));
+      row(k);$('bar').value=++done;$('sub').textContent=`Đã đá ${done} / ${total} trận`;
+      if(done===total){const ok=res.filter(r=>r.pv>=.01).length;
+        $('title').textContent=`Engine khớp lý thuyết ở ${ok}/10 kèo`;
+        $('sub').textContent=`${total} trận, ${N} lần mỗi kèo, xong trong ${Math.round((performance.now()-t0)/1000)} giây.`;$('go').disabled=false;window.__done=res}
+      next()};
+    next();return w});
+}
+$('rows').innerHTML=SC.map((_,k)=>`<section id="s${k}"></section>`).join('');SC.forEach((_,k)=>row(k));
+try{const v=localStorage.winrateLoops;if(v)$('loops').value=v}catch{}
+const show=()=>$('n').textContent=$('loops').value;show();
+$('loops').addEventListener('input',()=>{show();try{localStorage.winrateLoops=$('loops').value}catch{}});
+$('f').addEventListener('submit',e=>{e.preventDefault();run()});
+load().then(run,e=>$('sub').textContent=`Không tải được engine (${e.message}). Hãy mở trang qua máy chủ, ví dụ serve.command, thay vì mở thẳng file.`);
+}
+</script>
+</body>
+</html>
