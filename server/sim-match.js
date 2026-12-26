@@ -134,6 +134,7 @@ function normalizeTeam(team, base) {
  * @param {object}  opts.awayTactics
  * @param {number}  opts.seed         integer seed — SAME seed ⇒ SAME result
  * @param {number} [opts.frames]     safety cap on 60 Hz host frames; the engine ends the match itself
+ * @param {function} [opts.onFrame]  called with the engine after every frame (to record a replay)
  * @param {string} [opts.speed]      'slow' | 'normal' | 'fast' — playback rate only, never the result
  * @returns {{seed:number, score:{home:number,away:number}, events:object,
  *            scorers:string[], commentary:string[]}}
@@ -185,7 +186,7 @@ function simulateMatch(opts) {
     eng._seed();
     eng._kickoff(rng() < 0.5 ? 'player' : 'cpu');
 
-    for (let f = 0; sim.isRunning && f < frames; f++) eng._hybridStep(16);   // one 60 Hz frame of wall time; the engine blows full time itself
+    for (let f = 0; sim.isRunning && f < frames; f++) { eng._hybridStep(16); opts.onFrame?.(eng); }   // one 60 Hz frame of wall time; the engine blows full time itself
 
     return {
       seed,

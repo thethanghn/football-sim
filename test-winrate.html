@@ -29,6 +29,14 @@ h2{font-size:17px;margin:0;line-height:1.25}small{font-size:14px;color:var(--mut
 .w{background:var(--w)}.d{background:var(--d)}.l{background:var(--l)}
 .v{font-size:14px;font-variant-numeric:tabular-nums}.v strong{display:block;font-size:16px}
 footer{border-top:1px solid var(--line);padding-top:16px;font-size:14px;color:var(--mute);max-width:75ch}
+.m{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:6px}
+.c{height:30px;padding:0 10px;font:600 14px system-ui,sans-serif;font-variant-numeric:tabular-nums;background:transparent;color:var(--ink);border:1px solid var(--line);border-bottom:4px solid var(--d)}
+.c.w{border-bottom-color:var(--w)}.c.l{border-bottom-color:var(--l)}.c:hover{background:var(--line)}
+dialog{width:min(900px,96vw);max-height:96vh;padding:18px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink)}dialog::backdrop{background:#000a}
+#rpH{display:flex;justify-content:space-between;gap:12px;align-items:center;margin-bottom:10px}#rpS{font-size:22px;font-weight:700;font-variant-numeric:tabular-nums}
+canvas{display:block;width:100%;height:auto;border-radius:6px}
+#rpC{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:10px 0}#rpC button,#rpH button{height:36px;padding:0 14px}#rpC [aria-pressed=true]{background:#ff7a1a}#rpP{flex:1 1 200px}
+#rpL{min-height:1.5em;font-size:14px;color:var(--mute)}#rpE{margin:8px 0 0;padding-left:0;list-style:none;font-size:14px;max-height:9em;overflow:auto}#rpE li.f{color:var(--mute)}
 @media(max-width:760px){section{grid-template-columns:minmax(0,1fr)}.r{grid-template-columns:4.6em minmax(0,1fr) 7.6em}}
 @media(prefers-reduced-motion:reduce){.b i{transition:none}}
 </style>
@@ -52,6 +60,12 @@ footer{border-top:1px solid var(--line);padding-top:16px;font-size:14px;color:va
 <p>“Lệch” nghĩa là nếu lý thuyết đúng thì xác suất gặp kết quả lệch tới mức này dưới 1%. Mẫu 10 đến 50 trận khá nhỏ, nên các chênh lệch vừa phải có thể không bị phát hiện. Mỗi trận dùng hai đội hình tạo ngẫu nhiên quanh mức chỉ số đã nêu, cùng sơ đồ 4-4-2.</p>
 </footer>
 </main>
+<dialog id="rp" aria-labelledby="rpT">
+<div id="rpH"><div><h2 id="rpT"></h2><small id="rpN"></small></div><span id="rpS"></span><button id="rpX">Đóng</button></div>
+<canvas id="cv" width="1050" height="680" role="img" aria-label="Sân bóng: đội A màu xanh tấn công sang phải, đội B màu đỏ tấn công sang trái"></canvas>
+<div id="rpC"><button id="rpGo">Dừng</button><span id="rpSp"></span><input id="rpP" type="range" min="0" max="1" value="0" aria-label="Thời điểm trong trận"></div>
+<div id="rpL" role="status"></div><ol id="rpE"></ol>
+</dialog>
 <script>
 {
 // [tên, chỉ số đội A, chỉ số đội B]
@@ -80,10 +94,13 @@ function pValue(obs,p){
 
 const MIX=function(seed){let s=seed>>>0;return()=>{s=(s+0x6D2B79F5)|0;let t=Math.imul(s^s>>>15,1|s);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}};
 const WORK=function(e){
-  const {k,a,b,seed}=e.data,r=MIX(seed),avg=t=>t.onField.reduce((s,p)=>s+p.overall,0)/11;
+  const {k,a,b,seed,i,replay}=e.data,fr=[],r=MIX(seed),avg=t=>t.onField.reduce((s,p)=>s+p.overall,0)/11;
   const home=SIM.synthTeam(0,a-70,r),away=SIM.synthTeam(100,b-70,r);
-  const m=SIM.simulateMatch({home,away,seed:1+Math.floor(r()*4e9)});
-  postMessage({k,h:m.score.home,a:m.score.away,diff:avg(home)-avg(away)});
+  let n=0;   // xem lại: ghi vị trí bóng + 22 cầu thủ, mỗi 2 bước một lần
+  const m=SIM.simulateMatch({home,away,seed:1+Math.floor(r()*4e9),onFrame:replay&&(g=>{if(n++%2)return;fr.push(g.ball.x,g.ball.y);
+    for(const t of[0,100])for(let j=0;j<11;j++){const p=g.players[t+j];fr.push(p?p.x:NaN,p?p.y:NaN)}})});
+  if(replay){const f=new Float32Array(fr);return postMessage({f,ev:m.commentary},[f.buffer])}
+  postMessage({k,i,h:m.score.home,a:m.score.away,diff:avg(home)-avg(away)});
 };
 // Mỗi worker có Math.random riêng nên các trận chạy song song vẫn tái lập được theo seed.
 let url,res=[],stop=[];
@@ -99,20 +116,21 @@ function row(k){
   const done=r&&r.pv!=null;
   $('s'+k).innerHTML=`<div><h2>${name}</h2><small>A ${a} – B ${b}, ${n} trận</small></div>
   <div><div class="r"><span>Lý thuyết</span>${bar(th)}</div><div class="r"><span>Engine</span>${n?bar(r.o.map(x=>x/n)):'<span></span><b>…</b>'}</div></div>
-  <div class="v"><strong>${done?(r.pv<.01?'▲ Lệch':'✓ Khớp'):'Đang chờ'}</strong>${done?`p = ${r.pv<.001?'&lt; 0,001':vn(r.pv,3)}<br>`:''}${n?`Bàn: ${vn(r.gh/n,1)}–${vn(r.ga/n,1)} (LT ${vn(la,1)}–${vn(lb,1)})`:''}</div>`;
+  <div class="v"><strong>${done?(r.pv<.01?'▲ Lệch':'✓ Khớp'):'Đang chờ'}</strong>${done?`p = ${r.pv<.001?'&lt; 0,001':vn(r.pv,3)}<br>`:''}${n?`Bàn: ${vn(r.gh/n,1)}–${vn(r.ga/n,1)} (LT ${vn(la,1)}–${vn(lb,1)})`:''}</div>
+  <div class="m">${r?r.m.map((m,i)=>m?`<button class="c ${m.h>m.a?'w':m.h<m.a?'l':'d'}" data-k="${k}" data-i="${i}" title="Xem lại trận ${i+1}">${m.h}–${m.a}</button>`:'').join(''):''}</div>`;
 }
 function run(){
   const N=+$('loops').value,base=Math.max(1,+$('seed').value|0),jobs=[];let done=0;const t0=performance.now();
   stop.forEach(w=>w.terminate());
-  res=SC.map(()=>({o:[0,0,0],t:[0,0,0],la:0,lb:0,gh:0,ga:0,pv:null}));SC.forEach((_,k)=>row(k));
-  for(let i=0;i<N;i++)SC.forEach(([,a,b],k)=>jobs.push({k,a,b,seed:base*1e6+k*1000+i}));
+  res=SC.map(()=>({o:[0,0,0],t:[0,0,0],la:0,lb:0,gh:0,ga:0,pv:null,m:[]}));SC.forEach((_,k)=>row(k));
+  for(let i=0;i<N;i++)SC.forEach(([,a,b],k)=>jobs.push({k,a,b,i,seed:base*1e6+k*1000+i}));
   const total=jobs.length;$('go').disabled=true;$('bar').max=total;$('title').textContent='Engine so với lý thuyết: 10 kèo mạnh yếu';window.__done=null;
   const cores=Math.min(4,Math.max(1,(navigator.hardwareConcurrency||2)));
   stop=Array.from({length:cores},()=>{
     const w=new Worker(url),next=()=>{const j=jobs.shift();if(j)w.postMessage(j);else w.terminate()};
     w.onerror=e=>{$('sub').textContent='Lỗi khi mô phỏng: '+e.message;$('go').disabled=false;stop.forEach(x=>x.terminate())};
-    w.onmessage=({data:{k,h,a,diff}})=>{
-      const r=res[k],t=theory(diff);r.o[h>a?0:h===a?1:2]++;t.p.forEach((x,i)=>r.t[i]+=x);r.la+=t.la;r.lb+=t.lb;r.gh+=h;r.ga+=a;
+    w.onmessage=({data:{k,i,h,a,diff}})=>{
+      const r=res[k],t=theory(diff);r.m[i]={h,a,seed:base*1e6+k*1000+i};r.o[h>a?0:h===a?1:2]++;t.p.forEach((x,i)=>r.t[i]+=x);r.la+=t.la;r.lb+=t.lb;r.gh+=h;r.ga+=a;
       if(r.o[0]+r.o[1]+r.o[2]===N)r.pv=pValue(r.o,r.t.map(x=>x/N));
       row(k);$('bar').value=++done;$('sub').textContent=`Đã đá ${done} / ${total} trận`;
       if(done===total){const ok=res.filter(r=>r.pv>=.01).length;
@@ -121,6 +139,44 @@ function run(){
       next()};
     next();return w});
 }
+// ── Xem lại một trận cụ thể: chạy lại đúng seed đó (tất định) và phát lại trên sân.
+const STEP=2*16,SPEEDS=[1,4,16];let rp=null;
+function draw(){
+  const c=$('cv'),g=c.getContext('2d'),W=c.width,H=c.height,X=x=>x/100*W,Y=y=>y/100*H,o=Math.floor(rp.i)*46,f=rp.f;
+  g.fillStyle='#2f7d46';g.fillRect(0,0,W,H);g.strokeStyle='#ffffffb0';g.lineWidth=2;
+  g.strokeRect(1,1,W-2,H-2);g.beginPath();g.moveTo(W/2,0);g.lineTo(W/2,H);g.moveTo(W/2+H*.135,H/2);g.arc(W/2,H/2,H*.135,0,7);g.stroke();
+  g.strokeRect(0,Y(21),X(16),Y(58));g.strokeRect(X(84),Y(21),X(16),Y(58));
+  for(let j=0;j<22;j++){const x=f[o+2+j*2],y=f[o+3+j*2];if(x!==x)continue;   // NaN = đã bị truất quyền
+    g.beginPath();g.arc(X(x),Y(y),11,0,7);g.fillStyle=j<11?'#2a78d6':'#e34948';g.fill();g.lineWidth=j%11?2:4;g.strokeStyle=j%11?'#fff':'#ffd23f';g.stroke()}
+  g.beginPath();g.arc(X(f[o]),Y(f[o+1]),6,0,7);g.fillStyle='#fff';g.fill();g.lineWidth=2;g.strokeStyle='#111';g.stroke();
+  const t=rp.i*STEP*19.2,past=rp.ev.filter(e=>e.t<=t),goal=past.filter(e=>e.kind==='goal').pop(),sc=goal?/\((\d+)-(\d+)\)/.exec(goal.text):null;
+  $('rpS').textContent=`${String(Math.floor(t/60000)).padStart(2,'0')}' · A ${sc?sc[1]:0} – ${sc?sc[2]:0} B`;
+  $('rpL').textContent=past.length?past[past.length-1].text:'';
+  [...$('rpE').children].forEach(li=>li.classList.toggle('f',+li.dataset.t>t));
+}
+function tick(now){
+  if(!rp)return;
+  if(rp.on){rp.i=Math.min(rp.n-1,rp.i+(now-rp.last)/STEP*rp.sp);if(rp.i>=rp.n-1)setOn(false);$('rpP').value=rp.i;draw()}
+  rp.last=now;requestAnimationFrame(tick);
+}
+const setOn=v=>{rp.on=v;$('rpGo').textContent=v?'Dừng':'Phát'};
+function replay(k,i){
+  const [name,a,b]=SC[k],m=res[k].m[i],w=new Worker(url);
+  $('rpT').textContent=`${name} · trận ${i+1}`;$('rpN').textContent=`A ${a} (xanh) – B ${b} (đỏ) · kết quả ${m.h}–${m.a} · seed ${m.seed}`;
+  $('rpS').textContent='Đang dựng lại trận…';$('rpE').innerHTML=$('rpL').textContent='';rp=null;$('rp').showModal();
+  w.onmessage=({data:{f,ev}})=>{w.terminate();
+    rp={f,ev,n:f.length/46,i:0,sp:4,on:true,last:performance.now()};$('rpP').max=rp.n-1;setOn(true);
+    $('rpE').innerHTML=ev.filter(e=>/^(goal|pen|red)$/.test(e.kind)).map(e=>`<li data-t="${e.t}">${Math.floor(e.t/60000)}' ${e.text.replace(/</g,'&lt;')}</li>`).join('');
+    speed(4);requestAnimationFrame(tick)};
+  w.postMessage({k,a,b,seed:m.seed,replay:true});
+}
+const speed=v=>{if(rp)rp.sp=v;[...$('rpSp').children].forEach(x=>x.setAttribute('aria-pressed',+x.dataset.v===v))};
+$('rpSp').innerHTML=SPEEDS.map(v=>`<button data-v="${v}" aria-pressed="false">${v}×</button>`).join(' ');
+$('rpSp').addEventListener('click',e=>{const v=+e.target.dataset.v;if(v)speed(v)});
+$('rpGo').addEventListener('click',()=>{if(!rp)return;if(!rp.on&&rp.i>=rp.n-1)rp.i=0;setOn(!rp.on)});
+$('rpP').addEventListener('input',e=>{if(rp){rp.i=+e.target.value;draw()}});
+$('rpX').addEventListener('click',()=>$('rp').close());$('rp').addEventListener('close',()=>rp=null);
+$('rows').addEventListener('click',e=>{const c=e.target.closest('.c');if(c)replay(+c.dataset.k,+c.dataset.i)});
 $('rows').innerHTML=SC.map((_,k)=>`<section id="s${k}"></section>`).join('');SC.forEach((_,k)=>row(k));
 try{const v=localStorage.winrateLoops;if(v)$('loops').value=v}catch{}
 const show=()=>$('n').textContent=$('loops').value;show();
