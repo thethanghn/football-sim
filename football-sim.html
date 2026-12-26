@@ -6656,7 +6656,7 @@
          the [data-screen] placeholders below. football-sim.js's bootstrap
          waits for the 'screensReady' event before calling getElementById on
          injected nodes. -->
-    <script src="screens/screen-loader.js?v=388"></script>
+    <script src="screens/screen-loader.js?v=390"></script>
 </head>
 <body>
     <!-- Top floating menu bar (always visible) -->
@@ -7044,37 +7044,42 @@
     <!-- SVG.js — programmatic SVG drawing / manipulation (used by AvatarGenerator). Exposes global `SVG`. -->
     <script src="https://cdn.jsdelivr.net/npm/@svgdotjs/svg.js@3.2.4/dist/svg.min.js"></script>
 
-    <script src="audio.js?v=388"></script>
-    <script src="dramatic.js?v=388"></script>
+    <script src="audio.js?v=390"></script>
+    <script src="dramatic.js?v=390"></script>
     <!-- DramaticScenes — namespace + helpers must load before any individual scene file -->
-    <script src="dramatic-scenes/_helpers.js?v=388"></script>
-    <script src="dramatic-scenes/goal.js?v=388"></script>
-    <script src="dramatic-scenes/freekick.js?v=388"></script>
-    <script src="dramatic-scenes/kickoff.js?v=388"></script>
-    <script src="dramatic-scenes/corner.js?v=388"></script>
-    <script src="dramatic-scenes/redCard.js?v=388"></script>
-    <script src="dramatic-scenes/disallowed.js?v=388"></script>
-    <script src="dramatic-scenes/penalty.js?v=388"></script>
-    <script src="dramatic-scenes/injury.js?v=388"></script>
-    <script src="random.js?v=388"></script>
-    <script src="storage.js?v=388"></script>
-    <script src="staff.js?v=388"></script>
+    <script src="dramatic-scenes/_helpers.js?v=390"></script>
+    <script src="dramatic-scenes/goal.js?v=390"></script>
+    <script src="dramatic-scenes/freekick.js?v=390"></script>
+    <script src="dramatic-scenes/kickoff.js?v=390"></script>
+    <script src="dramatic-scenes/corner.js?v=390"></script>
+    <script src="dramatic-scenes/redCard.js?v=390"></script>
+    <script src="dramatic-scenes/disallowed.js?v=390"></script>
+    <script src="dramatic-scenes/penalty.js?v=390"></script>
+    <script src="dramatic-scenes/injury.js?v=390"></script>
+    <script src="random.js?v=390"></script>
+    <!-- Supabase cloud world sync — anon key in config.js is public-safe (RLS protects data). Must load before storage.js. -->
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
+    <script src="config.js?v=390"></script>
+    <script src="supabase-sync.js?v=390"></script>
+    <script src="auth-ui.js?v=390"></script>
+    <script src="storage.js?v=390"></script>
+    <script src="staff.js?v=390"></script>
     <!-- seed-data.js MUST load before onboarding-data.js — the
          hydrateSEANamesFromSeedData() pass at the bottom of
          onboarding-data.js reads SEED_DATA.NATIONS to replace each
          SEA_NATIONS entry's inline fallback name pool. -->
-    <script src="seed-data.js?v=388"></script>
-    <script src="screens/onboarding-data.js?v=388"></script>
-    <script src="league-generator.js?v=388"></script>
-    <script src="intl-engine.js?v=388"></script>
-    <script src="competitions-engine.js?v=388"></script>
-    <script src="celebration-scene.js?v=388"></script>
-    <script src="mgmt-components.js?v=388"></script>
-    <script src="game-flow.js?v=388"></script>
-    <script src="zone-strength.js?v=388"></script>
-    <script src="personality-system.js?v=388"></script>
-    <script src="social-events.js?v=388"></script>
-    <script src="match.js?v=388"></script>
-    <script src="football-sim.js?v=388"></script>
+    <script src="seed-data.js?v=390"></script>
+    <script src="screens/onboarding-data.js?v=390"></script>
+    <script src="league-generator.js?v=390"></script>
+    <script src="intl-engine.js?v=390"></script>
+    <script src="competitions-engine.js?v=390"></script>
+    <script src="celebration-scene.js?v=390"></script>
+    <script src="mgmt-components.js?v=390"></script>
+    <script src="game-flow.js?v=390"></script>
+    <script src="zone-strength.js?v=390"></script>
+    <script src="personality-system.js?v=390"></script>
+    <script src="social-events.js?v=390"></script>
+    <script src="match.js?v=390"></script>
+    <script src="football-sim.js?v=390"></script>
 </body>
 </html>

@@ -7224,19 +7224,22 @@ class Team {
     return { 5: 2, 4: 1, 3: 0, 2: -1, 1: -2 }[reputation] ?? 0;
   }
 
-  // Compress the raw quality shift onto the recalibrated OVR scale.
-  // The seed bands used to push top players to ~99 (every attribute
-  // pegged at the 99 ceiling). This affine pulls the curve down and
-  // squashes the top so a freshly generated ("natural") player lands
-  // roughly:
-  //   amateur 38 · semipro 47 · professional 56 · national 65 ·
-  //   elite 74 · worldclass 83
-  // — leaving the 85-99 band as headroom only a full career of
-  // growth can reach. Applied centrally in generateAttributes, so
-  // every generated player (league, world, free agents, youth) is on
-  // the same scale.
+  // Seed shift → attribute shift. IDENTITY by design.
+  //
+  // The SEED_QUALITY medians are already calibrated as (targetOVR − 83),
+  // where 83 is the weighted attribute centre of the position profiles, so a
+  // tier's median maps DIRECTLY to its intended overall:
+  //   amateur 38 · semipro 50 · professional 60 · national 70 ·
+  //   elite 80 · worldclass 90
+  // (starters sit a few points above centre; youth are pulled below by
+  // ageHandicap; 90→99 is career-growth headroom).
+  //
+  // A previous affine (0.867·s − 14.3) applied a SECOND compression on top of
+  // medians that were already target-relative, double-discounting every tier
+  // ~10-13 pts below intent (professional landed at ~49 instead of 60). Kept
+  // as a pass-through so all callers stay on one central scale.
   static scaleQualityShift(shift) {
-    return Math.round(0.867 * (Number(shift) || 0) - 14.3);
+    return Math.round(Number(shift) || 0);
   }
 
   // Roster size depends on club reputation × nation FIFA tier.
@@ -9518,9 +9521,23 @@ class Team {
     // only career growth fills the 85-99 band. See scaleQualityShift.
     qualityShift = Team.scaleQualityShift(qualityShift);
     const rng = AvatarGenerator.seededRandom(seed);
+    // Weak-attribute damping. A negative tier shift applied uniformly crushes a
+    // profile's already-low attributes into the floor (a 60-OVR CB ending up
+    // with finishing 4). Instead, damp the shift for BELOW-CENTRE attributes so
+    // they compress toward the tier rather than sliding wholesale: role
+    // attributes (high baseline, mid ≳ 65) take the full shift — preserving the
+    // position-weighted OVR — while weak attributes (low baseline) take a
+    // partial shift and bottom out realistically. Positive shifts (higher
+    // tiers) apply in full; boosting carries no floor-crush risk.
     const r = (lo, hi) => {
-      const lo2 = Math.max(1, Math.min(99, lo + qualityShift));
-      const hi2 = Math.max(lo2, Math.min(99, hi + qualityShift));
+      let shift = qualityShift;
+      if (shift < 0) {
+        const mid = (lo + hi) / 2;
+        const factor = Math.max(0.35, Math.min(1, (mid - 25) / 40));
+        shift *= factor;
+      }
+      const lo2 = Math.max(1, Math.min(99, Math.round(lo + shift)));
+      const hi2 = Math.max(lo2, Math.min(99, Math.round(hi + shift)));
       return lo2 + Math.floor(rng() * (hi2 - lo2 + 1));
     };
 
@@ -41327,15 +41344,29 @@ function bootstrapSimulator() {
   }
 }
 
+// Gate the game boot behind cloud sign-in + hydrate: show the login overlay,
+// then pull the player's cloud world into localStorage BEFORE the app reads it,
+// so a returning manager lands in their saved career on any device. Choosing
+// "play offline" (or having no Supabase config) resolves null and boots the
+// legacy local-only path unchanged.
+function bootstrapWithCloud() {
+  const boot = () => bootstrapSimulator();
+  if (!window.AuthUI || typeof AuthUI.requireSession !== "function") return boot();
+  AuthUI.requireSession()
+    .then((user) => (user && window.SupabaseSync ? SupabaseSync.hydrate() : null))
+    .then(boot)
+    .catch((e) => { console.warn("cloud auth/hydrate failed, booting local:", e?.message); boot(); });
+}
+
 // Wait for screens/<name>.html partials to inject into the page before
 // querying DOM nodes inside them. The loader (screens/screen-loader.js)
 // exposes window.__screensReady (a Promise) and dispatches 'screensReady'.
 // If the loader is absent (e.g. someone opened the page without it),
 // bootstrap immediately as the legacy path.
 if (window.__screensReady && typeof window.__screensReady.then === "function") {
-  window.__screensReady.then(bootstrapSimulator, () => {
+  window.__screensReady.then(bootstrapWithCloud, () => {
     /* loader already showed the error */
   });
 } else {
-  bootstrapSimulator();
+  bootstrapWithCloud();
 }

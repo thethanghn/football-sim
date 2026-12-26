@@ -130,6 +130,9 @@ class GameStorage {
                 this.KEY_PREFIX + key,
                 JSON.stringify(data, GameStorage._stripAvatarReplacer),
             );
+            // Mirror to the cloud world (debounced). No-op when logged out /
+            // sync not loaded, so offline behaviour is unchanged.
+            if (typeof window !== 'undefined' && window.SupabaseSync) window.SupabaseSync.markDirty(key);
             return true;
         } catch (e) {
             console.warn(`GameStorage._write(${key}) failed:`, e?.message);
@@ -140,6 +143,8 @@ class GameStorage {
     static _remove(key) {
         if (!this.available) return;
         try { window.localStorage.removeItem(this.KEY_PREFIX + key); } catch (e) {}
+        // Propagate the deletion to the cloud world (tombstone → row delete).
+        if (typeof window !== 'undefined' && window.SupabaseSync) window.SupabaseSync.markDirty(key);
     }
 
     // ─── Settings (mute / volume / matchSpeed) ──────────────────────────
@@ -582,6 +587,14 @@ class GameStorage {
         this._remove(this.KEYS.seasonState);
         this._remove(this.KEYS.lastTrainingReportMonth);
         this._remove(this.KEYS.staff);
+        // Nuke the cloud copy too (bulk delete of every world_kv row for this
+        // user), so a reset doesn't leave an orphaned world in Supabase that
+        // would re-hydrate on the next login. Fire-and-forget — the local wipe
+        // above is what the UI reacts to. mw_entries are deliberately left
+        // intact so any shared-league opponents keep their fixtures/results.
+        if (typeof window !== 'undefined' && window.SupabaseSync) {
+            try { window.SupabaseSync.resetWorld(); } catch (e) {}
+        }
     }
 
     // Nuke ALL persisted data — including settings. Useful from the console.

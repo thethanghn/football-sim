@@ -7,5 +7,9 @@
 # Local Claude Code config
 .claude
 
+# Supabase secrets (service_role key lives here — NEVER commit)
+.env
+.env.local
+
 # macOS
 .DS_Store
