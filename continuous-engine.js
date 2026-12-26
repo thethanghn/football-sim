@@ -1120,6 +1120,10 @@
     // Deleting his live position takes him out of every per-player loop (they all
     // guard on this.players[id]); the squad slot stays for his name.
     _sendOff(id, now, reason) {
+      // ponytail: a KEEPER is never dismissed — there is no substitute / outfielder-
+      // in-goal model, and every restart phase needs slot 0 on the pitch (a sent-off
+      // keeper crashed the next goal kick). Model the replacement when subs exist.
+      if (id % 100 === 0) return;
       const team = id < 100 ? 'player' : 'cpu';
       this.counters.red = (this.counters.red || 0) + 1;
       (this._sentOff || (this._sentOff = {}))[id] = true;
@@ -1336,7 +1340,7 @@
         R.fired = true;
         this.currentCarrier = R.taker; this._carrierSince = now;
         const ty = 50 + (Math.random() < 0.5 ? -1 : 1) * (8 + Math.random() * 7);
-        this._intent[R.taker] = { mode: 'shoot', tx: gx, ty: clamp(ty, 38, 62), restart: true, event: 'shot' };
+        this._intent[R.taker] = { mode: 'shoot', tx: gx, ty: clamp(ty, 38, 62), restart: true, penalty: true, event: 'shot' };
         this.sim.addEvent?.(`🎯 ${this._name(R.taker)} steps up to take it…`, 'restart', team, 'high');
       }
     }
@@ -2636,7 +2640,17 @@
             // body (perp), the less he saves. A 1v1 keeper has rushed CLOSE, so a
             // shot hasn't separated much by the time it reaches him — which is why
             // the placement penalty has to bite (a well-placed 1v1 finish goes in).
-            const pStop = clamp(1.34 - sp * 0.016 - perp * 0.145 - committed + setTime + (skill - 60) / 250, 0.05, 0.96);
+            // From the SPOT he can't react — he guesses a side before the kick, and
+            // half the time he has gone the wrong way.
+            const guess = b.penalty ? 0.5 : 1;
+            // KEEPER vs FINISHER — a clinical striker beats him more often, the mirror
+            // of the keeper's own skill term (without it only the keeper's level
+            // counted, so two strong sides scored far less than two weak ones).
+            // The 1.48 base is calibrated so two even sides average ~2.6 goals a match
+            // (the game's own Poisson model expects 2.7; it was 3.1).
+            const fin = b.shotBy != null ? ((this._playerFromSlot(b.shotBy) || {}).finishing ?? 60) : 60;
+            const pStop = clamp(1.48 - sp * 0.016 - perp * 0.145 - committed + setTime
+                              + (skill - 60) / 250 - (fin - 60) / 500, 0.05, 0.96) * guess;
             if (Math.random() > pStop) {
               this._noReclaim[nearId] = now + this._dur(450);   // beaten — can't re-grab
               this.counters.gkBeaten = (this.counters.gkBeaten || 0) + 1;
@@ -2756,7 +2770,12 @@
         // 1v1 — a clear sight with TIME: composed, but still finishing-driven (a
         // clinical man picks the corner, a poor one fluffs it).
         if (it.through) { acc = clamp(acc + 0.08, 0, 0.97); sigma = Math.min(sigma, 1.1 + (1 - fin) * 6); }
-        const aim = post * acc + 50 * (1 - acc);
+        let aim = post * acc + 50 * (1 - acc);
+        // PENALTY — an unhurried, PLACED strike from the spot, nothing like an
+        // open-play snapshot: he picks his side (it.ty) and puts it just inside
+        // the post. Scatter is finishing-driven only (was the open-play model,
+        // which converted ~26% of penalties; real football is ~75%).
+        if (it.penalty) { aim = 50 + (it.ty < 50 ? -4 : 4); sigma = 0.5 + (1 - fin) * 3; }
         ty = clamp(aim + gauss() * sigma, 26, 74);                       // wide is allowed
       } else if (it.mode === 'clear') {
         // CLEAR — a hurried hoof, not a pass: accuracy is the LAST concern.
@@ -2802,6 +2821,8 @@
       // rather than trap it. A driven shot is not a header ball.
       b.lofted = lofted && it.mode !== 'shoot';
       b.fromCross = it.mode === 'cross';
+      b.shotBy = it.mode === 'shoot' ? id : null;   // the striker the keeper is up against (see the save roll)
+      b.penalty = !!it.penalty;                // the keeper has to GUESS a side (see the save roll)
       // A keeper's long ball is contested in the AIR where it drops (a midfield
       // aerial duel, not just box headers) — strikers and centre-halves climb for
       // the knock-down. Flagged so _aerialDropDuel fires outside the boxes too.
