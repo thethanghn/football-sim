@@ -414,7 +414,7 @@
     </script>
 
     <script src="https://cdn.jsdelivr.net/npm/@svgdotjs/svg.js@3.2.4/dist/svg.min.js"></script>
-    <script src="random.js?v=295"></script>
+    <script src="random.js?v=340"></script>
     <!-- seed-data.js was extracted from football-sim.js by an external
          refactor (Apr 2026). Football-sim.js now reads NATIONS /
          NATION_CODE_TO_NAME / SLOT_POSITIONS / POSITION_SECONDARY_POOL /
@@ -422,13 +422,13 @@
          this file populates. Must load BEFORE both football-sim.js AND
          onboarding-data.js (the latter hydrates SEA_NATIONS name pools
          from SEED_DATA). -->
-    <script src="seed-data.js?v=295"></script>
-    <script src="screens/onboarding-data.js?v=295"></script>
-    <script src="zone-strength.js?v=295"></script>
-    <script src="personality-system.js?v=295"></script>
-    <script src="game-flow.js?v=324"></script>
-    <script src="football-sim.js?v=324"></script>
-    <script src="continuous-engine.js?v=333"></script>
+    <script src="seed-data.js?v=340"></script>
+    <script src="screens/onboarding-data.js?v=340"></script>
+    <script src="zone-strength.js?v=340"></script>
+    <script src="personality-system.js?v=340"></script>
+    <script src="game-flow.js?v=340"></script>
+    <script src="football-sim.js?v=340"></script>
+    <script src="continuous-engine.js?v=340"></script>
 
     <script>
     (() => {
@@ -1906,7 +1906,7 @@
 
         // Initial mount — paintSquads() starts MatchFlow + V5 walker.
         // Manual buttons and scripted scenarios still work.
-        if (REPLAY) fetch('server/sim-match.js').then(r => r.text()).then(src => {
+        if (REPLAY) fetch('server/sim-match.js', { cache: 'no-store' }).then(r => r.text()).then(src => {
             SIM = new Function('module', 'require', 'global', src + '\n;return module.exports')({ exports: {} }, () => ContinuousEngine, window);
             paintSquads();
         }).catch(e => { log(`Replay unavailable (${e.message}) — serve the folder over http`, 'sys'); REPLAY = null; paintSquads(); });
